@@ -92,6 +92,8 @@ Start with [your first sound](https://mrmybal.github.io/CyDaw/manual/Documentati
 
 Run the setup or extract the whole portable ZIP into a writable folder. For a local .deb use `sudo apt install ./CyDaw-0.79.2-linux-x64.deb`; no publisher APT repository is added. Launch CyDaw, select the audio device/output pair, then download wanted sound banks in Options. Portable user state lives inside UserData; move the complete folder.
 
+Windows setup and Linux .run now propose **CyDaw** as the final folder name and let you choose another writable destination, with the permissions required by the chosen scope. Existing installations keep their actual location, including an older `CyDaw-CyInstaller` folder. To change it, follow the [data-preserving reinstall procedure](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/setup/updates). Native .deb packages remain managed by APT under `/opt/mrmybal.cydaw`. This packaging correction retains the validated 0.79.2 application binaries.
+
 **Help > Check for updates** uses this installation or portable copy’s own CyInstaller engine. Updates use GitHub over HTTPS and SHA-256, with no cryptographic publisher signature. Earlier signed local test installations require a fresh-install migration; [read the update guide](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/setup/updates). Keep projects and source media backed up.
 
 ## Source, build and required libraries

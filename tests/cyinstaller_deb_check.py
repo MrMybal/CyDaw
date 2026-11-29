@@ -54,28 +54,35 @@ def main(args):
         try:
             baseline = next(args.baseline.resolve().glob('*.deb'))
             run(['apt-get','-y','--no-remove','--no-install-recommends','install',baseline])
-            assert subprocess.check_output(['dpkg-query','-W','-f=${Version}','cydaw'],text=True)=='0.79.1'
+            old_version = '0.79.2' if args.same_version else '0.79.1'
+            assert subprocess.check_output(['dpkg-query','-W','-f=${Version}','cydaw'],text=True)==old_version
             engine('verify');passed('actual baseline Debian package installs and verifies under /opt')
             personal = home/'.config/CyDAW/personal.ini';personal.parent.mkdir(parents=True);personal.write_text('keep Debian user settings')
             if args.online:
                 # Native Debian operations intentionally ignore the sandbox feed.
                 # Exercise this path against GitHub after the real release exists.
                 env.pop('CYI_RELEASES_DIR', None)
-                engine('check', codes=(100,))
-                engine('update','--download-only',codes=(102,))
-                passed('native Debian engine discovers and downloads the actual HTTPS GitHub release')
-                engine('update','--apply')
+                engine('check', codes=(0,) if args.same_version else (100,))
+                if args.same_version:
+                    engine('repair', '--full')
+                    passed('native Debian engine checks and reinstalls the same version from the actual HTTPS GitHub release')
+                else:
+                    engine('update','--download-only',codes=(102,))
+                    passed('native Debian engine discovers and downloads the actual HTTPS GitHub release')
+                    engine('update','--apply')
             else:
                 metadata=json.loads((latest/'update.json').read_text())
                 asset=next(a for a in metadata['assets']['linux-x64'].values() if a['file'].endswith('.deb'))
                 package=latest/asset['file']
                 assert package.stat().st_size==asset['size'] and hashlib.sha256(package.read_bytes()).hexdigest()==asset['sha256']
                 passed('actual local Debian package matches the release metadata size and SHA-256')
-                run(['apt-get','-y','--no-remove','--no-install-recommends','install',package])
+                command = ['apt-get','-y','--no-remove','--no-install-recommends']
+                if args.same_version: command.append('--reinstall')
+                run(command + ['install',package])
             assert subprocess.check_output(['dpkg-query','-W','-f=${Version}','cydaw'],text=True)=='0.79.2'
             engine('verify');passed('verified local .deb installs through APT and registers version 0.79.2')
             address=port()
-            process=subprocess.Popen([app,'--silent','--hidden','--cy-updated-from=0.79.1','--control-port='+str(address)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            process=subprocess.Popen([app,'--silent','--hidden','--cy-updated-from='+old_version,'--control-port='+str(address)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             try:
                 state=wait(lambda:rpc(address,env['CYDAW_CONTROL_TOKEN'],'updates').get('confirmed') and rpc(address,env['CYDAW_CONTROL_TOKEN'],'updates'), 'Debian startup confirmation')
                 assert state['applicationVersion']=='0.79.2' and state['managed'],state
@@ -103,4 +110,5 @@ if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     for name in ('baseline','release','output'):p.add_argument('--'+name,type=Path,required=True)
     p.add_argument('--online',action='store_true',help='Test the actual GitHub engine update after publication')
+    p.add_argument('--same-version',action='store_true',help='Validate replacement packaging at the unchanged application version')
     main(p.parse_args())

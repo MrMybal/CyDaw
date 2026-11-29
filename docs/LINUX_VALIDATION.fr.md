@@ -13,6 +13,8 @@ Les bibliothèques audio/vidéo restent fournies par la distribution.
 
 Aucun dépôt APT éditeur n’est ajouté. Pour le `.run` et le portable, les bibliothèques requises sont décrites dans `Runtime-dependencies.json`. Les outils du bureau se complètent au besoin avec `sudo apt install zenity xdg-utils pkexec`.
 
+Le `.run` propose `~/.local/opt/CyDaw` pour l’utilisateur courant ou `/opt/CyDaw` pour la machine. Un autre dossier vide peut être choisi avec les permissions nécessaires. L’emplacement du `.deb` natif reste fixé par APT. Les copies gérées existantes, y compris `CyDaw-CyInstaller`, gardent leur chemin enregistré. Pour en déplacer une, sauvegarder réglages/projets/médias, fermer l’application, désinstaller en conservant configuration/données, puis réinstaller dans une destination vide avec la même portée. Ne jamais renommer son dossier ni réécrire ses reçus. Les paquets corrigés réutilisent les binaires applicatifs 0.79.2 validés.
+
 ## Données et mises à jour
 
 Les installations conservent les réglages et documents utilisateur existants. Le portable conserve ses réglages, banques, caches et créations sous `UserData/`. Fermer CyDaw avant de déplacer tout son dossier.

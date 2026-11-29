@@ -4,6 +4,22 @@ Build and test locally; do not dispatch GitHub Actions. The permanent identity i
 `mrmybal.cydaw`. Keep Windows AppData, Linux XDG and existing user documents in
 place. Managed portable copies use `UserData/` in their own application root.
 
+Keep `app.name: CyDaw`, both default parents and `allow_custom_dir: true`.
+The final directory is `{app.name}`, never a packaging suffix. Windows setup and
+Linux .run allow another empty directory with the chosen scope's permissions;
+APT's native `.deb` root remains `/opt/mrmybal.cydaw`. Shortcuts and uninstall
+display names use the product name. New defaults never relocate existing managed
+installations. A requested relocation requires backup, supported uninstall keeping
+configuration/data and trusted reinstall into an empty root with the same scope.
+Do not rename managed folders, fabricate receipts/registry entries or work around
+occupied roots with another suffix. Complete portable moves remain supported.
+
+For a packaging-only correction, verify and extract the published payloads,
+replace affected documentation, and regenerate with the pinned engines at the
+same application version. Compare all three native executable hashes on each
+platform before/after; do not rebuild the application. Replace all affected
+assets together with the common manifest, update metadata and SHA256SUMS.
+
 Both manifests explicitly set `signing.mode: github`. No key generation, `--key`,
 signing workflow or external verifier is involved. HTTPS and SHA-256 establish
 consistency with the configured `MrMybal/CyDaw` release repository; this is not an

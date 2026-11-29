@@ -8,7 +8,7 @@ order: 1
 kind: guide
 previous: welcome
 next: workspace
-sourceRevision: 04288e069e5369d6
+sourceRevision: c893cebe6884db2b
 ---
 
 ## Vue d’ensemble {#overview}
@@ -32,6 +32,10 @@ Choisissez la distribution selon votre usage :
 | Setup Windows ou .run Linux | Exécuter le setup hors ligne. **Aide > Rechercher des mises à jour** appelle le moteur `_cyinstall` de cette installation. | Les emplacements AppData Windows ou XDG Linux existants et les documents personnels restent en place. |
 | .deb Ubuntu | Installer le paquet local téléchargé avec APT. CyInstaller recherche/télécharge le prochain .deb et confie son installation à APT. Aucun dépôt APT éditeur n’est ajouté. | Emplacements XDG normaux par utilisateur, hors de `/opt/mrmybal.cydaw`. |
 | ZIP portable géré | Extraire l’archive complète dans un dossier accessible en écriture. Lancer CyDaw ou **CyInstallerUpdate** fourni. Cette copie se met à jour directement avec son propre moteur `_cyinstall`. | `UserData/config`, `data`, `cache`, `logs` et `Documents` dans cette copie ; garder tout le dossier lors d’un déplacement. |
+
+**Choisir l’emplacement.** Le setup Windows propose `%LOCALAPPDATA%/Programs/CyDaw` pour l’utilisateur courant, ou `Program Files/CyDaw` pour la machine. Le .run Linux propose `~/.local/opt/CyDaw`, ou `/opt/CyDaw` pour la machine. Un autre dossier vide peut être choisi, avec les permissions nécessaires à cette portée ; Program Files n’est pas obligatoire. Le .deb natif utilise à la place l’emplacement fixe `/opt/mrmybal.cydaw` géré par APT.
+
+**Une installation existante reste sur place.** Corriger le nom proposé ne déplace pas une copie gérée déjà installée dans `CyDaw-CyInstaller` ; les mises à jour continuent dans son emplacement enregistré. Pour changer d’emplacement : fermer CyDaw, sauvegarder réglages, projets et médias sources, puis désinstaller avec le CyInstaller de cette copie en conservant configuration et données. Réinstaller avec le setup de confiance dans une destination vide, en gardant la même portée utilisateur/machine, puis contrôler réglages et projets avant de retirer une sauvegarde. Ne pas renommer le dossier d’une installation gérée, modifier ses reçus/entrées de registre ou ajouter un suffixe pour contourner un dossier occupé. Le déplacement du dossier complet d’un portable géré reste pris en charge.
 
 Les mises à jour utilisent le dépôt public configuré **MrMybal/CyDaw** en HTTPS et vérifient les SHA-256. Ce mode GitHub **ne fournit pas de signature cryptographique de l’éditeur**. Un contrôle en échec ou un fichier altéré est refusé ; ce n’est pas un résultat « à jour ». Les résultats en cache/hors ligne sont identifiés.
 

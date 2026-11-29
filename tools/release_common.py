@@ -36,6 +36,11 @@ def verify_release(output, version, platform):
     update = json.loads((output / 'update.json').read_text(encoding='utf-8'))
     if manifest['app']['id'] != 'mrmybal.cydaw' or manifest['signing'] != {'mode': 'github'}:
         raise ValueError('Unexpected application identity or update trust policy')
+    if (manifest['app']['name'] != 'CyDaw'
+            or manifest['install']['default_dir'] != {
+                'user': '{programs}/{app.name}', 'machine': '{programfiles}/{app.name}'}
+            or manifest['install']['allow_custom_dir'] is not True):
+        raise ValueError('Keep the CyDaw folder name, existing parents and custom directory choice')
     if update['version'] != version:
         raise ValueError('Application/update version mismatch')
     if list(output.glob('*.sig')):

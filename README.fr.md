@@ -92,6 +92,8 @@ L’**Alpha 0.79.2** prend en charge Windows 10/11 x64 et Ubuntu 24.04 x64. [Tou
 
 Exécuter le setup ou extraire tout le ZIP portable dans un dossier accessible en écriture. Pour un .deb local : `sudo apt install ./CyDaw-0.79.2-linux-x64.deb` ; aucun dépôt APT éditeur n’est ajouté. Lancer CyDaw, choisir la carte/paire de sortie, puis télécharger les banques souhaitées dans Options. Les données portables restent sous UserData ; déplacer tout le dossier.
 
+Le setup Windows et le .run Linux proposent désormais **CyDaw** comme nom du dossier final et permettent de choisir une autre destination accessible en écriture, avec les permissions nécessaires à la portée choisie. Les installations existantes gardent leur emplacement réel, y compris un ancien dossier `CyDaw-CyInstaller`. Pour le changer, suivre la [réinstallation avec conservation des données](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/fr/setup/updates). Le .deb natif reste géré par APT sous `/opt/mrmybal.cydaw`. Cette correction du paquetage conserve les binaires applicatifs 0.79.2 validés.
+
 **Aide > Rechercher des mises à jour** utilise le moteur CyInstaller de cette installation ou copie portable. Les mises à jour utilisent GitHub en HTTPS et les SHA-256, sans signature cryptographique de l’éditeur. Les anciens essais signés locaux demandent une migration par nouvelle installation ; [lire le guide](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/fr/setup/updates). Sauvegarder les projets et médias sources.
 
 ## Sources, compilation et bibliothèques nécessaires

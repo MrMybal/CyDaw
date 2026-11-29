@@ -8,7 +8,7 @@ order: 1
 kind: guide
 previous: welcome
 next: workspace
-revision: 04288e069e5369d6
+revision: c893cebe6884db2b
 ---
 
 ## Overview {#overview}
@@ -32,6 +32,10 @@ Choose the distribution that matches your use:
 | Windows setup or Linux .run | Run the offline setup. **Help > Check for updates** calls this installation’s `_cyinstall` engine. | Existing Windows AppData or Linux XDG locations and personal documents stay in place. |
 | Ubuntu .deb | Install the downloaded local package with APT. CyInstaller checks/downloads its next .deb and delegates installation to APT. No publisher APT repository is added. | Normal per-user XDG locations, outside `/opt/mrmybal.cydaw`. |
 | Managed portable ZIP | Extract the complete archive to a writable folder. Run CyDaw or the included **CyInstallerUpdate** helper. This copy updates directly through its own `_cyinstall` engine. | `UserData/config`, `data`, `cache`, `logs` and `Documents` inside this copy; keep the whole folder when moving it. |
+
+**Choose a location.** Windows setup proposes `%LOCALAPPDATA%/Programs/CyDaw` for the current user, or `Program Files/CyDaw` for a machine installation. Linux .run proposes `~/.local/opt/CyDaw`, or `/opt/CyDaw` for the machine. You may choose another empty folder, with the permissions required by that scope; Program Files is not mandatory. A native .deb uses APT's fixed `/opt/mrmybal.cydaw` location instead.
+
+**An existing installation stays where it is.** Correcting the proposed folder name does not move a managed copy already in `CyDaw-CyInstaller`; updates continue in its recorded location. If you want another location: close CyDaw, back up settings, projects and source media, then uninstall using this copy's CyInstaller while keeping configuration and data. Reinstall with the trusted setup into an empty destination, using the same user/machine scope, and check your settings and projects before removing any backup. Do not rename a managed installation folder, edit receipts/registry entries or add a suffix to get around an occupied folder. Moving a complete managed portable folder remains supported.
 
 Updates use the configured public **MrMybal/CyDaw** repository over HTTPS and verify SHA-256. This GitHub mode has **no cryptographic publisher signature**. A failed check or altered file is rejected; it does not become an “up to date” result. Cached/offline results are identified.
 
