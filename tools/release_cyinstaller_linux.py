@@ -53,6 +53,7 @@ def release(engine, build, output, engine_archive, engine_source, previous=None)
         shutil.copytree(engine_source/'licenses',notices/'dependencies')
         shutil.copy2(ROOT/'resources/branding/cydaw-logo-512.png',payload/'cydaw.png')
         shutil.copy2(ROOT/'docs/LINUX_VALIDATION.fr.md',payload/'LISEZ-MOI-LINUX.md')
+        shutil.copy2(ROOT/'docs/LINUX_VALIDATION.md',payload/'README-LINUX.md')
         (payload/'Runtime-dependencies.json').write_text(json.dumps({'target':'Ubuntu 24.04 x64','libraries':'system-provided, not bundled','ldd':dependencies},indent=2)+'\n')
         (notices/'ENGINE-SHA256.json').write_text(json.dumps({f.name:hashlib.sha256(f.read_bytes()).hexdigest() for f in (engine,engine.with_name('cyinstall-ui'))},indent=2)+'\n')
         arguments=[engine,'--json','release','--manifest',manifest,'--changelog',ROOT/'CHANGELOG.md','--app-dir',payload,'--version',version,'--platform','linux-x64','--out',output]
