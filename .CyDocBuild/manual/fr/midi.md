@@ -5,6 +5,9 @@ description: Éditer les notes, leur vélocité et leurs expressions.
 section: Manuel / Composer et éditer
 parent: studio
 order: 5
+kind: guide
+previous: studio
+next: audio
 sourceRevision: b7e576b7acb39a16
 ---
 

@@ -5,6 +5,9 @@ description: Découper les enregistrements, régler les fondus et étirer les cl
 section: Manuel / Composer et éditer
 parent: studio
 order: 6
+kind: guide
+previous: midi
+next: automation
 sourceRevision: 745766c4844489d0
 ---
 

@@ -1109,7 +1109,11 @@ public:
     // project's, played over and over, in step with the transport when it
     // plays; another sound, or no tempo, as it is.
     [[nodiscard]] cydaw::base::Result startSamplePreview(
-        const cydaw::base::File& file, double startSeconds = 0.0, const SamplePreviewTempo& tempo = {});
+        const cydaw::base::File& file, double startSeconds, const SamplePreviewTempo& tempo);
+    [[nodiscard]] cydaw::base::Result startSamplePreview(
+        const cydaw::base::File& file, double startSeconds = 0.0) {
+        return startSamplePreview(file, startSeconds, SamplePreviewTempo{});
+    }
     // The loop being auditioned at the project's tempo: its beats, else 0.
     [[nodiscard]] int samplePreviewLoopBeats() const noexcept;
     // The device's rate, as the audition plays at it.

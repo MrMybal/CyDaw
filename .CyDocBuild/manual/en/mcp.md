@@ -2,9 +2,11 @@
 id: mcp
 title: AI assistant, command line and MCP
 description: Use the same CyDaw session tools from the assistant, terminal and an external MCP client.
-section: Develop / Public API
 order: 100
-parent: developer-api
+kind: guide
+previous: sync
+next:
+section: Manual / Connections and assistance
 revision: 25a331a57a124715
 ---
 

@@ -4,6 +4,9 @@ title: Cinema: sound to picture
 description: Place editable sounds against video frames and bus containers.
 section: Manual / Dedicated modes
 order: 22
+kind: guide
+previous: welcome
+next: import-export
 revision: 52e81bb062439e59
 ---
 

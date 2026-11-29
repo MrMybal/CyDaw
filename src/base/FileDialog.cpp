@@ -1,4 +1,10 @@
 #include <cydaw/base/FileDialog.h>
+#if defined(__linux__)
+#include <cydaw/base/Process.h>
+#include <atomic>
+#include <chrono>
+#include <thread>
+#endif
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -8,7 +14,11 @@
 #endif
 namespace cydaw::base {
 struct FileDialog::State {
+#if defined(__linux__)
+  std::atomic_bool alive{true};
+#else
   bool alive = true;
+#endif
 #if defined(_WIN32)
   IFileDialog *dialog{};
 #endif
@@ -32,6 +42,37 @@ void FileDialog::launchAsync(int flags,
   auto state = state_;
   const auto title = title_, filter = filter_;
   const auto initial = initial_;
+#if defined(__linux__)
+  // Zenity uses the desktop's file chooser; the process never blocks the UI.
+  std::thread([this,state,title,filter,initial,flags,callback=std::move(callback)] {
+    TextList arguments{"zenity","--file-selection","--title="+title};
+    if(initial!=File{})arguments.add("--filename="+initial.getFullPathName()+(initial.isDirectory()?"/":""));
+    if(flags&FileDialogFlags::canSelectDirectories)arguments.add("--directory");
+    else if(filter.isNotEmpty())arguments.add("--file-filter="+filter.replace(";"," "));
+    if(flags&FileDialogFlags::saveMode)arguments.add("--save");
+    if(flags&FileDialogFlags::warnAboutOverwriting)arguments.add("--confirm-overwrite");
+    if(flags&FileDialogFlags::canSelectMultipleItems){arguments.add("--multiple");arguments.add("--separator=\n");}
+    ChildProcess process;
+    Array<File> results;
+    if(state->alive&&process.start(arguments)) {
+      std::string output;char buffer[4096];
+      while(process.isRunning()) {
+        if(!state->alive){process.kill();process.waitForProcessToFinish(2000);return;}
+        if(auto n=process.readProcessOutput(buffer,sizeof(buffer));n>0)output.append(buffer,n);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      while(auto n=process.readProcessOutput(buffer,sizeof(buffer)))output.append(buffer,n);
+      if(process.getExitCode()==0)
+        for(const auto& line:TextList::fromLines(Text::fromUTF8(output.data(),int(output.size()))))
+          if(line.isNotEmpty())results.add(File(line));
+    }
+    EventLoop::post([this,state,results=std::move(results),callback=std::move(callback)]()mutable {
+      if(!state->alive)return;
+      results_=std::move(results);if(callback)callback(*this);
+    });
+  }).detach();
+  return;
+#endif
   EventLoop::post([this, state, title, filter, initial, flags,
                    callback = std::move(callback)] {
     if (!state->alive)

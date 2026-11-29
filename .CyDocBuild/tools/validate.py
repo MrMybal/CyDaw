@@ -16,7 +16,9 @@ def validate(root):
  need({p.name for p in root.iterdir()}=={'Documentation.html','DocAI.md','DocData','index.html'},'Public layout must contain only reader, sidecar, data and compatibility index')
  data=load('manifest.json');routes=load('routes.json');info=load('build-info.json')
  need(info['format']=='CyDAW CyDoc Export','Export identity')
- need(info['modules']==['image'],'Unexpected modules')
+ pin=json.loads((WORK/'vendor/cydoc.json').read_text(encoding='utf-8'))
+ need(info['modules']==pin['modules']==['image','graph'],'Unexpected modules')
+ need(info['cydoc']==pin['revision'] and info['cydocVersion']==pin['version']=='0.2.0','Reader version differs from the pinned package')
  need(data['defaultLocale']=='en' and {x['code'] for x in data['locales']}=={'en','fr'},'Complete English/French required')
  pages={(p['locale'],p['id']):p for p in data['pages']};need(len(pages)==len(data['pages']),'Duplicate identities')
  anchors=lambda p:set(h['id'] for h in p['headings'])|set(p.get('anchors',[]))
@@ -31,6 +33,9 @@ def validate(root):
   need(en['text']!=fr['text'],'Copied original-language page: '+key)
   need([x['id'] for x in en['headings']]==[x['id'] for x in fr['headings']],'Translated anchors differ: '+key)
   need(en.get('parent')==fr.get('parent'),'Translated hierarchy differs: '+key)
+  need(en.get('previous')==fr.get('previous') and en.get('next')==fr.get('next'),'Translated reading path differs: '+key)
+  media=lambda p:set(re.findall(r'data-cydoc-id="([^"]+)"',p['html']))
+  need(media(en)==media(fr),'Translated media identities differ: '+key)
   need(en['revision']==fr.get('sourceRevision'),'Translation not current: '+key)
   original=WORK/'manual/en'/(key+'.md')
   if original.is_file():
@@ -53,12 +58,19 @@ def validate(root):
   for src in re.findall(r'(?:src|poster)="([^"]+)"',page['html']):need(src.startswith('assets/') and (dataRoot/src).is_file(),'Missing/nonlocal asset: '+src)
  for entry in routes['pages']:
   for locale in entry['title']:need(set(entry['anchors'][locale])==anchors(pages[(locale,entry['id'])]),'Native route mismatch')
+ contract=json.loads((WORK/'internal/public-addresses.json').read_text(encoding='utf-8'))
+ for key,locales in contract['pages'].items():
+  for locale,previous in locales.items():
+   page=pages.get((locale,key));need(page,'Removed public page: '+key)
+   need(set(previous['anchors'])<=anchors(page),'Removed public anchor: '+locale+'/'+key)
+   need(set(previous['media'])<=set(re.findall(r'data-cydoc-id="([^"]+)"',page['html'])),'Removed public media: '+locale+'/'+key)
+ for alias,target in contract['aliases'].items():need(data.get('aliases',{}).get(alias)==target,'Changed public alias: '+alias)
  html=(root/'Documentation.html').read_text(encoding='utf-8')
  need('DocData/viewer.js' in html and 'DocData/data.js' in html and 'type="module"' not in html,'Reader bootstrap must work through file://')
  need(not re.search(r'(?:src|href)="https?://',html),'Remote reader dependency')
  need(not any('three' in name.lower() or name.endswith(('.h','.cpp','.py','.ts')) or '.CyDocBuild' in name for name in actual),'Private code/dependency leaked into export')
- need((dataRoot/'media-image.js').is_file(),'Image reader missing')
- need(not any((dataRoot/('media-'+m+'.js')).exists() for m in ('mesh','gallery','video','gif','graph')),'Unused media reader shipped')
+ for module in pin['modules']:need((dataRoot/('media-'+module+'.js')).is_file(),'Missing media reader: '+module)
+ need(not any((dataRoot/('media-'+m+'.js')).exists() for m in ('mesh','gallery','video','gif')),'Unused media reader shipped')
  need('DocAI.md' in actual and 'Documentation integration notes' in (root/'DocAI.md').read_text(encoding='utf-8'),'AI sidecar missing')
  return dict(localizedPages=len(pages),bilingualTopics=len(ids),modules=info['modules'],languages=['en','fr'],rawSources=False)
 if __name__=='__main__':

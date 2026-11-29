@@ -4,6 +4,9 @@ title: Processings: audio and note scripts
 description: Audition reusable audio and MIDI processing steps.
 section: Manual / Dedicated modes
 order: 23
+kind: guide
+previous: welcome
+next: import-export
 revision: 2b0aa3259e24ab43
 ---
 

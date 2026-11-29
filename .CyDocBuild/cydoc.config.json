@@ -1,6 +1,6 @@
 {
   "name": "CyDAW",
-  "version": "0.78.0",
+  "version": "0.79.2",
   "logo": "assets/app-logo.png",
   "defaultLocale": "en",
   "locales": [
@@ -18,7 +18,8 @@
   "assets": "assets",
   "out": "../Documentation",
   "modules": [
-    "image"
+    "image",
+    "graph"
   ],
   "aliases": {
     "overview": "welcome",

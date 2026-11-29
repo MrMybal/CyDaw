@@ -5,12 +5,15 @@ description: Choose audio outputs, buffer size and MIDI inputs.
 section: Manual / Start here
 parent: welcome
 order: 1
-revision: 8fe7c4913878c8b8
+kind: guide
+previous: welcome
+next: workspace
+revision: 04288e069e5369d6
 ---
 
 ## Overview {#overview}
 
-Extract the whole Windows package before launching CyDAW 2.exe. Keep DLLs, fonts, documentation and the worker beside it. The Alpha uses Windows Audio/WASAPI; an optional backend appears only in a build that includes it. A moving meter does not prove that the selected hardware channels reach the speakers.
+Run the matching setup, or extract the complete portable archive before launching CyDaw. Keep DLLs, fonts, documentation and the worker beside it. Start with Windows Audio/WASAPI. ASIO is available in Windows packages built with that backend and its SDK; the available driver list depends on the build. A moving meter does not prove that the selected hardware channels reach the speakers.
 
 
 ~~~image
@@ -19,6 +22,22 @@ Extract the whole Windows package before launching CyDAW 2.exe. Keep DLLs, fonts
 
 *Check the entire output path.*
 
+
+## CyInstaller installation and updates {#updates}
+
+Choose the distribution that matches your use:
+
+| Distribution | Installation and updates | User data |
+| --- | --- | --- |
+| Windows setup or Linux .run | Run the offline setup. **Help > Check for updates** calls this installation’s `_cyinstall` engine. | Existing Windows AppData or Linux XDG locations and personal documents stay in place. |
+| Ubuntu .deb | Install the downloaded local package with APT. CyInstaller checks/downloads its next .deb and delegates installation to APT. No publisher APT repository is added. | Normal per-user XDG locations, outside `/opt/mrmybal.cydaw`. |
+| Managed portable ZIP | Extract the complete archive to a writable folder. Run CyDaw or the included **CyInstallerUpdate** helper. This copy updates directly through its own `_cyinstall` engine. | `UserData/config`, `data`, `cache`, `logs` and `Documents` inside this copy; keep the whole folder when moving it. |
+
+Updates use the configured public **MrMybal/CyDaw** repository over HTTPS and verify SHA-256. This GitHub mode has **no cryptographic publisher signature**. A failed check or altered file is rejected; it does not become an “up to date” result. Cached/offline results are identified.
+
+Opening **Help > Check for updates**, then **Open CyInstaller**, leaves the session running. **Later** leaves it usable. Accepting an update requests normal closure: save your work or cancel closure. CyInstaller applies it and relaunches CyDaw with `--cy-updated-from`. Startup is confirmed after interface/data initialization; repeated unconfirmed starts offer the available rollback. Portable updates and rollback preserve this copy’s declared UserData folders and do not change another copy. Keep project source media available too.
+
+**Older copies:** the previous public Alpha archives used global settings and had no managed portable updater. Keep those settings/projects backed up; the new portable starts with its own local settings and does not silently move the old profile. Local 0.79.1 Ed25519 test installations refuse a normal transition to unsigned GitHub metadata. Close the app, back up data, uninstall the old managed test copy while keeping configuration/data, then use the trusted new setup in an empty folder. Existing data paths stay unchanged. Do not delete or rewrite `_cyinstall` receipts to bypass this policy.
 
 ## Device, rate and buffer {#device}
 In Options > Audio settings choose the driver type, device, sample rate and buffer. Enable the output pair connected to the monitors. On multichannel hardware, outputs 1/2 may differ from the pair selected in its hardware mixer. Play a known signal quietly and check track, master, selected output and hardware monitor in that order.

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(CyDAW VERSION 0.79.0 LANGUAGES C CXX)
+project(CyDAW VERSION 0.79.2 LANGUAGES C CXX)
 
 
 # zstd's decoder (third_party/zstd, BSD): Zrythm's projects are compressed with it.
@@ -22,6 +22,7 @@ set_target_properties(cydaw_zstd PROPERTIES POSITION_INDEPENDENT_CODE ON)
 option(CYDAW_BUILD_TESTS "Build the dependency-free core tests" ON)
 option(CYDAW_BUILD_DESKTOP "Build CyDaw with native CyAudioCore audio and CyUI interface" ON)
 option(CYDAW_ENABLE_ASSISTANT "Build the CyMCPSDK assistant, CLI and MCP server" ON)
+option(CYDAW_AUTOMATIC_UPDATES "Check with the installed CyInstaller engine (managed installations only)" ON)
 set(cydaw_asio_default OFF)
 if(WIN32 AND CYDAW_BUILD_DESKTOP)
     set(cydaw_asio_default ON)
@@ -112,6 +113,11 @@ add_library(cydaw_base STATIC src/base/Platform.cpp src/base/Url.cpp src/base/Zi
 target_include_directories(cydaw_base PUBLIC include PRIVATE third_party)
 target_compile_features(cydaw_base PUBLIC cxx_std_20)
 target_link_libraries(cydaw_base PRIVATE cydaw_miniz ${CMAKE_DL_LIBS})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(CURL 7.85 REQUIRED)
+    target_sources(cydaw_base PRIVATE src/base/UrlLinux.cpp)
+    target_link_libraries(cydaw_base PRIVATE CURL::libcurl)
+endif()
 if(WIN32)
  target_link_libraries(cydaw_base PRIVATE winhttp shell32 user32)
 endif()
@@ -537,21 +543,35 @@ if(CYDAW_BUILD_TESTS)
         endif()
     endif()
     add_executable(cydaw_base_tests tests/BaseTests.cpp)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(cydaw_linux_url_probe tests/LinuxUrlProbe.cpp)
+        target_link_libraries(cydaw_linux_url_probe PRIVATE cydaw_base)
+        find_package(Python3 3.11 COMPONENTS Interpreter REQUIRED)
+        add_test(NAME cydaw_linux_http COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/linux_url_check.py" "$<TARGET_FILE:cydaw_linux_url_probe>")
+        cydaw_configure_test(cydaw_linux_http 60)
+    endif()
     target_link_libraries(cydaw_base_tests PRIVATE CyDAW::Core)
     add_test(NAME cydaw_base_tests COMMAND cydaw_base_tests)
     cydaw_configure_test(cydaw_base_tests 60)
 endif()
 
-if(CYDAW_BUILD_DESKTOP AND WIN32)
+if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     if(NOT TARGET cydaw_imgui)
         add_library(cydaw_imgui STATIC
             third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp
             third_party/imgui/imgui_tables.cpp third_party/imgui/imgui_widgets.cpp
-            third_party/imgui/imgui_demo.cpp third_party/imgui/backends/imgui_impl_win32.cpp
-            third_party/imgui/backends/imgui_impl_dx11.cpp)
+            third_party/imgui/imgui_demo.cpp)
         target_include_directories(cydaw_imgui PUBLIC third_party/imgui)
         target_compile_features(cydaw_imgui PUBLIC cxx_std_17)
-        target_link_libraries(cydaw_imgui PUBLIC d3d11 dxgi dwmapi d3dcompiler)
+        if(WIN32)
+            target_sources(cydaw_imgui PRIVATE third_party/imgui/backends/imgui_impl_win32.cpp third_party/imgui/backends/imgui_impl_dx11.cpp)
+            target_link_libraries(cydaw_imgui PUBLIC d3d11 dxgi dwmapi d3dcompiler)
+        else()
+            find_package(glfw3 3.3 REQUIRED)
+            find_package(OpenGL REQUIRED)
+            target_sources(cydaw_imgui PRIVATE third_party/imgui/backends/imgui_impl_glfw.cpp third_party/imgui/backends/imgui_impl_opengl3.cpp)
+            target_link_libraries(cydaw_imgui PUBLIC glfw OpenGL::GL)
+        endif()
     endif()
     if(NOT TARGET CyUI::Core)
         include("${CMAKE_CURRENT_SOURCE_DIR}/src/v2/CyUI.cmake")
@@ -560,15 +580,21 @@ if(CYDAW_BUILD_DESKTOP AND WIN32)
         # over the same engine, rendered with Direct3D 11 on the message thread.
         # src/v2 holds it.
         option(CYDAW_BUILD_V2 "Build CyDAW 2, the Dear ImGui interface" ON)
-        if(WIN32 AND CYDAW_BUILD_V2)
+        if(CYDAW_BUILD_V2)
             if(CYDAW_BUILD_TESTS)
                 find_package(Python3 3.12 REQUIRED COMPONENTS Interpreter)
             endif()
             add_executable(CyDAW2 WIN32)
+            include(cmake/CyModelHub.cmake)
+            target_link_libraries(CyDAW2 PRIVATE cydaw_modelhub_client)
+            cydaw_copy_modelhub_notices(CyDAW2)
             set(CYDAW_DESKTOP_RUNTIME_ROOT "${CMAKE_BINARY_DIR}/CyDAW2_artefacts" CACHE PATH
                 "Runtime output root; override to build beside an already running portable copy")
             set_target_properties(CyDAW2 PROPERTIES OUTPUT_NAME "CyDAW 2"
                 RUNTIME_OUTPUT_DIRECTORY "${CYDAW_DESKTOP_RUNTIME_ROOT}/$<CONFIG>")
+            if(NOT WIN32)
+                set_target_properties(CyDAW2 PROPERTIES OUTPUT_NAME "CyDaw" INSTALL_RPATH "$ORIGIN/lib")
+            endif()
             if(CYDAW_ENABLE_ASSISTANT)
                 include(cmake/CyMCPSDK.cmake)
                 find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
@@ -595,12 +621,15 @@ if(CYDAW_BUILD_DESKTOP AND WIN32)
                 endforeach()
                 cydaw_copy_cymcp_notices(CyDAW2)
                 if(CYDAW_BUILD_TESTS)
+                    add_executable(cydaw_assistant_mcp_probe tests/AssistantMcpProbe.cpp)
+                    target_link_libraries(cydaw_assistant_mcp_probe PRIVATE CyMCP::MCP)
                     set_property(SOURCE src/v2/Assistant.cpp src/v2/Main.cpp APPEND PROPERTY
                         COMPILE_DEFINITIONS CYDAW_ASSISTANT_TESTING=1)
                     add_test(NAME cydaw2_assistant COMMAND "${Python3_EXECUTABLE}"
                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_assistant_check.py"
-                        --exe "$<TARGET_FILE:CyDAW2>" --cli "$<TARGET_FILE:cydawctl>")
-                    set_tests_properties(cydaw2_assistant PROPERTIES TIMEOUT 100)
+                        --exe "$<TARGET_FILE:CyDAW2>" --cli "$<TARGET_FILE:cydawctl>"
+                        --probe "$<TARGET_FILE:cydaw_assistant_mcp_probe>")
+                    set_tests_properties(cydaw2_assistant PROPERTIES TIMEOUT 150)
                 endif()
 
             endif()
@@ -608,7 +637,13 @@ if(CYDAW_BUILD_DESKTOP AND WIN32)
             cydaw_native_desktop_resources(CyDAW2)
             # Header-only Link transport (no audio sharing) and JACK's dynamically loaded control API.
             include("${CMAKE_CURRENT_SOURCE_DIR}/third_party/ableton-link/AbletonLinkConfig.cmake")
-            target_link_libraries(CyDAW2 PRIVATE Ableton::Link ws2_32 iphlpapi advapi32)
+            target_link_libraries(CyDAW2 PRIVATE Ableton::Link)
+            if(WIN32)
+                target_link_libraries(CyDAW2 PRIVATE ws2_32 iphlpapi advapi32)
+                target_sources(CyDAW2 PRIVATE src/v2/ImGuiHost.cpp src/v2/ProjectFileAssociation.cpp)
+            else()
+                target_sources(CyDAW2 PRIVATE src/v2/ImGuiHostLinux.cpp src/v2/ProjectFileAssociationLinux.cpp)
+            endif()
             include("${CMAKE_CURRENT_SOURCE_DIR}/src/v2/FFmpeg.cmake")
             target_compile_definitions(CyDAW2 PRIVATE ASIO_STANDALONE)
             target_include_directories(CyDAW2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/jack-transport/include")
@@ -618,9 +653,10 @@ if(CYDAW_BUILD_DESKTOP AND WIN32)
             target_link_libraries(CyDAW2 PRIVATE CyAudioCore::Plugins cydaw_plugin_host)
             target_include_directories(CyDAW2 PRIVATE "${CYDAW_CYAUDIOCORE_SOURCE_DIR}/third_party/ysfx/include" "${CYDAW_CYAUDIOCORE_SOURCE_DIR}/third_party/ysfx/thirdparty/WDL/source")
             target_sources(CyDAW2 PRIVATE
+                src/v2/CyInstaller.cpp
+                src/v2/CyInstaller.h
                 src/v2/HelpDocumentation.cpp
                 src/v2/HelpDocumentation.h
-                src/v2/ProjectFileAssociation.cpp
                 src/v2/ProjectFileAssociation.h
                 src/v2/Main.cpp
                 src/v2/HiddenDesktop.cpp
@@ -646,7 +682,6 @@ if(CYDAW_BUILD_DESKTOP AND WIN32)
                 src/v2/ControllersView.cpp
                 src/v2/AppUi.cpp
                 src/v2/AppUi.h
-                src/v2/ImGuiHost.cpp
                 src/v2/ImGuiHost.h
                 src/v2/FramePacing.h
                 src/v2/Icons.h
@@ -814,11 +849,24 @@ if(CYDAW_BUILD_DESKTOP AND WIN32)
             target_compile_definitions(CyDAW2 PRIVATE
                 CYDAW_APPLICATION_NAME="CyDaw"
                 CYDAW_APPLICATION_VERSION="${PROJECT_VERSION}"
+                CYDAW_AUTOMATIC_UPDATES=$<BOOL:${CYDAW_AUTOMATIC_UPDATES}>
             )
             cydaw_configure_plugin_formats(CyDAW2)
             cydaw_configure_audio_backends(CyDAW2)
             if(CYDAW_BUILD_TESTS)
                 add_executable(cydaw_help_tests tests/HelpDocumentationTests.cpp src/v2/HelpDocumentation.cpp)
+                add_executable(cydaw_modelhub_probe tests/ModelHubClientProbe.cpp)
+                target_include_directories(cydaw_modelhub_probe PRIVATE third_party)
+                target_link_libraries(cydaw_modelhub_probe PRIVATE cydaw_modelhub_client)
+                target_compile_options(cydaw_modelhub_probe PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+                set(CYDAW_TEST_MODELHUB_SERVICE "" CACHE FILEPATH "Existing CyModelHubService for isolated local acceptance")
+                if(EXISTS "${CYDAW_TEST_MODELHUB_SERVICE}")
+                    add_test(NAME cydaw2_modelhub COMMAND "${Python3_EXECUTABLE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_modelhub_check.py"
+                        --exe "$<TARGET_FILE:CyDAW2>" --probe "$<TARGET_FILE:cydaw_modelhub_probe>"
+                        --service "${CYDAW_TEST_MODELHUB_SERVICE}" --output "${CMAKE_BINARY_DIR}/modelhub-checks-final")
+                    set_tests_properties(cydaw2_modelhub PROPERTIES TIMEOUT 180)
+                endif()
                 target_include_directories(cydaw_help_tests PRIVATE src/v2)
                 target_compile_features(cydaw_help_tests PRIVATE cxx_std_20)
                 target_link_libraries(cydaw_help_tests PRIVATE cydaw_base)

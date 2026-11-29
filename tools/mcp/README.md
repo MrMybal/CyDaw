@@ -6,6 +6,23 @@ Pour un client MCP Streamable HTTP, ouvrir **Aide → Assistant IA** dans CyDaw.
 
 Les instructions ci-dessous concernent les clients qui lancent la passerelle Python via stdio.
 
+Le serveur HTTP natif utilise **CyMCPSDK 0.7.5** et publie
+`http://127.0.0.1:<port>/.well-known/cymcp` sur son port existant. Cette annonce
+publique contient uniquement `protocol`, `name`, `version`, `path` et
+`requiresToken`, y compris avec les profils Jeton seul et Protégé. Elle ne
+contient ni jeton ni catalogue d’outils. `version` correspond à la version du
+serveur MCP renvoyée lors de l’initialisation. CyMCPHub gère le scan des ports ;
+CyDaw ne lance aucun scan MCP.
+
+La compilation utilise en priorité `../CyMCPSDK` (surcharge possible avec
+`CYDAW_CYMCPSDK_SOURCE_DIR`), sinon le dépôt GitHub à la révision
+`35d2d4fd85982d3d0ba278594e85fa37f325b4f2`. Le SDK est compilé depuis les sources ;
+son transport HTTP nécessite libcurl (`CURL_ROOT` peut désigner son installation).
+`cydawctl --version` indique la version et la révision réellement utilisées.
+Le test `cydaw2_assistant` vérifie aussi l’annonce et `probe_local_mcp` ;
+`tests/v2_assistant_check.py` accepte `--hub <CyMCPHubMcp.exe>` pour vérifier
+la détection par scan dans une configuration isolée.
+
 Un agent (Claude Code, Claude Desktop, tout client MCP) pilote CyDAW par
 ce serveur : ouvrir un projet ou un modèle, poser des pistes et des notes,
 placer des périphériques, tourner leurs paramètres, lancer le transport,

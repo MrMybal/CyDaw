@@ -29,22 +29,22 @@ std::string readArguments(std::istream& stream)
     return input;
 }
 
-cymcp::Json arguments(const std::wstring& arg)
+cymcp::Json arguments(const std::string& arg)
 {
-    if (arg == L"-")
+    if (arg == "-")
         return cymcp::parse_json(readArguments(std::cin), maxArguments);
-    if (arg.starts_with(L"@")) {
-        std::ifstream file(std::filesystem::path(arg.substr(1)), std::ios::binary);
+    if (arg.starts_with("@")) {
+        std::ifstream file(std::filesystem::u8path(arg.substr(1)), std::ios::binary);
         if (!file)
             throw cymcp::Error("FileError", "Cannot open the JSON arguments file");
         return cymcp::parse_json(readArguments(file), maxArguments);
     }
-    return cymcp::parse_json(cymcp::path_utf8(arg), maxArguments);
+    return cymcp::parse_json(arg, maxArguments);
 }
 
-int portNumber(const std::wstring& arg)
+int portNumber(const std::string& arg)
 {
-    const auto number = cymcp::path_utf8(arg.substr(7));
+    const auto number = arg.substr(7);
     int port = 0;
     const auto last = number.data() + number.size();
     const auto parsed = std::from_chars(number.data(), last, port);
@@ -66,16 +66,24 @@ cymcp::Json call(cymcp::McpClient& client, const std::string& tool, const cymcp:
 
 } // namespace
 
+#if defined(_WIN32)
 int wmain(int argc, wchar_t** argv)
+#else
+int main(int argc, char** argv)
+#endif
 {
     const auto* secret = std::getenv("CYDAW_MCP_TOKEN");
     const std::string token = secret ? secret : "";
     try {
         int port = 0;
-        std::vector<std::wstring> params;
+        std::vector<std::string> params;
         for (int i = 1; i < argc; ++i) {
-            const std::wstring arg(argv[i]);
-            if (arg.starts_with(L"--port=")) {
+            #if defined(_WIN32)
+            const auto arg=cymcp::path_utf8(argv[i]);
+#else
+            const std::string arg(argv[i]);
+#endif
+            if (arg.starts_with("--port=")) {
                 if (port != 0)
                     throw cymcp::Error("InvalidArguments", "Specify only one --port");
                 port = portNumber(arg);
@@ -83,26 +91,26 @@ int wmain(int argc, wchar_t** argv)
                 params.push_back(arg);
             }
         }
-        if (params.empty() || (params.size() == 1 && (params[0] == L"--help" || params[0] == L"help"))) {
+        if (params.empty() || (params.size() == 1 && (params[0] == "--help" || params[0] == "help"))) {
             std::cout << help;
             return 0;
         }
-        if (params.size() == 1 && params[0] == L"--version") {
+        if (params.size() == 1 && params[0] == "--version") {
             std::cout << cymcp::Json({{"sdkVersion", cymcp::version}, {"sdkRevision", CYDAW_MCP_REVISION}}).dump() << '\n';
             return 0;
         }
         const auto& command = params[0];
-        if (!((command == L"list" && params.size() == 1) || (command == L"describe" && params.size() == 2)
-              || (command == L"call" && (params.size() == 2 || params.size() == 3))))
+        if (!((command == "list" && params.size() == 1) || (command == "describe" && params.size() == 2)
+              || (command == "call" && (params.size() == 2 || params.size() == 3))))
             throw cymcp::Error("InvalidArguments", "Use cydawctl --help for the command syntax");
-        const auto name = params.size() > 1 ? cymcp::path_utf8(params[1]) : std::string{};
+        const auto name = params.size() > 1 ? params[1] : std::string{};
         const auto input = params.size() == 3 ? arguments(params[2]) : cymcp::Json::object();
         cymcp::Json result;
         if (port == 0) {
             const auto registry = cydaw::v2::makeAssistantRegistry();
-            if (command == L"list")
+            if (command == "list")
                 result = registry->describe();
-            else if (command == L"describe")
+            else if (command == "describe")
                 result = registry->describe(name);
             else if (name == "list_factory_effects")
                 result = registry->invoke(name, input);
@@ -113,9 +121,9 @@ int wmain(int argc, wchar_t** argv)
             cymcp::Cancellation deadline;
             deadline.deadline = cymcp::Clock::now() + std::chrono::seconds(35);
             client.connect(deadline);
-            if (command == L"list")
+            if (command == "list")
                 result = client.list_tools(deadline);
-            else if (command == L"describe")
+            else if (command == "describe")
                 result = client.get_tool(name, deadline);
             else
                 result = call(client, name, input, deadline);

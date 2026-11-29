@@ -5,6 +5,9 @@ description: Cut recordings, edit fades and stretch clips.
 section: Manual / Compose and edit
 parent: studio
 order: 6
+kind: guide
+previous: midi
+next: automation
 revision: 745766c4844489d0
 ---
 

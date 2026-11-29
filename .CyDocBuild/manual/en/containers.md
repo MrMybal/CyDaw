@@ -5,6 +5,9 @@ description: Arrange device chains in layers, splits and selectors.
 section: Manual / Instruments and effects
 parent: devices
 order: 19
+kind: guide
+previous: modulators
+next:
 revision: 272deb6392baaf46
 ---
 

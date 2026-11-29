@@ -4,6 +4,9 @@ title: Étendre et piloter CyDAW
 description: Choisir le contrat public des composants, contrôleurs ou automatismes.
 section: Développer / API publique
 order: 100
+kind: guide
+previous: workshop
+next:
 sourceRevision: 50dad86ee80c0b28
 ---
 

@@ -8,9 +8,26 @@
 #else
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 namespace cydaw::base {
+bool launchDesktopResource(const Text& uri) {
+#ifdef _WIN32
+ return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",uri.toWideCharPointer(),nullptr,nullptr,SW_SHOWNORMAL))>32;
+#else
+ const auto value=uri.toStdString();
+ const auto child=fork();
+ if(child==0) {
+  const auto grandchild=fork();
+  if(grandchild<0)_exit(1);
+  if(grandchild>0)_exit(0);
+  setsid();execlp("xdg-open","xdg-open",value.c_str(),static_cast<char*>(nullptr));_exit(127);
+ }
+ if(child<0)return false;
+ int status{};return waitpid(child,&status,0)==child&&WIFEXITED(status)&&WEXITSTATUS(status)==0;
+#endif
+}
 TextList commandLineArguments(int argc,char** argv) {
  TextList out;
 #ifdef _WIN32

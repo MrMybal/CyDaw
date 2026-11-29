@@ -192,6 +192,7 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=port)
     parser.add_argument("--clap-model", default=os.environ.get("CYDAW_TEST_CLAP_MODEL", ""))
     parser.add_argument("--clap-python", default=os.environ.get("CYDAW_TEST_CLAP_PYTHON", ""))
+    parser.add_argument("--modelhub-service", default=os.environ.get("CYDAW_TEST_MODELHUB_SERVICE", str(ROOT.parent / "CyModelHub/build/release/CyModelHubService.exe")))
     args = parser.parse_args()
     port = args.port
 
@@ -225,8 +226,8 @@ def main() -> int:
         # ---- The models: a test model whose licence asks to be accepted, a broken one, and CLAP when given.
         remote = scratch / "remote"
         (remote / "fake").mkdir(parents=True)
-        (remote / "fake" / "config.json").write_text('{"model": "fake"}', encoding="utf-8")
-        (remote / "fake" / "weights.bin").write_bytes(os.urandom(300_000))
+        (remote / "fake" / "config.json").write_text('{"model_type": "clap", "architectures": ["ClapModel"]}', encoding="utf-8")
+        (remote / "fake" / "pytorch_model.bin").write_bytes(os.urandom(300_000))
         (remote / "broken").mkdir(parents=True)
         (remote / "broken" / "weights.bin").write_bytes(b"not the expected file")
         clap_dir = Path(args.clap_model) if args.clap_model else None
@@ -254,7 +255,7 @@ def main() -> int:
             {"id": "fake", "version": "1", "title": "Fake model", "provider": "tests", "kind": "clap", "default": False,
              "description": {"fr": "test", "en": "test"}, "homepage": base, "licence": licence,
              "source": {"host": "127.0.0.1", "revision": "test", "baseUrl": base + "fake/"},
-             "files": [file_entry(remote / "fake" / name, name) for name in ("config.json", "weights.bin")],
+             "files": [file_entry(remote / "fake" / name, name) for name in ("config.json", "pytorch_model.bin")],
              "dimension": 512, "sampleRate": 48000, "windowSeconds": 10, "similarity": [0.05, 0.5]},
             {"id": "broken", "version": "1", "title": "Broken model", "provider": "tests", "kind": "clap",
              "description": {"fr": "test", "en": "test"}, "homepage": base,
@@ -275,11 +276,22 @@ def main() -> int:
         locations.write_text(json.dumps({"format": "CyDAW Locations", "version": 1, "folders": {
             "banks": str(banks), "downloads": str(scratch / "Downloads"), "cache": str(scratch / "Cache"),
             "aiModels": str(scratch / "Models")}}), encoding="utf-8")
-        environment = dict(os.environ, CYDAW_NO_RECOVERY="1", CYDAW_LOCATIONS_FILE=str(locations),
+        environment = dict(os.environ, APPDATA=str(scratch / "Roaming"), LOCALAPPDATA=str(scratch / "Local"),
+                           CYDAW_NO_RECOVERY="1", CYDAW_LOCATIONS_FILE=str(locations),
                            CYDAW_BANKS_REGISTRY=str(registry / "banks.json"),
                            CYDAW_SAMPLES_SETTINGS=str(scratch / "samples.settings"),
                            CYDAW_MODELS_CATALOGUE=str(catalogue_file))
         environment.pop("CYDAW_BANKS_DIR", None)
+        service = Path(args.modelhub_service)
+        modelhub_available = service.is_file()
+        if modelhub_available:
+            own_service = scratch / "hub-bin/CyModelHubService.exe"
+            own_service.parent.mkdir()
+            shutil.copy2(service, own_service)
+            environment.update(CYMODELHUB_DATA=str(scratch / "hub"), CYMODELHUB_SERVICE=str(own_service),
+                HF_HOME=str(scratch / "hf"), HF_HUB_CACHE=str(scratch / "hf/hub"),
+                OLLAMA_MODELS=str(scratch / "ollama"), USERPROFILE=str(scratch / "home"),
+                HOME=str(scratch / "home"), HF_TOKEN="")
         if real:
             environment["CYDAW_COMPANION_PYTHON"] = str(Path(args.clap_python))
         else:
@@ -291,7 +303,9 @@ def main() -> int:
         def status() -> dict:
             return need({"cmd": "samples_status"}, "samples status")
 
-        check(wait_for(lambda: status()["loaded"], 30), "the library is read")
+        # The full bundled instrument-map catalogue is read before this private
+        # six-sound library starts; allow its cold read on a busy developer disk.
+        check(wait_for(lambda: status()["loaded"], 120), "the library is read")
         need({"cmd": "sample_folders", "add": str(mine)}, "add a folder")
         check(wait_for(lambda: not status()["scanning"] and status()["samples"] == 6, 60),
               f"the banks and the folder are scanned (6 sounds: {status()['samples']})")
@@ -356,107 +370,119 @@ def main() -> int:
         # The person's category stays theirs.
         need({"cmd": "set_sample", "path": str(banks / "test-drums" / "Hats" / "Closed Hat.wav"), "category": "perc"}, "set category")
 
-        # ---- The models: licences, downloads, checks.
-        listed = need({"cmd": "ai_models"}, "models")
-        fake = next(model for model in listed["models"] if model["id"] == "fake")
-        check(fake["requiresAcceptance"] and fake["licence"] == "Test-Licence" and not fake["installed"],
-              "a model's licence is listed, it asks to be accepted, nothing is installed")
-        refused = request({"cmd": "ai_models", "install": "fake"})
-        check(not refused.get("ok") and "licen" in refused.get("error", "").lower(),
-              f"without its licence accepted it is refused ({refused.get('error')})")
-        # The test is the person here: its own test licence.
-        need({"cmd": "ai_models", "install": "fake", "acceptLicence": True}, "install fake")
-        check(wait_for(lambda: not need({"cmd": "ai_models"}, "models")["install"]["running"], 30), "the download ends")
-        listed = need({"cmd": "ai_models"}, "models")
-        fake = next(model for model in listed["models"] if model["id"] == "fake")
-        receipt = fake.get("receipt") or {}
-        check(fake["installed"] and receipt.get("licence", {}).get("acceptedByPerson") is True
-              and len(receipt.get("files", [])) == 2,
-              "installed, its receipt says the licence was accepted by the person and lists its files")
-        check(not any((scratch / "Downloads").rglob("*.part")), "nothing left in the downloads folder")
-        need({"cmd": "ai_models", "install": "broken"}, "install broken")
-        check(wait_for(lambda: not need({"cmd": "ai_models"}, "models")["install"]["running"], 30), "the broken download ends")
-        listed = need({"cmd": "ai_models"}, "models")
-        broken = next(model for model in listed["models"] if model["id"] == "broken")
-        check(not broken["installed"] and "SHA-256" in listed["install"]["error"],
-              f"a file that is not the one expected is refused ({listed['install']['error']})")
-        check(not (scratch / "Models" / "broken" / "1" / "weights.bin").exists(), "nothing of it is kept")
-
-        if not real:
-            # The fake model cannot run: the search says why, and CyDAW goes on.
-            need({"cmd": "ai_models", "use": "fake", "checkEngine": True}, "use fake")
-            check(wait_for(lambda: need({"cmd": "semantic_index"}, "index")["engine"]["checked"], 60),
-                  "the engine is checked")
-            engine = need({"cmd": "semantic_index"}, "index")["engine"]
-            if not engine["ready"]:
-                check(engine["error"] != "", f"a Python without torch or transformers is said not ready ({engine['error']})")
-            else:
-                # This Python has them: the fake model itself cannot load, and says so.
-                need({"cmd": "semantic_index", "start": True}, "index the fake")
-                check(wait_for(lambda: not need({"cmd": "semantic_index"}, "index")["running"], 180, 0.5), "the attempt ends")
-                index = need({"cmd": "semantic_index"}, "index")
-                check(index["error"] != "" and index["indexed"] == 0,
-                      f"a model that cannot load says why ({index['error'][:120]})")
-            check(need({"cmd": "ping"}, "ping") is not None, "CyDAW answers")
-            print("skip the real CLAP part (no --clap-model / --clap-python)", flush=True)
+        if not modelhub_available:
+            print("SKIP shared-model checks: provide --modelhub-service or CYDAW_TEST_MODELHUB_SERVICE", flush=True)
         else:
-            # ---- A real CLAP, installed as from Hugging Face.
-            need({"cmd": "ai_models", "install": "laion-clap"}, "install clap")
-            check(wait_for(lambda: not need({"cmd": "ai_models"}, "models")["install"]["running"], 300, 1.0),
-                  "CLAP downloaded and checked")
-            listed = need({"cmd": "ai_models", "use": "laion-clap", "checkEngine": True}, "use clap")
-            clap = next(model for model in listed["models"] if model["id"] == "laion-clap")
-            check(clap["installed"], f"CLAP is installed ({listed['install']['error']})")
-            check(wait_for(lambda: need({"cmd": "semantic_index"}, "index")["engine"]["checked"], 120),
-                  "the engine is checked")
-            engine = need({"cmd": "semantic_index"}, "index")["engine"]
-            check(engine["ready"], f"the engine is ready: torch {engine['torch']}, transformers {engine['transformers']}")
-            need({"cmd": "semantic_index", "start": True}, "index")
-            check(wait_for(lambda: not need({"cmd": "semantic_index"}, "index")["running"], 300, 1.0), "indexing ends")
-            # The count is made again each second.
-            wait_for(lambda: need({"cmd": "semantic_index"}, "index")["indexed"] == 6, 15, 0.5)
-            index = need({"cmd": "semantic_index"}, "index")
-            check(index["error"] == "" and index["indexed"] == 6 and index["total"] == 6,
-                  f"every sound indexed ({index['indexed']}/{index['total']}, {index['error'] or index['message']})")
-            check((scratch / "Cache" / "samples" / "semantic" / "laion-clap_htsat-unfused.cyvec").is_file(),
-                  "the vectors are kept in the cache")
-            answer = need({"cmd": "search_samples", "semantic": "kick drum", "limit": 6}, "semantic search", 300)
-            names = [item["name"] for item in answer["samples"]]
-            print("     kick drum ->", [(item["name"], round(item["score"])) for item in answer["samples"]], flush=True)
-            check(names[:1] == ["Deep Kick"] or names[:2] == ["Thing 01", "Deep Kick"],
-                  f"\"kick drum\" finds the kick first ({names[:3]})")
-            french = need({"cmd": "search_samples", "semantic": "grosse caisse", "limit": 3}, "french", 120)
-            check(french["english"] == "kick drum", f"French is put into English ({french['english']})")
-            hats = need({"cmd": "search_samples", "semantic": "closed hi-hat", "limit": 6}, "hat", 120)
-            print("     closed hi-hat ->", [(item["name"], round(item["score"])) for item in hats["samples"]], flush=True)
-            check([item["name"] for item in hats["samples"]].index("Closed Hat") < 3, "\"closed hi-hat\" finds the hat near the top")
-            like = need({"cmd": "search_samples", "similar": str(banks / "test-drums" / "Kicks" / "Deep Kick.wav"), "limit": 5},
-                        "similar", 120)
-            like_names = [item["name"] for item in like["samples"]]
-            print("     like Deep Kick ->", [(item["name"], round(item["score"])) for item in like["samples"]], flush=True)
-            check("Deep Kick" not in like_names and like_names[:1] == ["Thing 01"],
-                  f"the sound most like the kick is the other kick, itself left out ({like_names[:3]})")
-            # Categories: CLAP names only what nothing named.
-            need({"cmd": "semantic_index", "classify": True}, "classify")
-            check(wait_for(lambda: not need({"cmd": "semantic_index"}, "index")["running"], 120, 0.5), "classification ends")
-            time.sleep(0.5)
-            after = records_by_name(need({"cmd": "search_samples", "limit": 50}, "list")["samples"])
-            print("     Thing 01 ->", after["Thing 01"].get("category"), after["Thing 01"].get("classifier"), flush=True)
-            check(after["Deep Kick"]["category"] == "kick" and after["Snare Tight"]["category"] == "snare"
-                  and after["AltRecorder_Sus_F3_rr1_Main"]["category"] == "woodwinds",
-                  "the names' and the bank's categories stay")
-            check(after["Closed Hat"]["category"] == "perc", "the person's category stays")
-            check(after["Thing 01"]["category"] in ("", "kick", "tom", "perc", "drums")
-                  and (after["Thing 01"]["category"] == "" or after["Thing 01"]["classifier"] == "clap"),
-                  "the unnamed sound gets a drum category from CLAP, or none when unsure")
-            still = need({"cmd": "ping"}, "ping")
-            check(still is not None, "CyDAW answers")
+            # ---- The models: licences, downloads, checks.
+            listed = need({"cmd": "ai_models"}, "models")
+            fake = next(model for model in listed["models"] if model["id"] == "fake")
+            check(fake["requiresAcceptance"] and fake["licence"] == "Test-Licence" and not fake["installed"],
+                  "a model's licence is listed, it asks to be accepted, nothing is installed")
+            refused = request({"cmd": "ai_models", "install": "fake"})
+            check(not refused.get("ok") and "licen" in refused.get("error", "").lower(),
+                  f"without its licence accepted it is refused ({refused.get('error')})")
+            # The test is the person here: its own test licence.
+            need({"cmd": "ai_models", "install": "fake", "acceptLicence": True}, "install fake")
+            check(wait_for(lambda: not need({"cmd": "ai_models"}, "models")["install"]["running"], 30), "the download ends")
+            listed = need({"cmd": "ai_models"}, "models")
+            fake = next(model for model in listed["models"] if model["id"] == "fake")
+            receipt = fake.get("receipt") or {}
+            check(fake["installed"] and receipt.get("licence", {}).get("acceptedByPerson") is True
+                  and len(receipt.get("files", [])) == 2,
+                  "installed, its receipt says the licence was accepted by the person and lists its files")
+            check(not any((scratch / "Downloads").rglob("*.part")), "nothing left in the downloads folder")
+            need({"cmd": "ai_models", "install": "broken"}, "install broken")
+            check(wait_for(lambda: not need({"cmd": "ai_models"}, "models")["install"]["running"], 30), "the broken download ends")
+            listed = need({"cmd": "ai_models"}, "models")
+            broken = next(model for model in listed["models"] if model["id"] == "broken")
+            check(not broken["installed"] and any(code in listed["install"]["error"] for code in ("SHA-256", "HashMismatch")),
+                  f"a file that is not the one expected is refused ({listed['install']['error']})")
+            check(not (scratch / "Models" / "broken" / "1" / "weights.bin").exists(), "nothing of it is kept")
+
+            if not real:
+                # The fake model cannot run: the search says why, and CyDAW goes on.
+                need({"cmd": "ai_models", "use": "fake", "checkEngine": True}, "use fake")
+                check(wait_for(lambda: need({"cmd": "semantic_index"}, "index")["engine"]["checked"], 60),
+                      "the engine is checked")
+                engine = need({"cmd": "semantic_index"}, "index")["engine"]
+                if not engine["ready"]:
+                    check(engine["error"] != "", f"a Python without torch or transformers is said not ready ({engine['error']})")
+                else:
+                    # This Python has them: the fake model itself cannot load, and says so.
+                    need({"cmd": "semantic_index", "start": True}, "index the fake")
+                    check(wait_for(lambda: not need({"cmd": "semantic_index"}, "index")["running"], 180, 0.5), "the attempt ends")
+                    index = need({"cmd": "semantic_index"}, "index")
+                    check(index["error"] != "" and index["indexed"] == 0,
+                          f"a model that cannot load says why ({index['error'][:120]})")
+                check(need({"cmd": "ping"}, "ping") is not None, "CyDAW answers")
+                print("skip the real CLAP part (no --clap-model / --clap-python)", flush=True)
+            else:
+                # ---- A real CLAP, installed as from Hugging Face.
+                need({"cmd": "ai_models", "install": "laion-clap"}, "install clap")
+                check(wait_for(lambda: not need({"cmd": "ai_models"}, "models")["install"]["running"], 300, 1.0),
+                      "CLAP downloaded and checked")
+                listed = need({"cmd": "ai_models", "use": "laion-clap", "checkEngine": True}, "use clap")
+                clap = next(model for model in listed["models"] if model["id"] == "laion-clap")
+                check(clap["installed"], f"CLAP is installed ({listed['install']['error']})")
+                check(wait_for(lambda: need({"cmd": "semantic_index"}, "index")["engine"]["checked"], 120),
+                      "the engine is checked")
+                engine = need({"cmd": "semantic_index"}, "index")["engine"]
+                check(engine["ready"], f"the engine is ready: torch {engine['torch']}, transformers {engine['transformers']}")
+                need({"cmd": "semantic_index", "start": True}, "index")
+                check(wait_for(lambda: not need({"cmd": "semantic_index"}, "index")["running"], 300, 1.0), "indexing ends")
+                # The count is made again each second.
+                wait_for(lambda: need({"cmd": "semantic_index"}, "index")["indexed"] == 6, 15, 0.5)
+                index = need({"cmd": "semantic_index"}, "index")
+                check(index["error"] == "" and index["indexed"] == 6 and index["total"] == 6,
+                      f"every sound indexed ({index['indexed']}/{index['total']}, {index['error'] or index['message']})")
+                check((scratch / "Cache" / "samples" / "semantic" / "laion-clap_htsat-unfused.cyvec").is_file(),
+                      "the vectors are kept in the cache")
+                answer = need({"cmd": "search_samples", "semantic": "kick drum", "limit": 6}, "semantic search", 300)
+                names = [item["name"] for item in answer["samples"]]
+                print("     kick drum ->", [(item["name"], round(item["score"])) for item in answer["samples"]], flush=True)
+                check(names[:1] == ["Deep Kick"] or names[:2] == ["Thing 01", "Deep Kick"],
+                      f"\"kick drum\" finds the kick first ({names[:3]})")
+                french = need({"cmd": "search_samples", "semantic": "grosse caisse", "limit": 3}, "french", 120)
+                check(french["english"] == "kick drum", f"French is put into English ({french['english']})")
+                hats = need({"cmd": "search_samples", "semantic": "closed hi-hat", "limit": 6}, "hat", 120)
+                print("     closed hi-hat ->", [(item["name"], round(item["score"])) for item in hats["samples"]], flush=True)
+                check([item["name"] for item in hats["samples"]].index("Closed Hat") < 3, "\"closed hi-hat\" finds the hat near the top")
+                like = need({"cmd": "search_samples", "similar": str(banks / "test-drums" / "Kicks" / "Deep Kick.wav"), "limit": 5},
+                            "similar", 120)
+                like_names = [item["name"] for item in like["samples"]]
+                print("     like Deep Kick ->", [(item["name"], round(item["score"])) for item in like["samples"]], flush=True)
+                check("Deep Kick" not in like_names and like_names[:1] == ["Thing 01"],
+                      f"the sound most like the kick is the other kick, itself left out ({like_names[:3]})")
+                # Categories: CLAP names only what nothing named.
+                need({"cmd": "semantic_index", "classify": True}, "classify")
+                check(wait_for(lambda: not need({"cmd": "semantic_index"}, "index")["running"], 120, 0.5), "classification ends")
+                time.sleep(0.5)
+                after = records_by_name(need({"cmd": "search_samples", "limit": 50}, "list")["samples"])
+                print("     Thing 01 ->", after["Thing 01"].get("category"), after["Thing 01"].get("classifier"), flush=True)
+                check(after["Deep Kick"]["category"] == "kick" and after["Snare Tight"]["category"] == "snare"
+                      and after["AltRecorder_Sus_F3_rr1_Main"]["category"] == "woodwinds",
+                      "the names' and the bank's categories stay")
+                check(after["Closed Hat"]["category"] == "perc", "the person's category stays")
+                check(after["Thing 01"]["category"] in ("", "kick", "tom", "perc", "drums")
+                      and (after["Thing 01"]["category"] == "" or after["Thing 01"]["classifier"] == "clap"),
+                      "the unnamed sound gets a drum category from CLAP, or none when unsure")
+                still = need({"cmd": "ping"}, "ping")
+                check(still is not None, "CyDAW answers")
     except Exception as error:  # noqa: BLE001 - reported as a failure
         failures.append(f"{type(error).__name__}: {error}")
         print(f"FAIL {type(error).__name__}: {error}", flush=True)
     finally:
         if process is not None:
             close(process)
+        descriptor = scratch / "hub/service.json"
+        if descriptor.is_file():
+            try:
+                pid = json.loads(descriptor.read_text(encoding="utf-8")).get("pid", 0)
+                if pid:
+                    subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            except (OSError, ValueError):
+                pass
         shutil.rmtree(scratch, ignore_errors=True)
     print("all ok" if not failures else f"{len(failures)} failure(s)", flush=True)
     return 0 if not failures else 1

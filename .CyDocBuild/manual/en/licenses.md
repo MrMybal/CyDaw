@@ -4,7 +4,10 @@ title: Versions, licences and documentation
 description: Find application, plugin and sound-bank licence information.
 section: Manual / Reference
 order: 36
-revision: fe5c0abe106a0fdf
+kind: guide
+previous: welcome
+next:
+revision: 798f8a22c672a331
 ---
 
 ## Overview {#overview}
@@ -34,4 +37,4 @@ If a gesture differs from this guide or an image is outdated, report the applica
 
 Start again at [Welcome](doc:welcome), consult [troubleshooting](doc:troubleshooting) or [plugin limitations](doc:plugin-formats#limits).
 
-The CyDoc reader is MIT licensed; its licence and generation notices are shipped in Documentation/DocData/Licenses. See the [CyDoc repository](https://github.com/MrMybal/CyDoc).
+The CyDoc 0.2.0 reader is MIT licensed; its licence and generation notices are shipped in Documentation/DocData/Licenses. See the [CyDoc repository](https://github.com/MrMybal/CyDoc).

@@ -2,9 +2,12 @@
 id: interface-design
 title: Concevoir fenêtres et cartes module
 description: Concevoir la fenêtre du plugin et sa carte de module compacte.
-section: Manuel / Créer et connecter
 parent: workshop
 order: 26
+kind: guide
+previous: graphs
+next: plugin-formats
+section: Manuel / Créer des périphériques
 sourceRevision: c8dee75dd9f8b555
 ---
 

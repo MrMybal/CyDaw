@@ -278,8 +278,8 @@
         "fr": "Graphes, ports typés et valeurs exposées"
       },
       "group": {
-        "en": "Build and connect",
-        "fr": "Créer et connecter"
+        "en": "Create devices",
+        "fr": "Créer des périphériques"
       }
     },
     {
@@ -289,8 +289,8 @@
         "fr": "Atelier Plugin : du graphe au périphérique"
       },
       "group": {
-        "en": "Build and connect",
-        "fr": "Créer et connecter"
+        "en": "Create devices",
+        "fr": "Créer des périphériques"
       }
     },
     {
@@ -300,8 +300,8 @@
         "fr": "Concevoir fenêtres et cartes module"
       },
       "group": {
-        "en": "Build and connect",
-        "fr": "Créer et connecter"
+        "en": "Create devices",
+        "fr": "Créer des périphériques"
       }
     },
     {
@@ -311,8 +311,8 @@
         "fr": "Héberger, éditer JSFX et exporter"
       },
       "group": {
-        "en": "Build and connect",
-        "fr": "Créer et connecter"
+        "en": "Create devices",
+        "fr": "Créer des périphériques"
       }
     },
     {
@@ -322,8 +322,8 @@
         "fr": "Contrôleurs MIDI, OSC et matériels"
       },
       "group": {
-        "en": "Build and connect",
-        "fr": "Créer et connecter"
+        "en": "Connections and assistance",
+        "fr": "Connexions et assistance"
       }
     },
     {
@@ -333,8 +333,8 @@
         "fr": "Synchronisation du transport"
       },
       "group": {
-        "en": "Build and connect",
-        "fr": "Créer et connecter"
+        "en": "Connections and assistance",
+        "fr": "Connexions et assistance"
       }
     },
     {
@@ -344,8 +344,8 @@
         "fr": "Bibliothèque sonore et banques d’usine"
       },
       "group": {
-        "en": "Build and connect",
-        "fr": "Créer et connecter"
+        "en": "Instruments and effects",
+        "fr": "Instruments et effets"
       }
     },
     {
@@ -355,8 +355,8 @@
         "fr": "Recréer un son en instrument"
       },
       "group": {
-        "en": "Build and connect",
-        "fr": "Créer et connecter"
+        "en": "Instruments and effects",
+        "fr": "Instruments et effets"
       }
     },
     {
@@ -366,8 +366,8 @@
         "fr": "Enregistrer, importer et rendre"
       },
       "group": {
-        "en": "Build and connect",
-        "fr": "Créer et connecter"
+        "en": "Compose and edit",
+        "fr": "Composer et éditer"
       }
     },
     {

@@ -5,6 +5,9 @@ description: Shape wavetables and connect drag-and-drop modulation.
 section: Manual / Instruments and effects
 parent: synths
 order: 11
+kind: guide
+previous: synths
+next: sampler
 revision: 0235e3579eb1fee8
 ---
 

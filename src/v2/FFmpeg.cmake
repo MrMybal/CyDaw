@@ -1,4 +1,10 @@
 # Shared FFmpeg is a DAW-only dependency, never part of exported plugins.
+if(NOT WIN32)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(CYDAW_FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
+    target_link_libraries(CyDAW2 PRIVATE PkgConfig::CYDAW_FFMPEG)
+    return()
+endif()
 set(CYDAW_FFMPEG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffmpeg" CACHE PATH "FFmpeg SDK (include, lib, bin)")
 if(NOT EXISTS "${CYDAW_FFMPEG_ROOT}/include/libavcodec/avcodec.h")
     message(FATAL_ERROR "FFmpeg SDK missing. Run python tools/setup_ffmpeg.py, or set CYDAW_FFMPEG_ROOT to a shared LGPL SDK.")

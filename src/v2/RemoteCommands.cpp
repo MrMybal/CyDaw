@@ -7128,12 +7128,34 @@ cydaw::base::Value Commands::onSamples()
             set(entry, "files", static_cast<int>(model.files.size()));
             set(entry, "installed", models.installed(model.id));
             set(entry, "active", semantic.activeModel() == model.id);
-            set(entry, "folder", models.folderOf(model).getFullPathName());
-            set(entry, "receipt", models.receiptOf(model.id));
+            const auto shared = models.shared(model.id);
+            set(entry, "shared", shared);
+            // Shared paths are used by the local engine/UI, not published by
+            // the remote model catalogue. Keep its licence receipt metadata.
+            set(entry, "folder", shared ? cydaw::base::Text() : models.folderOf(model).getFullPathName());
+            auto receipt = models.receiptOf(model.id);
+            if (shared && receipt.getDynamicObject()) receipt.getDynamicObject()->removeProperty("path");
+            set(entry, "receipt", receipt);
             list.add(entry);
         }
         set(result, "models", list);
         set(result, "catalogue", models.catalogueFile().getFullPathName());
+        const auto hub = models.hubState();
+        auto shared = object();
+        set(shared, "connected", hub.connected);
+        set(shared, "error", hub.error);
+        set(shared, "code", hub.code);
+        set(shared, "total", static_cast<std::int64_t>(hub.total));
+        set(shared, "setup", modelHubSetupUrl);
+        cydaw::base::Array<cydaw::base::Value> entries;
+        for (const auto& model : hub.entries) {
+            auto item = object();
+            set(item, "id", model.id); set(item, "name", model.name);
+            set(item, "state", model.state); set(item, "format", model.format); set(item, "architecture", model.architecture);
+            entries.add(item);
+        }
+        set(shared, "models", entries);
+        set(result, "hub", shared);
         cydaw::base::Array<cydaw::base::Value> packages;
         for (const auto& package : models.enginePackages()) {
             auto entry = object();
@@ -7156,6 +7178,14 @@ cydaw::base::Value Commands::onSamples()
         return result;
     };
     if (command_ == "ai_models") {
+        if (flag("refreshHub", false)) {
+            cydaw::base::Text error;
+            if (!models.refreshHub(text("query"), error)) return fail(error);
+        }
+        if (has("selectShared")) {
+            cydaw::base::Text error;
+            if (!models.selectShared(text("selectShared"), flag("acceptLicence", false), error)) return fail(error);
+        }
         // {install: id, acceptLicence}: downloaded from its publisher. The
         // licence is the person's to accept: an agent passes acceptLicence only
         // when the person said so, having read it.

@@ -5,11 +5,12 @@ def main():
  p=argparse.ArgumentParser();p.add_argument('--exe',type=Path,required=True);p.add_argument('--output',type=Path,required=True);p.add_argument('--port',type=int,default=48064)
  p.add_argument('--assistant-enabled',action='store_true',help='The Help menu starts with the AI assistant entry.')
  a=p.parse_args();a.output.mkdir(parents=True,exist_ok=True)
- manual_row, shortcuts_row=(67,108) if a.assistant_enabled else (43,86)
+ # CyInstaller adds one row before Keyboard shortcuts.
+ manual_row, shortcuts_row=(67,126) if a.assistant_enabled else (43,104)
  with tempfile.TemporaryDirectory(prefix='cydaw-help-') as tmp:
   scratch=Path(tmp);locations=scratch/'locations.json'
   locations.write_text(json.dumps(dict(format='CyDAW Locations',version=1,folders={k:str(scratch/k) for k in ('cache','devices','pluginExports','presets','mixes','foundry','banks','downloads','companion','aiModels','soundModels','processings')})),encoding='utf-8')
-  env=dict(os.environ,CYDAW_NO_RECOVERY='1',CYDAW_SINGLE_VIEWPORT='1',CYDAW_LOCATIONS_FILE=str(locations),CYDAW_DJ_COLLECTION_FILE=str(scratch/'dj.json'),CYDAW_DJ_PROCESSING_FILE=str(scratch/'processing.json'),CYDAW_VIRTUAL_IO_FILE=str(scratch/'io.json'))
+  env=dict(os.environ,APPDATA=str(scratch/'Roaming'),LOCALAPPDATA=str(scratch/'Local'),CYDAW_NO_RECOVERY='1',CYDAW_SINGLE_VIEWPORT='1',CYDAW_LOCATIONS_FILE=str(locations),CYDAW_DJ_COLLECTION_FILE=str(scratch/'dj.json'),CYDAW_DJ_PROCESSING_FILE=str(scratch/'processing.json'),CYDAW_VIRTUAL_IO_FILE=str(scratch/'io.json'))
   startup=subprocess.STARTUPINFO();startup.dwFlags|=subprocess.STARTF_USESHOWWINDOW;startup.wShowWindow=0
   with (a.output/'app.log').open('w',encoding='utf-8') as log:
    app=subprocess.Popen([str(a.exe.resolve()),'--hidden','--silent','--language=en','--window-size=1800x1100',f'--control-port={a.port}'],cwd=scratch,env=env,startupinfo=startup,stdout=log,stderr=subprocess.STDOUT)

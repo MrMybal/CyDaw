@@ -2,9 +2,12 @@
 id: plugin-formats
 title: Héberger, éditer JSFX et exporter
 description: Héberger des plugins, éditer JSFX et exporter VST3, CLAP ou LV2.
-section: Manuel / Créer et connecter
 parent: workshop
 order: 27
+kind: guide
+previous: interface-design
+next:
+section: Manuel / Créer des périphériques
 sourceRevision: 8941284f0c35681c
 ---
 

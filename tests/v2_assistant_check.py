@@ -21,6 +21,9 @@ class Fixture(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path != "/v1/models":
+            self.send_error(404)
+            return
         reply = json.dumps({"data": [{"id": "cydaw-fixture"}]}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -34,6 +37,9 @@ class Fixture(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            self.send_error(404)
+            return
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = payload["messages"]
         if messages[-1]["content"] == "Exercise provider failure.":
@@ -163,6 +169,45 @@ def error_code(response):
     return json.loads(response["content"][0]["text"])["code"]
 
 
+def discovery(args, port, protected, version, env, folder, hub=False):
+    url = f"http://127.0.0.1:{port}"
+    expected = {"protocol": "mcp", "path": "/mcp", "name": "CyDaw",
+                "version": version["sdkVersion"], "requiresToken": protected}
+    # Public even with an absent or invalid credential. Exact fields exclude tools/secrets.
+    for headers in ({}, {"Authorization": "Bearer invalid-discovery-token"}):
+        with urlopen(Request(url + "/.well-known/cymcp", headers=headers), timeout=3) as response:
+            assert response.status == 200
+            assert response.headers["Cache-Control"] == "no-store"
+            assert json.load(response) == expected
+    for headers in ({"Host": "untrusted.example"}, {"Origin": "https://untrusted.example"}):
+        try:
+            urlopen(Request(url + "/.well-known/cymcp", headers=headers), timeout=3)
+        except HTTPError as error:
+            assert error.code == 403
+        else:
+            raise AssertionError("An untrusted discovery request was accepted")
+    if args.probe:
+        result = cli(args.probe, url + "/mcp", env=env)
+        assert result == {"status": "authentication_required" if protected else "active",
+                          "advertised": protected, "name": "CyDaw", "version": version["sdkVersion"]}, result
+    if args.hub and hub:
+        workspace = folder / "Hub workspace"
+        workspace.mkdir(exist_ok=True)
+        hub_env = dict(env, USERPROFILE=str(workspace))
+        for key in ("CODEX_HOME", "CYMCP_HUB_CONFIG", "CYMCP_HUB_WORKSPACE"):
+            hub_env.pop(key, None)
+        result = subprocess.run([args.hub, "--workspace", workspace, "--list"], env=hub_env,
+                                capture_output=True, text=True, encoding="utf-8", timeout=35, check=True)
+        servers = json.loads(result.stdout)["servers"]
+        detected = [server for server in servers if server.get("connection", {}).get("url") == url + "/mcp"]
+        assert len(detected) == 1, "CyDaw was not uniquely identified by the Hub port scan"
+        server = detected[0]
+        assert server["status"] == ("authentication_required" if protected else "verified"), server
+        assert server["serverName"] == "CyDaw" and server["serverVersion"] == version["sdkVersion"], server
+        assert "sourceFile" not in server, server
+        print(f"CyMCPHub port scan: CyDaw {'protected' if protected else 'tokenless'} detected", flush=True)
+
+
 def exercise_modes(args, peer, port, env, folder, track):
     media = folder / "Media"
     audio = media / "fixture.wav"
@@ -257,7 +302,11 @@ def instance(exe, environment, *arguments):
     finally:
         if process.poll() is None:
             process.terminate()
-        _, stderr = process.communicate(timeout=8)
+        try:
+            _, stderr = process.communicate(timeout=8)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            _, stderr = process.communicate(timeout=8)
         if process.returncode != 0 and stderr:
             print(stderr.decode("utf-8", errors="replace"))
 
@@ -265,7 +314,9 @@ def instance(exe, environment, *arguments):
 def run(args, folder, provider):
     assert "describe NAME" in cli(args.cli, "--help")
     version = cli(args.cli, "--version")
-    assert version["sdkVersion"] and version["sdkRevision"]
+    assert version["sdkVersion"] == "0.7.5" and version["sdkRevision"]
+    catalogue = {tool["name"] for tool in cli(args.cli, "list")}
+    assert {"session_status", "set_tempo", "list_tracks", "dj", "cinema", "foundry", "workshop"} <= catalogue
     assert cli(args.cli, "describe", "set_tempo")["inputSchema"]["required"] == ["bpm"]
     page = cli(args.cli, "call", "list_factory_effects", "-", data='{"limit":2}')
     assert len(page["effects"]) == 2 and page["nextOffset"] == 2, page
@@ -274,6 +325,8 @@ def run(args, folder, provider):
     token = secrets.token_hex(32)
     (folder / "Media").mkdir()
     env = dict(os.environ, APPDATA=str(folder / "Roaming"), LOCALAPPDATA=str(folder / "Local"),
+               HOME=str(folder / "home"), USERPROFILE=str(folder / "home"),
+               XDG_CONFIG_HOME=str(folder / "Roaming"), XDG_DATA_HOME=str(folder / "Local"),
                CYDAW_NO_RECOVERY="1", CYDAW_TEST_VIRTUAL_AUDIO="1",
                CYDAW_MCP_FILE_ROOT=str(folder / "Media"))
     env.pop("CYDAW_MCP_TOKEN", None)
@@ -281,7 +334,8 @@ def run(args, folder, provider):
     settings = folder / "Roaming/CyDAW/Assistant/mcp-settings.json"
 
     # Both a fresh configuration and an existing one without a profile use Free.
-    for previous in (None, {"previousSetting": True}, {"profile": None}):
+    for previous in (None, {"previousSetting": True}, {"profile": None},
+                     {"profile": "free", "previousSetting": True}):
         if previous is not None:
             settings.parent.mkdir(parents=True, exist_ok=True)
             settings.write_text(json.dumps(previous), encoding="utf-8")
@@ -289,19 +343,25 @@ def run(args, folder, provider):
         with instance(args.exe, env, f"--mcp-port={port}") as (process, legacy):
             peer = ExternalMcp(port)
             wait_for(peer.connect, 18, "default Free instance")
+            discovery(args, port, False, version, env, folder, hub=previous is None)
             assert process.poll() is None and legacy("status")["ok"]
             assert apply(peer, "session_status")["tempo"] > 0
             assert apply(peer, "set_tempo", {"bpm": 127})["tempo"] == 127
             assert apply(peer, "session_status")["tempo"] == 127
+            v1 = ExternalMcp(port)
+            v1.url = v1.url.replace("/mcp", "/v1")
+            assert apply(v1, "set_tempo", {"bpm": 128})["tempo"] == 128
             assert peer.tool("set_tempo", {"bpm": "invalid"})["isError"]
-            assert apply(peer, "session_status")["tempo"] == 127
+            assert apply(peer, "session_status")["tempo"] == 128
         if previous is not None:
             assert json.loads(settings.read_text("utf-8")) == previous
 
-    def require_token(port):
+    def require_token(port, path="/mcp"):
         for candidate in (None, secrets.token_hex(32)):
             try:
-                ExternalMcp(port, candidate).connect()
+                peer = ExternalMcp(port, candidate)
+                peer.url = peer.url.replace("/mcp", path)
+                peer.connect()
             except HTTPError as error:
                 assert error.code == 401
             else:
@@ -313,7 +373,13 @@ def run(args, folder, provider):
     with instance(args.exe, authenticated, f"--mcp-port={port}"):
         peer = ExternalMcp(port, token)
         wait_for(peer.connect, 18, "stored Protected instance")
+        discovery(args, port, True, version, env, folder, hub=True)
         require_token(port)
+        require_token(port, "/v1")
+        v1 = ExternalMcp(port, token)
+        v1.url = v1.url.replace("/mcp", "/v1")
+        assert apply(v1, "session_status")["tempo"] > 0
+        assert error_code(v1.tool("set_tempo", {"bpm": 127})) == "AccessDenied"
         assert apply(peer, "session_status")["tempo"] > 0
         denied = peer.tool("set_tempo", {"bpm": 127})
         assert error_code(denied) == "AccessDenied", denied
@@ -331,17 +397,44 @@ def run(args, folder, provider):
     with instance(args.exe, env, f"--mcp-port={port}", "--mcp-profile=local_controlled"):
         peer = ExternalMcp(port)
         wait_for(peer.connect, 18, "Local controlled instance")
+        discovery(args, port, False, version, env, folder)
         assert apply(peer, "session_status")["tempo"] > 0
         assert error_code(peer.tool("set_tempo", {"bpm": 127})) == "AccessDenied"
+        v1 = ExternalMcp(port)
+        v1.url = v1.url.replace("/mcp", "/v1")
+        assert error_code(v1.tool("set_tempo", {"bpm": 127})) == "AccessDenied"
     assert json.loads(settings.read_text("utf-8")) == {"profile": "protected"}
+
+    settings.write_text(json.dumps({"profile": "local_controlled", "previousSetting": True}), encoding="utf-8")
+    port = free_port()
+    with instance(args.exe, env, f"--mcp-port={port}", "--mcp-allow-edits"):
+        peer = ExternalMcp(port)
+        wait_for(peer.connect, 18, "stored Local controlled instance with edits enabled")
+        assert apply(peer, "set_tempo", {"bpm": 126})["tempo"] == 126
+    assert json.loads(settings.read_text("utf-8")) == {"profile": "local_controlled", "previousSetting": True}
+
+    # Preserve an unsupported explicit choice and fall back to Protected, never Free.
+    settings.write_text(json.dumps({"profile": "future-profile"}), encoding="utf-8")
+    port = free_port()
+    with instance(args.exe, authenticated, f"--mcp-port={port}"):
+        peer = ExternalMcp(port, token)
+        wait_for(peer.connect, 18, "unsupported stored profile")
+        require_token(port)
+        assert error_code(peer.tool("set_tempo", {"bpm": 127})) == "AccessDenied"
+    assert json.loads(settings.read_text("utf-8")) == {"profile": "future-profile"}
 
     settings.write_text(json.dumps({"profile": "token_only"}), encoding="utf-8")
     port = free_port()
     with instance(args.exe, authenticated, f"--mcp-port={port}"):
         peer = ExternalMcp(port, token)
         wait_for(peer.connect, 18, "stored Token only instance")
+        discovery(args, port, True, version, env, folder)
         require_token(port)
+        require_token(port, "/v1")
         assert apply(peer, "set_tempo", {"bpm": 127})["tempo"] == 127
+        v1 = ExternalMcp(port, token)
+        v1.url = v1.url.replace("/mcp", "/v1")
+        assert apply(v1, "set_tempo", {"bpm": 128})["tempo"] == 128
 
     port = free_port()
     report = folder / "Roaming/CyDAW/Assistant/check.json"
@@ -350,7 +443,7 @@ def run(args, folder, provider):
                   f"--assistant-check-port={provider.server_port}"):
         peer = ExternalMcp(port)
         wait_for(peer.connect, 18, "Free instance with chat enabled")
-        assert any(tool["name"] == "list_tracks" for tool in peer.request("tools/list")["tools"])
+        assert {tool["name"] for tool in peer.request("tools/list")["tools"]} == catalogue
         assert cli(args.cli, f"--port={port}", "describe", "set_tempo", env=env)["name"] == "set_tempo"
         tempo = cli(args.cli, f"--port={port}", "call", "set_tempo", "-", data='{"bpm":132}', env=env)
         assert tempo["tempo"] == 132, tempo
@@ -375,13 +468,15 @@ def run(args, folder, provider):
         metrics = report.with_name("metrics.jsonl")
         log = wait_for(lambda: metrics.read_text("utf-8"), 5, "performance records")
         assert "set_tempo" in log and token not in log and "Assistant QA" not in log and "Test clip" not in log
-    print("CyDaw Free, Local controlled, Token only, Protected, CLI and widget chat passed")
+    print("CyDaw discovery, SDK probe, Free, Local controlled, Token only, Protected, CLI and widget chat passed")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--cli", type=Path, required=True)
+    parser.add_argument("--probe", type=Path)
+    parser.add_argument("--hub", type=Path)
     parser.add_argument("--ffmpeg", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="cydaw-assistant-") as temporary, \

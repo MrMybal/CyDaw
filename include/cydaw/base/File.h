@@ -442,6 +442,8 @@ public:
     return File(std::filesystem::current_path());
   }
   static File getSpecialLocation(SpecialLocationType);
+  // Managed portable copies keep user state below their own executable directory.
+  static File getPortableRoot();
   static File createTempFile(const Text &extension = {});
   static char getSeparatorChar() {
     return char(std::filesystem::path::preferred_separator);

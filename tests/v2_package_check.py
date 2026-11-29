@@ -36,6 +36,9 @@ class PackageTests(unittest.TestCase):
                      'build/Licenses/CyAudioCore/LICENSE', 'build/Licenses/CyAudioCore/manifest.json',
                      'build/Licenses/CyDSP/LICENSE', 'build/Licenses/CyDSP/manifest.json',
                      'build/Licenses/CyUI/LICENSE', 'build/Licenses/CyUI/THIRD_PARTY_NOTICES.md',
+                     'build/Licenses/CyUI/third_party/jetbrains-mono/OFL.txt',
+                     'build/Licenses/CyModelHub/LICENSE-MIT',
+                     'build/Licenses/CyModelHub/nlohmann-LICENSE.MIT',
                      'build/Licenses/CyUI/third_party/texteditor/LICENSE',
                      'build/Licenses/CyUI/third_party/lexilla/License.txt',
                      'build/Licenses/CyUI/third_party/scintilla/License.txt',
@@ -51,8 +54,11 @@ class PackageTests(unittest.TestCase):
         shutil.copytree(source, self.root/'build/Documentation')
         self.patch = patch.object(pack, 'ROOT', self.root)
         self.patch.start()
+        self.publish_patch = patch.object(publish, 'ROOT', self.root)
+        self.publish_patch.start()
 
     def tearDown(self):
+        self.publish_patch.stop()
         self.patch.stop()
         self.temp.cleanup()
 
@@ -67,8 +73,10 @@ class PackageTests(unittest.TestCase):
             self.assertTrue(any(n.endswith('/Licenses/FFmpeg/sources/ffmpeg.tar.gz') for n in names))
             self.assertTrue(any(n.endswith('/ControlPlugins/Gamepads.cyctl') for n in names))
             self.assertTrue(any(n.endswith('/Licenses/CyUI/LICENSE') for n in names))
+            self.assertTrue(any(n.endswith('/Licenses/CyModelHub/LICENSE-MIT') for n in names))
+            self.assertTrue(any(n.endswith('/Licenses/CyUI/third_party/jetbrains-mono/OFL.txt') for n in names))
             self.assertTrue(any(n.endswith('/Licenses/CyUI/third_party/texteditor/LICENSE') for n in names))
-            for entry in ('Documentation.html', 'DocAI.md', 'DocData/data.js', 'DocData/viewer.js', 'DocData/media-image.js', 'DocData/routes.json', 'DocData/assets/studio-en.png', 'DocData/assets/studio-fr.png', 'DocData/Licenses/CyDoc-MIT.txt'):
+            for entry in ('Documentation.html', 'DocAI.md', 'DocData/data.js', 'DocData/viewer.js', 'DocData/media-image.js', 'DocData/media-graph.js', 'DocData/routes.json', 'DocData/assets/studio-en.png', 'DocData/assets/studio-fr.png', 'DocData/Licenses/CyDoc-MIT.txt'):
                 self.assertTrue(any(n.endswith('/Documentation/' + entry) for n in names), entry)
             self.assertFalse(any('/.CyDocBuild/' in n or '/docs/manual/' in n or n.endswith(('.cpp', '.h', '.py')) and '/Documentation/' in n for n in names))
         self.assertEqual(len(publish.verified_assets(self.root / 'out')), 3)
@@ -122,7 +130,19 @@ class PackageTests(unittest.TestCase):
             pack.package(self.root / 'build', self.root / 'out', True)
 
     def test_missing_cyui_licence_fails_before_packaging(self):
-        (self.root / 'build/Licenses/CyUI/LICENSE').unlink()
+        for name in ('LICENSE', 'third_party/jetbrains-mono/OFL.txt'):
+            with self.subTest(notice=name):
+                notice = self.root / 'build/Licenses/CyUI' / name
+                content = notice.read_bytes()
+                notice.unlink()
+                try:
+                    with self.assertRaises(FileNotFoundError):
+                        pack.package(self.root / 'build', self.root / 'out', True)
+                finally:
+                    notice.write_bytes(content)
+
+    def test_missing_modelhub_client_licence_fails_before_packaging(self):
+        (self.root / 'build/Licenses/CyModelHub/LICENSE-MIT').unlink()
         with self.assertRaises(FileNotFoundError):
             pack.package(self.root / 'build', self.root / 'out', True)
 

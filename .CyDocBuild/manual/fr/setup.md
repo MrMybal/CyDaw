@@ -5,12 +5,15 @@ description: Choisir les sorties audio, le tampon et les entrées MIDI.
 section: Manuel / Bien démarrer
 parent: welcome
 order: 1
-sourceRevision: 8fe7c4913878c8b8
+kind: guide
+previous: welcome
+next: workspace
+sourceRevision: 04288e069e5369d6
 ---
 
 ## Vue d’ensemble {#overview}
 
-Extraire tout le paquet Windows avant de lancer CyDAW 2.exe. Garder DLL, polices, documentation et worker à côté. L'Alpha utilise Windows Audio/WASAPI ; un backend facultatif n'apparaît que dans une compilation qui le contient. Un vumètre actif ne prouve pas que les canaux matériels choisis vont aux enceintes.
+Exécuter le setup adapté, ou extraire toute l’archive portable avant de lancer CyDaw. Garder DLL, polices, documentation et worker à côté. Commencer par Windows Audio/WASAPI. ASIO est disponible dans les paquets Windows compilés avec ce backend et son SDK ; la liste des pilotes dépend de la compilation. Un vumètre actif ne prouve pas que les canaux matériels choisis vont aux enceintes.
 
 
 ~~~image
@@ -19,6 +22,22 @@ Extraire tout le paquet Windows avant de lancer CyDAW 2.exe. Garder DLL, polices
 
 *Contrôler tout le trajet de sortie.*
 
+
+## Installation et mises à jour CyInstaller {#updates}
+
+Choisissez la distribution selon votre usage :
+
+| Distribution | Installation et mises à jour | Données utilisateur |
+| --- | --- | --- |
+| Setup Windows ou .run Linux | Exécuter le setup hors ligne. **Aide > Rechercher des mises à jour** appelle le moteur `_cyinstall` de cette installation. | Les emplacements AppData Windows ou XDG Linux existants et les documents personnels restent en place. |
+| .deb Ubuntu | Installer le paquet local téléchargé avec APT. CyInstaller recherche/télécharge le prochain .deb et confie son installation à APT. Aucun dépôt APT éditeur n’est ajouté. | Emplacements XDG normaux par utilisateur, hors de `/opt/mrmybal.cydaw`. |
+| ZIP portable géré | Extraire l’archive complète dans un dossier accessible en écriture. Lancer CyDaw ou **CyInstallerUpdate** fourni. Cette copie se met à jour directement avec son propre moteur `_cyinstall`. | `UserData/config`, `data`, `cache`, `logs` et `Documents` dans cette copie ; garder tout le dossier lors d’un déplacement. |
+
+Les mises à jour utilisent le dépôt public configuré **MrMybal/CyDaw** en HTTPS et vérifient les SHA-256. Ce mode GitHub **ne fournit pas de signature cryptographique de l’éditeur**. Un contrôle en échec ou un fichier altéré est refusé ; ce n’est pas un résultat « à jour ». Les résultats en cache/hors ligne sont identifiés.
+
+Ouvrir **Aide > Rechercher des mises à jour**, puis **Ouvrir CyInstaller**, laisse la session ouverte. **Plus tard** permet de continuer. Accepter une mise à jour demande la fermeture normale : enregistrer le travail ou annuler la fermeture. CyInstaller applique la mise à jour et relance CyDaw avec `--cy-updated-from`. Le démarrage est confirmé après initialisation de l’interface et des données ; plusieurs démarrages non confirmés proposent le retour arrière disponible. Mises à jour et retours arrière portables préservent les dossiers UserData déclarés de cette copie sans modifier une autre copie. Garder aussi les médias sources des projets.
+
+**Anciennes copies :** les archives Alpha publiques utilisaient les réglages globaux et n’avaient pas d’updater portable géré. Sauvegarder ces réglages/projets ; le nouveau portable démarre avec ses propres réglages locaux et ne déplace pas l’ancien profil silencieusement. Les installations d’essai Ed25519 locales 0.79.1 refusent une transition ordinaire vers des métadonnées GitHub non signées. Fermer l’application, sauvegarder les données, désinstaller l’ancienne copie gérée en conservant configuration/données, puis utiliser le nouveau setup de confiance dans un dossier vide. Les chemins de données existants restent inchangés. Ne supprimer ni réécrire les reçus `_cyinstall` pour contourner cette politique.
 
 ## Carte, fréquence et tampon {#device}
 Dans Options > Réglages audio choisir pilote, carte, fréquence et tampon. Activer la paire reliée aux enceintes. Sur une carte multicanal, les sorties 1/2 peuvent différer de la paire choisie dans son mixeur matériel. Lire un signal connu à faible niveau et contrôler dans l'ordre piste, master, sortie sélectionnée et monitoring matériel.

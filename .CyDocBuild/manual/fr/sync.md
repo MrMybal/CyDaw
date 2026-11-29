@@ -2,9 +2,12 @@
 id: sync
 title: Synchronisation du transport
 description: Suivre ou piloter un transport avec des protocoles compatibles.
-section: Manuel / Créer et connecter
 parent: controllers
 order: 29
+kind: guide
+previous: controllers
+next: mcp
+section: Manuel / Connexions et assistance
 sourceRevision: 20f63acaa1293747
 ---
 

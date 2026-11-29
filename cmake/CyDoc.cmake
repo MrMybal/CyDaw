@@ -1,6 +1,22 @@
 # CyDoc is required only at build time. Ship Documentation, never .CyDocBuild.
 function(cydaw_add_documentation target)
     find_package(Python3 3.11 COMPONENTS Interpreter REQUIRED)
+    set(CYDAW_PREBUILT_DOCUMENTATION "" CACHE PATH "Previously generated CyDoc Documentation directory")
+    if(CYDAW_PREBUILT_DOCUMENTATION)
+        if(NOT EXISTS "${CYDAW_PREBUILT_DOCUMENTATION}/DocData/integrity.json" OR
+           NOT EXISTS "${CYDAW_PREBUILT_DOCUMENTATION}/Documentation.html")
+            message(FATAL_ERROR "CYDAW_PREBUILT_DOCUMENTATION must contain the complete generated CyDoc site")
+        endif()
+        add_custom_target(cydaw_documentation
+            COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CYDAW_PREBUILT_DOCUMENTATION}" "${CMAKE_BINARY_DIR}/Documentation")
+        add_custom_target(cydaw_help_resources
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/.CyDocBuild/tools/install.py"
+                "${CYDAW_PREBUILT_DOCUMENTATION}" "$<TARGET_FILE_DIR:${target}>/Documentation"
+            DEPENDS cydaw_documentation
+            VERBATIM)
+        add_dependencies(${target} cydaw_help_resources)
+        return()
+    endif()
     find_program(CYDAW_DOC_NODE NAMES node REQUIRED)
     find_program(CYDAW_DOC_NPM NAMES npm.cmd npm REQUIRED)
     file(GLOB_RECURSE cydaw_doc_inputs CONFIGURE_DEPENDS
@@ -9,6 +25,7 @@ function(cydaw_add_documentation target)
         "${CMAKE_CURRENT_SOURCE_DIR}/.CyDocBuild/assets/*"
         "${CMAKE_CURRENT_SOURCE_DIR}/.CyDocBuild/tools/*.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/.CyDocBuild/tools/*.mjs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/.CyDocBuild/internal/public-addresses.json"
         "${CMAKE_CURRENT_SOURCE_DIR}/.CyDocBuild/vendor/*")
     add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/documentation.stamp"
             "${CMAKE_BINARY_DIR}/Documentation/Documentation.html"

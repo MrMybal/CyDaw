@@ -5,6 +5,9 @@ description: Transformer l’audio et le MIDI avec des traitements créatifs.
 section: Manuel / Instruments et effets
 parent: devices
 order: 16
+kind: guide
+previous: mixing-effects
+next: guitar-voice
 sourceRevision: 73914b87f10d1eae
 ---
 

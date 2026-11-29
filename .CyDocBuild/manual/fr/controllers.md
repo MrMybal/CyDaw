@@ -2,8 +2,11 @@
 id: controllers
 title: Contrôleurs MIDI, OSC et matériels
 description: Apprendre les commandes matérielles et configurer leur retour.
-section: Manuel / Créer et connecter
 order: 28
+kind: guide
+previous: welcome
+next: sync
+section: Manuel / Connexions et assistance
 sourceRevision: 9fceb317e72d3788
 ---
 

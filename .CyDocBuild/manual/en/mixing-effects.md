@@ -5,6 +5,9 @@ description: Balance dynamics, saturation and mastering colour.
 section: Manual / Instruments and effects
 parent: studio-effects
 order: 15
+kind: guide
+previous: studio-effects
+next: creative-effects
 revision: 111ac14b3fd8f3b3
 ---
 

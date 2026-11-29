@@ -5,6 +5,9 @@ description: Consulter les paramètres et ports typés des instruments natifs.
 section: Manuel / Référence
 parent: synths
 order: 37
+kind: guide
+previous: devices
+next:
 sourceRevision: 2452167cfe1ec554
 ---
 

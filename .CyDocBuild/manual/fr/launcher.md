@@ -5,6 +5,7 @@ description: Lancer des clips et des scènes sur les pistes du Studio.
 section: Manuel / Composer et éditer
 parent: studio
 order: 4
+kind: guide
 sourceRevision: ffd590db56d5aae1
 ---
 

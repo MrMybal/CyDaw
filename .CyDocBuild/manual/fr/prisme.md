@@ -5,6 +5,9 @@ description: Modeler les tables d’ondes et relier les modulations par glisser-
 section: Manuel / Instruments et effets
 parent: synths
 order: 11
+kind: guide
+previous: synths
+next: sampler
 sourceRevision: 0235e3579eb1fee8
 ---
 

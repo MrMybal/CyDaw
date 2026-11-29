@@ -2019,14 +2019,18 @@ TOOLS = [
     {
         "name": "ai_models",
         "description": ("Les modeles IA optionnels de la recherche semantique (CLAP) : liste, licence, "
-                        "taille, provenance, installe ou non, moteur Python. install: id telecharge le "
-                        "modele depuis son editeur ; import: id + folder le copie depuis un dossier qui "
-                        "l'a deja (verifie par SHA-256) ; cancel, remove: id, use: id, checkEngine. "
+                        "taille, provenance, installe ou non, moteur Python. refreshHub + query liste le "
+                        "catalogue partage ; selectShared choisit un identifiant ou nom compatible. "
+                        "install: id delegue a CyModelHub ; import: id + folder enregistre le dossier "
+                        "en place, sans copie (SHA-256). cancel, remove (copies privees), use, checkEngine. "
                         "IMPORTANT : ne passe jamais acceptLicence: true de toi-meme. Montre d'abord la "
                         "licence a la personne (licence, licenceUrl, licenceNote) et demande-lui ; un "
                         "telechargement demande aussi son accord (nom, source, taille)."),
         "inputSchema": {"type": "object",
                         "properties": {"install": {"type": "string"},
+                                       "refreshHub": {"type": "boolean"},
+                                       "query": {"type": "string"},
+                                       "selectShared": {"type": "string"},
                                        "import": {"type": "string"},
                                        "folder": {"type": "string"},
                                        "acceptLicence": {"type": "boolean"},

@@ -3,6 +3,7 @@
 #include <cydaw/audio/Denormals.h>
 #include <cydaw/base/EventLoop.h>
 #include <cydaw/base/File.h>
+#include <cydaw/base/Thread.h>
 #include <cydaw/base/LegacyPluginState.h>
 #include <cydaw/base/Platform.h>
 #include <cydaw/base/Process.h>

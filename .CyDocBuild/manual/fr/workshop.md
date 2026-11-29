@@ -2,9 +2,12 @@
 id: workshop
 title: Atelier Plugin : du graphe au périphérique
 description: Transformer un graphe de traitement en plugin réutilisable.
-section: Manuel / Créer et connecter
 order: 25
-sourceRevision: 45afcb3ac767b0d7
+kind: guide
+previous: welcome
+next: graphs
+section: Manuel / Créer des périphériques
+sourceRevision: e619099495f2e526
 ---
 
 ## Vue d’ensemble {#overview}
@@ -27,7 +30,33 @@ Ouvrir Atelier Plugin en haut, par Affichage ou F7. C'est un espace de création
 
 
 ## Démarrer et écouter {#start}
-Choisir effet pour audio entrée/sortie ; instrument pour MIDI vers audio. Faire d'abord le trajet minimal. Le simulateur fournit source de test, motif et clavier. Tester sur lie l'appareil à une piste compatible ; aucune piste détache l'écoute et garde deux copies. Modérer piste/master lors des premiers essais de feedback ou résonance.
+
+**Objectif :** écouter un trajet minimal avant de concevoir l’interface. **Pré-requis :** sortie audio réglée et niveau piste/master modéré. Commencer par un effet de gain permet de vérifier le trajet sans banque sonore.
+
+~~~steps
+{
+  "items": [
+    {
+      "title": "Choisir le rôle",
+      "body": "Créer un effet pour traiter de l’audio ; choisir instrument pour transformer des notes MIDI en audio.",
+      "result": "Le type choisi correspond à la source à tester.",
+      "troubleshooting": "Voir le [trajet pédagogique](doc:graphs#signal-example) pour distinguer notes, audio et valeurs."
+    },
+    {
+      "title": "Relier le minimum",
+      "body": "Pour un effet, relier entrée audio → gain → sortie audio. Pour un instrument, relier MIDI → instrument → sortie audio.",
+      "result": "Chaque sortie rejoint une entrée compatible ; le gain est non nul.",
+      "troubleshooting": "Inspecter le type et le nombre de canaux des ports ; vérifier la sortie avant d’ajouter des modules."
+    },
+    {
+      "title": "Écouter et comparer",
+      "body": "Utiliser source de test, motif ou clavier du simulateur selon le rôle. Tester sur lie les changements à une piste compatible ; aucune piste détache ce lien.",
+      "result": "L’effet laisse passer la source ou l’instrument produit du son ; arrêt des notes et bypass se comportent comme prévu.",
+      "troubleshooting": "Comparer au trajet sans effet et suivre le [diagnostic du silence](doc:troubleshooting#silence). Un fichier de bibliothèque et les instances des pistes restent des objets distincts."
+    }
+  ]
+}
+~~~
 
 ## Définir le produit {#product}
 Régler nom, auteur/fabricant, catégorie, description et identité stable. Définir E/S typées et seuls réglages utiles à l'utilisateur/hôte. Choisir des valeurs initiales musicales. Créer les programmes et tester leur rappel. Dessiner grande fenêtre et carte module ; un graphe nu avec paramètres publiés n'est pas encore une interface d'instrument conçue.

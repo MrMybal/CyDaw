@@ -6,6 +6,7 @@ from validate import validate
 
 def run(args,cwd=None):
  env=dict(os.environ);env['PATH']=str(Path(NODE).parent)+os.pathsep+env.get('PATH','')
+ env['npm_config_cache']=str(WORK/'cache/npm');env['npm_config_update_notifier']='false'
  subprocess.run([str(a) for a in args],cwd=cwd,env=env,check=True)
 def toolchain(cache,pin,offline=False):
  archive=(WORK/pin['archive']).resolve()
@@ -39,6 +40,12 @@ def main():
    marker=out/'DocData/build-info.json'
    managed=marker.is_file() and json.loads(marker.read_text(encoding='utf-8')).get('format')=='CyDAW CyDoc Export'
    if not managed and any(p.is_file() for p in out.rglob('*')):raise ValueError('Unmanaged documentation output: '+str(out))
+   if managed:
+    index=out/'DocData/integrity.json'
+    if not index.is_file():raise ValueError('Missing previous export inventory: '+str(out))
+    known=set(json.loads(index.read_text(encoding='utf-8'))['files'])|{'DocData/integrity.json'}
+    extra={p.relative_to(out).as_posix() for p in out.rglob('*') if p.is_file()}-known
+    if extra:raise ValueError('Preserve unrelated files before replacing the export: '+str(sorted(extra)))
    shutil.rmtree(out)
   shutil.copytree(project/'site',out)
  print('CyDAW documentation:',out/'Documentation.html',flush=True)

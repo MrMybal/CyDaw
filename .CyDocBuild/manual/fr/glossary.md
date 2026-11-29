@@ -4,6 +4,9 @@ title: Glossaire et unités
 description: Comprendre les unités audio et le vocabulaire de CyDAW.
 section: Manuel / Référence
 order: 35
+kind: guide
+previous: welcome
+next:
 sourceRevision: c0159b7901fa88ac
 ---
 

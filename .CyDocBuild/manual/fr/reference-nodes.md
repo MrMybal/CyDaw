@@ -5,6 +5,9 @@ description: Consulter les réglages des nœuds MIDI, contrôles et conteneurs.
 section: Manuel / Référence
 parent: graphs
 order: 39
+kind: guide
+previous: graphs
+next:
 sourceRevision: 304dab179f130caa
 ---
 

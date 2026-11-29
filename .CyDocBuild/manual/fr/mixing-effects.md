@@ -5,6 +5,9 @@ description: Équilibrer dynamique, saturation et couleur de mastering.
 section: Manuel / Instruments et effets
 parent: studio-effects
 order: 15
+kind: guide
+previous: studio-effects
+next: creative-effects
 sourceRevision: 111ac14b3fd8f3b3
 ---
 

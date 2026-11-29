@@ -2,9 +2,12 @@
 id: workshop
 title: Plugin workshop: from graph to device
 description: Turn a processing graph into a reusable plugin.
-section: Manual / Build and connect
 order: 25
-revision: 45afcb3ac767b0d7
+kind: guide
+previous: welcome
+next: graphs
+section: Manual / Create devices
+revision: e619099495f2e526
 ---
 
 ## Overview {#overview}
@@ -27,7 +30,33 @@ Open Plugin workshop from the top switch, View menu or F7. It is an authoring wo
 
 
 ## Start and audition {#start}
-Choose effect for audio input-to-output processing; choose instrument for MIDI-to-audio sound. Build the smallest working path first. In the simulator, use a test source or note pattern and the on-screen keyboard. Test on a track links changes to a chosen compatible track; None detaches the audition link and leaves separate copies. Keep track/master volume moderate when first testing feedback or resonance.
+
+**Goal:** hear a minimal signal path before designing the interface. **Before you start:** configure audio output and keep track/master levels low. A gain effect lets you check the path without a sample bank.
+
+~~~steps
+{
+  "items": [
+    {
+      "title": "Choose the role",
+      "body": "Create an effect to process audio; choose instrument to turn MIDI notes into audio.",
+      "result": "The selected role matches the source you will test.",
+      "troubleshooting": "See the [learning signal path](doc:graphs#signal-example) to distinguish notes, audio and values."
+    },
+    {
+      "title": "Connect the minimum",
+      "body": "For an effect, wire audio input → gain → audio output. For an instrument, wire MIDI → instrument → audio output.",
+      "result": "Each output reaches a compatible input; gain is nonzero.",
+      "troubleshooting": "Inspect port types and channel counts; verify the output before adding modules."
+    },
+    {
+      "title": "Listen and compare",
+      "body": "Use a test source, pattern or simulator keyboard as appropriate. Test on a track links changes to a compatible track; None detaches that link.",
+      "result": "The effect passes its source or the instrument sounds; note-off and bypass behave as intended.",
+      "troubleshooting": "Compare against the path without the effect and follow [silence diagnosis](doc:troubleshooting#silence). A library file and track instances remain separate objects."
+    }
+  ]
+}
+~~~
 
 ## Define the product {#product}
 Set name, author/vendor, category, description and stable plugin identity. Choose typed E/S and only the parameters the user/host should see. Make initial values musically useful. Create programs for meaningful variations and test loading them. Arrange both full-window and module-card surfaces; a bare graph with published values is not yet a designed instrument interface.

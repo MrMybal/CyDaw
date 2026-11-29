@@ -5,6 +5,9 @@ description: Connect LFOs, envelopes and macros to controls.
 section: Manual / Instruments and effects
 parent: devices
 order: 18
+kind: guide
+previous: guitar-voice
+next: containers
 revision: e888c958ccb1398f
 ---
 

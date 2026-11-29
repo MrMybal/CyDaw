@@ -27,6 +27,7 @@ public:
 private:
     void drawEngine();
     void drawModels();
+    void drawHub();
     void drawModel(const AiModel& model);
     void drawIndex();
     void drawConfirm();
@@ -36,6 +37,8 @@ private:
     UiState& state_;
     bool shown_ {};
     char python_[512] {};
+    char hubService_[1024] {};
+    char hubQuery_[512] {};
     // The model the confirmation is about, and the licence ticked for it.
     cydaw::base::Text confirming_;
     cydaw::base::Text accepted_;

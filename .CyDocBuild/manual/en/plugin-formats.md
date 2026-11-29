@@ -2,9 +2,12 @@
 id: plugin-formats
 title: Host plugins, edit JSFX and export
 description: Host plugins, edit JSFX and export VST3, CLAP or LV2.
-section: Manual / Build and connect
 parent: workshop
 order: 27
+kind: guide
+previous: interface-design
+next:
+section: Manual / Create devices
 revision: 8941284f0c35681c
 ---
 

@@ -2,10 +2,13 @@
 id: graphs
 title: Graphes, ports typés et valeurs exposées
 description: Relier les ports typés et exposer des valeurs comme réglages.
-section: Manuel / Créer et connecter
 parent: workshop
 order: 24
-sourceRevision: 1e2f2dae1c8bbf11
+kind: guide
+previous: workshop
+next: interface-design
+section: Manuel / Créer des périphériques
+sourceRevision: b27d3c38e31b8282
 ---
 
 ## Vue d’ensemble {#overview}
@@ -36,3 +39,160 @@ Enregistrer l'appareil réutilisable avec nom/catégorie. Un programme capture l
 La validation contrôle câblage, types et export. Compiler ne prouve pas un son utile : tester silence, note-off, bypass et fin. Certains usages de contrôles multiples/frontières fonctionnent dans CyDAW mais demandent un adaptateur d'export.
 
 Voir [Atelier](doc:workshop), [design d'interface](doc:interface-design) et [référence des nœuds](doc:reference-nodes).
+
+## Suivre un trajet de signal {#signal-example}
+
+Exemple pédagogique simplifié : MIDI → instrument → audio → gain → sortie. La branche de niveau transporte une valeur. Il explique les types de connexions ; il ne charge ni ne joue un appareil dans CyDaw.
+
+Sélectionnez un nœud pour lire son rôle et ouvrir le guide associé. La **vue textuelle** liste les ports et connexions et permet de chercher un nœud. Activez **Explorer le graphe** pour déplacer/zoomer ; les flèches déplacent, +/− zooment, Début cadre et Échap quitte l’exploration. L’agrandissement reste dans la fenêtre du manuel.
+
+~~~graph
+{
+  "id": "example-signal-chain",
+  "title": "Des notes au son",
+  "controls": "minimal",
+  "nodes": [
+    {
+      "id": "note-source",
+      "title": "Notes MIDI",
+      "description": "Le clip fournit notes, vélocités et fins de notes ; aucun audio.",
+      "x": 0,
+      "y": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "id": "midi",
+          "label": "MIDI",
+          "type": "data"
+        }
+      ],
+      "link": "doc:midi"
+    },
+    {
+      "id": "instrument",
+      "title": "Instrument",
+      "description": "Transforme les notes en audio. Vérifier son preset et sa tessiture.",
+      "x": 310,
+      "y": 0,
+      "inputs": [
+        {
+          "id": "midi",
+          "label": "MIDI",
+          "type": "data"
+        }
+      ],
+      "outputs": [
+        {
+          "id": "audio",
+          "label": "Audio",
+          "type": "data"
+        }
+      ],
+      "link": "doc:synths"
+    },
+    {
+      "id": "gain",
+      "title": "Gain",
+      "description": "Reçoit l’audio et une valeur de niveau ; une valeur nulle peut rendre la chaîne muette.",
+      "x": 620,
+      "y": 0,
+      "inputs": [
+        {
+          "id": "audio",
+          "label": "Audio",
+          "type": "data"
+        },
+        {
+          "id": "amount",
+          "label": "Valeur",
+          "type": "float"
+        }
+      ],
+      "outputs": [
+        {
+          "id": "audio",
+          "label": "Audio",
+          "type": "data"
+        }
+      ],
+      "link": "doc:mixing"
+    },
+    {
+      "id": "output",
+      "title": "Sortie",
+      "description": "Envoie l’audio vers la suite du routage, puis la sortie matérielle choisie.",
+      "x": 930,
+      "y": 0,
+      "inputs": [
+        {
+          "id": "audio",
+          "label": "Audio",
+          "type": "data"
+        }
+      ],
+      "outputs": [],
+      "link": "doc:setup#device"
+    },
+    {
+      "id": "level",
+      "title": "Réglage de niveau",
+      "description": "Fournit une valeur de contrôle, pas des notes ni un signal audio.",
+      "x": 310,
+      "y": 200,
+      "inputs": [],
+      "outputs": [
+        {
+          "id": "value",
+          "label": "Valeur",
+          "type": "float"
+        }
+      ],
+      "link": "doc:graphs#exposure"
+    }
+  ],
+  "links": [
+    {
+      "from": [
+        "note-source",
+        "midi"
+      ],
+      "to": [
+        "instrument",
+        "midi"
+      ]
+    },
+    {
+      "from": [
+        "instrument",
+        "audio"
+      ],
+      "to": [
+        "gain",
+        "audio"
+      ]
+    },
+    {
+      "from": [
+        "gain",
+        "audio"
+      ],
+      "to": [
+        "output",
+        "audio"
+      ]
+    },
+    {
+      "from": [
+        "level",
+        "value"
+      ],
+      "to": [
+        "gain",
+        "amount"
+      ]
+    }
+  ]
+}
+~~~
+
+**À vérifier dans votre appareil :** chaque sortie rejoint une entrée compatible ; le gain est non nul ; la sortie audio est reliée. Si les notes arrivent sans audio, vérifier l’instrument avant le routage matériel. Voir [aucun son](doc:troubleshooting#silence).

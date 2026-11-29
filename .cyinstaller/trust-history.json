@@ -1,0 +1,11 @@
+{
+  "app_id": "mrmybal.cydaw",
+  "current_mode": "github",
+  "previous_local_preparation": {
+    "version": "0.79.1",
+    "mode": "ed25519",
+    "publisher_key": "ed25519:ujbnRMJ9DAQAQ7rayfLynSWxDE1oRd7AD+ZCdeUGAHc=",
+    "published": false
+  },
+  "migration": "A signed local installation refuses an ordinary GitHub-mode update. Back up data, uninstall keeping config/data, and install the trusted new setup into an empty directory. Never rewrite trust receipts."
+}

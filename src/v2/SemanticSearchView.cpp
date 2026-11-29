@@ -69,6 +69,9 @@ void SemanticSearchView::draw()
         // What the Python has, asked each time the window opens.
         shown_ = true;
         studio_.aiModels().loadCatalogue();
+        studio_.aiModels().serviceExecutable().copyToUTF8(hubService_, sizeof(hubService_));
+        cydaw::base::Text hubError;
+        (void) studio_.aiModels().refreshHub({}, hubError);
         semantic.checkEngine();
         studio_.companion().pythonCommand().copyToUTF8(python_, sizeof(python_));
     }
@@ -188,6 +191,7 @@ void SemanticSearchView::drawEngine()
 void SemanticSearchView::drawModels()
 {
     heading(L("2. Le modèle", "2. The model"));
+    drawHub();
     const auto& models = studio_.aiModels().models();
     if (models.empty()) {
         ImGui::TextUnformatted(L("La liste des modèles (Factory/models.json) est introuvable.", "The models' list (Factory/models.json) is missing."));
@@ -199,7 +203,8 @@ void SemanticSearchView::drawModels()
         auto overlay = ui::sizeText(progress.done) + " / " + ui::sizeText(progress.total);
         if (progress.bytesPerSecond > 0.0)
             overlay << "  \xc2\xb7  " << ui::sizeText(static_cast<std::int64_t>(progress.bytesPerSecond)) << "/s";
-        const auto step = progress.step == "verify" ? ui::Ls("Vérification ", "Checking ")
+        const auto step = progress.step == "hub" ? cydaw::base::Text("CyModelHub: ")
+                          : progress.step == "verify" ? ui::Ls("Vérification ", "Checking ")
                           : progress.step == "copy" ? ui::Ls("Copie ", "Copying ")
                                                     : ui::Ls("Téléchargement ", "Downloading ");
         ImGui::TextUnformatted((step + progress.file).toRawUTF8());
@@ -212,6 +217,59 @@ void SemanticSearchView::drawModels()
         ImGui::PushID(model.key().toRawUTF8());
         drawModel(model);
         ImGui::PopID();
+    }
+}
+
+void SemanticSearchView::drawHub()
+{
+    auto& models = studio_.aiModels();
+    const auto hub = models.hubState();
+    const auto busy = models.progress().running;
+    ImGui::TextUnformatted(L("Catalogue partagé CyModelHub", "CyModelHub shared catalogue"));
+    ImGui::TextWrapped("%s", L("Les fichiers restent dans leur emplacement partagé, en lecture seule. Ce moteur charge les modèles CLAP compatibles.",
+        "Files stay in their shared location, read-only. This engine loads compatible CLAP models."));
+    ImGui::BeginDisabled(busy);
+    ImGui::SetNextItemWidth(-dp(110));
+    ImGui::InputTextWithHint("##hubService", L("CyModelHubService (facultatif ; sinon CYMODELHUB_SERVICE)",
+        "CyModelHubService (optional; otherwise CYMODELHUB_SERVICE)"), hubService_, sizeof(hubService_));
+    ImGui::SameLine();
+    if (ImGui::Button(L("Appliquer##hub", "Apply##hub")))
+        studio_.semantic().setModelHubService(cydaw::base::Text::fromUTF8(hubService_));
+    ImGui::SetNextItemWidth(-dp(110));
+    const auto search = ImGui::InputTextWithHint("##hubQuery", L("Nom, dépôt ou fichier…", "Name, repository or file…"),
+        hubQuery_, sizeof(hubQuery_), ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    if (ImGui::Button(L("Actualiser##hub", "Refresh##hub")) || search) {
+        cydaw::base::Text error;
+        if (!models.refreshHub(cydaw::base::Text::fromUTF8(hubQuery_), error)) report(error, true);
+    }
+    ImGui::EndDisabled();
+    if (hub.error.isNotEmpty()) {
+        ImGui::TextWrapped("%s", hub.error.toRawUTF8());
+        link(ui::Ls("Installer CyModelHub (setup officiel)", "Install CyModelHub (official setup)"), modelHubSetupUrl);
+    } else if (hub.connected) {
+        ImGui::Text("%zu / %zu %s", hub.entries.size(), hub.total, L("modèles", "models"));
+    }
+    if (!hub.entries.empty()) {
+        ImGui::BeginChild("##hubCatalogue", {0, dp(160)}, ImGuiChildFlags_Borders);
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(hub.entries.size()), ImGui::GetFrameHeightWithSpacing());
+        while (clipper.Step()) for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+            const auto& entry = hub.entries[static_cast<std::size_t>(i)];
+            ImGui::PushID(entry.id.c_str());
+            ImGui::BeginDisabled(busy);
+            if (ImGui::SmallButton(L("Utiliser", "Use"))) {
+                cydaw::base::Text error;
+                if (!models.selectShared(cydaw::base::Text(entry.id), false, error)) report(error, true);
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::TextUnformatted((entry.name + " · " + entry.format + " / " + entry.modality + " · " + entry.state).c_str());
+            const auto bytes = entry.path.u8string();
+            ui::tooltip(reinterpret_cast<const char*>(bytes.c_str()));
+            ImGui::PopID();
+        }
+        ImGui::EndChild();
     }
 }
 
@@ -261,9 +319,11 @@ void SemanticSearchView::drawModel(const AiModel& model)
                             + ui::sizeText(model.bytes()))
                                .toRawUTF8());
     if (installed) {
+        const auto shared = models.shared(model.id);
         const auto receipt = models.receiptOf(model.id);
         ImGui::TextColored(theme::vec(p.play), "%s %s", icon::check,
-                           (ui::Ls("Installé le ", "Installed on ") + receipt.getProperty("installed", {}).toString().substring(0, 10))
+                           (shared ? ui::Ls("Partagé via CyModelHub", "Shared through CyModelHub")
+                                   : ui::Ls("Installé le ", "Installed on ") + receipt.getProperty("installed", {}).toString().substring(0, 10))
                                .toRawUTF8());
         ui::tooltip(models.folderOf(model).getFullPathName().toRawUTF8());
         ImGui::SameLine();
@@ -273,6 +333,7 @@ void SemanticSearchView::drawModel(const AiModel& model)
         if (ImGui::Checkbox(L("Utilisé pour la recherche", "Used for searching"), &use) && use && !active)
             semantic.setActiveModel(model.id);
         ImGui::SameLine();
+        ImGui::BeginDisabled(shared);
         if (ImGui::SmallButton(L("Retirer", "Remove"))) {
             cydaw::base::Text error;
             if (models.remove(model.id, error)) {
@@ -282,6 +343,8 @@ void SemanticSearchView::drawModel(const AiModel& model)
                 report(error, true);
             }
         }
+        ImGui::EndDisabled();
+        if (shared) ui::tooltip(L("Modèle partagé en lecture seule ; gérez-le dans CyModelHub.", "Shared model is read-only; manage it in CyModelHub."));
     } else {
         // A licence that asks to be accepted: ticked by the person, never kept.
         auto ticked = accepted_ == model.id;
@@ -292,7 +355,7 @@ void SemanticSearchView::drawModel(const AiModel& model)
         }
         const auto busy = models.progress().running;
         ImGui::BeginDisabled(busy || (model.requiresAcceptance && !ticked));
-        if (ImGui::Button((ui::Ls("Télécharger (", "Download (") + ui::sizeText(model.bytes()) + ")").toRawUTF8())) {
+        if (ImGui::Button((ui::Ls("Obtenir via CyModelHub (", "Get through CyModelHub (") + ui::sizeText(model.bytes()) + ")").toRawUTF8())) {
             confirming_ = model.id;
             engineInstall_.clear();
             openConfirm_ = true;
@@ -313,10 +376,8 @@ void SemanticSearchView::drawModel(const AiModel& model)
                                           report(error, true);
                                   });
         }
-        ui::tooltip(L("Ses fichiers pris dans un dossier qui les a déjà (un autre logiciel), chacun vérifié (taille, "
-                      "SHA-256) avant d'être copié.",
-                      "Its files taken from a folder that already has them (another program), each checked (size, "
-                      "SHA-256) before it is copied."));
+        ui::tooltip(L("Enregistrer ce dossier dans CyModelHub, avec vérification des tailles et SHA-256, sans copie ni déplacement.",
+                      "Register this directory in CyModelHub, checking sizes and SHA-256, without copying or moving it."));
         ImGui::EndDisabled();
     }
     ImGui::EndGroup();
@@ -442,7 +503,8 @@ void SemanticSearchView::drawConfirm()
                                 + cydaw::base::Text(static_cast<int>(model->files.size())) + ui::Ls(" fichiers vérifiés (taille et SHA-256)",
                                                                                                  " files checked (size and SHA-256)"))
                                    .toRawUTF8());
-        ImGui::TextUnformatted((ui::Ls("Dans : ", "Into: ") + studio_.aiModels().folderOf(*model).getFullPathName()).toRawUTF8());
+        ImGui::TextUnformatted(L("Destination : emplacement partagé géré par CyModelHub (une installation existante est réutilisée).",
+                                "Destination: shared location managed by CyModelHub (an existing installation is reused)."));
         ImGui::TextUnformatted((ui::Ls("Licence : ", "Licence: ") + model->licence).toRawUTF8());
         if (const auto note = model->note(); note.isNotEmpty())
             ImGui::TextColored(theme::vec(p.textDim), "%s", note.toRawUTF8());

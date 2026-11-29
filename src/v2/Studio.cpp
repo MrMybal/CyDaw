@@ -6899,10 +6899,15 @@ void Studio::tick()
             semantic_->checkEngine();
     }
     // A model installed (or not): the search follows.
+    if (aiModels_.takeHubChanged())
+        semantic_->modelsChanged();
     if (const auto installed = aiModels_.takeFinished()) {
         if (installed->ok) {
             notices_.emplace_back(ui::Ls("Modèle installé : ", "Model installed: ") + installed->id, false);
-            semantic_->modelsChanged();
+            if (installed->selected)
+                semantic_->setActiveModel(installed->id);
+            else
+                semantic_->modelsChanged();
         } else if (installed->cancelled) {
             notices_.emplace_back(ui::Ls("Installation du modèle annulée", "Model install cancelled"), false);
         } else {

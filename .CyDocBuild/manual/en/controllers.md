@@ -2,8 +2,11 @@
 id: controllers
 title: MIDI, OSC and hardware controllers
 description: Learn hardware controls and configure feedback.
-section: Manual / Build and connect
 order: 28
+kind: guide
+previous: welcome
+next: sync
+section: Manual / Connections and assistance
 revision: 9fceb317e72d3788
 ---
 

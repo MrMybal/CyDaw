@@ -4,6 +4,9 @@ title: Traitements : audio et scripts de notes
 description: Écouter des étapes réutilisables de traitement audio et MIDI.
 section: Manuel / Modes dédiés
 order: 23
+kind: guide
+previous: welcome
+next: import-export
 sourceRevision: 2b0aa3259e24ab43
 ---
 

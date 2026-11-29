@@ -2,9 +2,13 @@
 id: import-export
 title: Enregistrer, importer et rendre
 description: Enregistrer les projets, importer des contenus et rendre l’audio.
-section: Manuel / Créer et connecter
 order: 32
-sourceRevision: 6081dbde8a76a015
+kind: guide
+previous: mixing
+next:
+section: Manuel / Composer et éditer
+parent: studio
+sourceRevision: 921857f939b7fb4f
 ---
 
 ## Vue d’ensemble {#overview}
@@ -26,6 +30,29 @@ Nommer les projets Studio et garder sources/edits. Fonderie/Cinéma ont document
 Fichier > Importer ouvre une nouvelle session et rapporte les pertes. Lecteurs : Live .als, Bitwig .bwproject, Reaper .rpp, FL Studio .flp, Ardour, LMMS, Zrythm, DAWproject et AAF ; MIDI avec audio voisin sert de repli. Studio One .song est approximatif : préférer l'interchange compatible. Les instruments natifs peuvent devenir des équivalents CyDAW sans timbre garanti ; les plugins externes des cartes manquantes. Automation, envois, dossiers et effets varient : lire le rapport et comparer au rendu de référence.
 
 ## Rendre et vérifier {#render}
-Choisir mix/pistes séparées, plage, destination, fréquence, format/profondeur proposés. Prévoir une traîne pour écho/réverbe. Le limiteur master ne répare pas une source écrêtée. Réimporter ou lire ailleurs et vérifier début, fin, silences, canaux et sonie. Garder l'éditable pour les révisions.
 
-Le plugin demande bundle/ressources ; le graphe transféré un schéma compatible et ses médias. Compiler pour une cible ne valide pas son exécution. Voir [formats](doc:plugin-formats), [Fonderie](doc:foundry#saving), [Cinéma](doc:cinema#delivery) et [licences](doc:licenses).
+**Objectif :** produire un fichier audio et contrôler sa livraison. **Pré-requis :** projet enregistré, médias disponibles et mix écouté.
+
+~~~steps
+{
+  "items": [
+    {
+      "title": "Définir le rendu",
+      "body": "Choisir mix/pistes séparées, plage, destination, fréquence et format/profondeur disponibles. Prévoir une traîne pour délai/réverbe.",
+      "result": "La plage inclut début, fin et queues d’effets souhaitées."
+    },
+    {
+      "title": "Rendre",
+      "body": "Lancer le rendu vers la destination choisie. Un limiteur master ne répare pas une source écrêtée.",
+      "result": "Un fichier audio est écrit ; le projet éditable reste disponible."
+    },
+    {
+      "title": "Contrôler le fichier",
+      "body": "Réimporter ou lire le résultat dans un autre lecteur. Vérifier début, fin, silences, ordre des canaux et sonie.",
+      "result": "Le fichier livre la plage et les canaux attendus sans coupure involontaire."
+    }
+  ]
+}
+~~~
+
+Le plugin demande son bundle et ses ressources ; un graphe transféré exige un schéma compatible et ses médias externes. Compiler pour une cible ne valide pas son exécution. Voir [formats](doc:plugin-formats), [Fonderie](doc:foundry#saving), [Cinéma](doc:cinema#delivery) et [licences](doc:licenses).

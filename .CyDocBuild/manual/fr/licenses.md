@@ -4,7 +4,10 @@ title: Versions, licences et documentation
 description: Retrouver les licences de l’application, des plugins et des banques sonores.
 section: Manuel / Référence
 order: 36
-sourceRevision: fe5c0abe106a0fdf
+kind: guide
+previous: welcome
+next:
+sourceRevision: 798f8a22c672a331
 ---
 
 ## Vue d’ensemble {#overview}
@@ -34,4 +37,4 @@ Si un geste diffère de ce guide ou si une image est dépassée, indiquer la ver
 
 Revenir à [l'accueil](doc:welcome), consulter [dépannage](doc:troubleshooting) ou [limites plugin](doc:plugin-formats#limits).
 
-Le lecteur CyDoc est sous licence MIT ; son texte et les notices de génération sont livrés dans Documentation/DocData/Licenses. Voir le [dépôt CyDoc](https://github.com/MrMybal/CyDoc).
+Le lecteur CyDoc 0.2.0 est sous licence MIT ; son texte et les notices de génération sont livrés dans Documentation/DocData/Licenses. Voir le [dépôt CyDoc](https://github.com/MrMybal/CyDoc).

@@ -396,10 +396,16 @@ struct Assistant::Impl {
             const auto endpoint = [this](const Json& request, const cymcp::CallContext& context) {
                 return mcp->handle(request, context);
             };
+            // Public identity only; the SDK serves this before authentication. Keep the
+            // active profile fixed for this server's lifetime, including its /v1 policy.
+            cymcp::LocalMcpEndpoint discovery{"CyDaw", cymcp::version,
+                [required = local.require_token] { return required; }, endpoint};
             if (local.require_token)
-                server = std::make_unique<cymcp::LocalHttpServer>(secret, endpoint);
+                server = std::make_unique<cymcp::LocalHttpServer>(secret, endpoint,
+                    4, cymcp::provider_message_limit, std::move(discovery));
             else
-                server = std::make_unique<cymcp::LocalHttpServer>(cymcp::LocalHttpServer::UnauthenticatedLoopback{}, endpoint);
+                server = std::make_unique<cymcp::LocalHttpServer>(cymcp::LocalHttpServer::UnauthenticatedLoopback{}, endpoint,
+                    4, cymcp::provider_message_limit, std::move(discovery));
             port = server->start(requested);
             if (local.require_token)
                 token = std::move(secret);

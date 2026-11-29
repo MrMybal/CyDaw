@@ -4,6 +4,9 @@ title: Devices, presets and native panels
 description: Add instruments and effects and manage their presets.
 section: Manual / Instruments and effects
 order: 9
+kind: guide
+previous: welcome
+next: synths
 revision: 9821d0d814f9d701
 ---
 

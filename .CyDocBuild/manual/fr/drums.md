@@ -5,6 +5,9 @@ description: Choisir percussions de synthèse, kits acoustiques ou pads d’inst
 section: Manuel / Instruments et effets
 parent: devices
 order: 13
+kind: guide
+previous: sampler
+next: studio-effects
 sourceRevision: 67f950632e75555c
 ---
 

@@ -5,6 +5,9 @@ description: Construire une chaîne ampli, baffle et microphone.
 section: Manuel / Instruments et effets
 parent: devices
 order: 17
+kind: guide
+previous: creative-effects
+next: modulators
 sourceRevision: 445ed23ed261ad0e
 ---
 

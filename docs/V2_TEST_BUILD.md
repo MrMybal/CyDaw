@@ -262,3 +262,44 @@ l'intérieur d'un module s'automatisent dans l'arrangement comme les autres.
 
 Notez le modèle ouvert et ce que vous avez fait, et joignez une capture d'écran. Après un plantage,
 la pile d'appels est dans `%TEMP%\cydaw2-crash.txt` ; la session est proposée au relancement.
+
+## CyModelHub : modèles CLAP partagés
+
+L'intégration CMake reprend la préférence pour un checkout voisin :
+`CYDAW_CYMODELHUB_SOURCE_DIR`, par défaut `../CyModelHub`, puis FetchContent
+épinglé sur `bda477b76f563fef6b02213fe630a87530399c9f`.
+Seule la bibliothèque MIT `CyModelHub::Client` est compilée. Son adaptateur
+`cydaw_modelhub_client` garde ses types JSON privés : la version JSON du client
+ne doit pas traverser la frontière avec celle de l'application.
+
+Le catalogue fournisseur de CyDaw conserve les paramètres CLAP, les fichiers,
+révisions et licences attendus. Les appels au Hub s'exécutent dans les tâches de
+`AiModels`; le moteur refait un contrôle strict hors interface avant de charger
+`entry` (ou `path`). Le téléchargement privé a été remplacé par `install/wait`
+et l'import par un enregistrement sur place. Les reçus de licence restent dans
+`<aiModels>/.cymodelhub`, hors des poids partagés. Les anciennes copies privées
+restent utilisables. Les nouveaux résultats distants exposent identifiants et
+états ; les chemins partagés restent réservés au moteur et à l'interface locale.
+
+Pour les tests, fournir un service déjà compilé ou installé ; le build de CyDaw
+ne compile pas le service. Le test copie ce binaire, le lance dans un profil
+temporaire avec des modèles fictifs, puis n'arrête que son propre service après
+avoir vérifié qu'il survit à la fermeture de CyDaw :
+
+```text
+cmake -S . -B build/assistant -DCYDAW_TEST_MODELHUB_SERVICE=<CyModelHubService.exe>
+cmake --build build/assistant --config Release --target CyDAW2 cydaw_modelhub_probe
+ctest --test-dir build/assistant -C Release --output-on-failure -R "^cydaw2_modelhub$"
+```
+
+Le test couvre connexion/démarrage, catalogue, résolution stricte et absente,
+modèle partagé inchangé et sans copie privée, installation rejointe par deux
+clients, erreur d'indisponibilité et lien du setup. Il utilise une copie exacte
+de l'exécutable avec un petit catalogue Factory de test, pour éviter de confondre
+ces contrôles avec la lecture du gros catalogue d'instruments de production.
+Le test de recherche existant accepte aussi `--modelhub-service` et utilise un
+service isolé ; ses contrôles de modèles sont ignorés si aucun service n'est
+fourni ou trouvé dans le build voisin.
+
+Validation limitée à Windows x64 et aux données synthétiques ; aucune inférence
+avec des poids réels ni validation Linux/macOS n'est établie par ces tests.

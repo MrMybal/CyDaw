@@ -4,6 +4,9 @@ title: Foundry: multitrack sound editing
 description: Assemble, repair and process sound files.
 section: Manual / Dedicated modes
 order: 21
+kind: guide
+previous: welcome
+next: import-export
 revision: 84e56ff09e2ce8fe
 ---
 

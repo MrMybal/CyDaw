@@ -852,6 +852,10 @@ SemanticSearch::~SemanticSearch()
 void SemanticSearch::setAutomatic(const bool automatic)
 {
     automatic_ = automatic;
+    if (automatic_) {
+        cydaw::base::Text error;
+        (void) models_.refreshHub({}, error);
+    }
     if (automatic_ && !activeModel().isEmpty())
         checkEngine();
 }
@@ -874,6 +878,7 @@ void SemanticSearch::loadSettings()
     autoIndex_ = static_cast<bool>(library_.setting("semanticAutoIndex", true));
     autoCategories_ = static_cast<bool>(library_.setting("semanticAutoCategories", true));
     chosenModel_ = library_.setting("semanticModel", cydaw::base::Text()).toString();
+    models_.setServiceExecutable(library_.setting("cyModelHubService", cydaw::base::Text()).toString());
 }
 
 void SemanticSearch::saveSettings()
@@ -901,6 +906,14 @@ void SemanticSearch::setActiveModel(const cydaw::base::Text& id)
     chosenModel_ = id;
     saveSettings();
     modelsChanged();
+}
+
+void SemanticSearch::setModelHubService(const cydaw::base::Text& path)
+{
+    library_.setSetting("cyModelHubService", path);
+    models_.setServiceExecutable(path);
+    cydaw::base::Text error;
+    (void) models_.refreshHub({}, error);
 }
 
 void SemanticSearch::modelsChanged()
@@ -1023,7 +1036,14 @@ std::shared_ptr<SemanticSearch::Worker> SemanticSearch::workerFor(const AiModel&
     // One process at a time: another model's goes.
     stopWorker();
     auto worker = std::make_shared<Worker>();
-    const auto command = companion_.commandLine({ "clap-worker", "--model", models_.folderOf(model).getFullPathName() });
+    const auto folder = models_.pathForLoading(model, error);
+    if (folder == cydaw::base::File {}) {
+        const std::scoped_lock lock(mutex_);
+        status_.loadingModel = false;
+        status_.workerUp = false;
+        return nullptr;
+    }
+    const auto command = companion_.commandLine({ "clap-worker", "--model", folder.getFullPathName() });
     // Stopped by whoever asked (an indexing cancelled, CyDAW closing).
     if (!worker->open(command, error, stop != nullptr ? stop : &closing_)) {
         if (closing_.load())

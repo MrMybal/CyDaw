@@ -5,6 +5,9 @@ description: Find panels, navigate time and adjust zoom.
 section: Manual / Start here
 parent: welcome
 order: 2
+kind: guide
+previous: setup
+next: studio
 revision: 0e4d5feb7323a1eb
 ---
 

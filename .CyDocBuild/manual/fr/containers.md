@@ -5,6 +5,9 @@ description: Organiser les chaînes en couches, séparations et sélecteurs.
 section: Manuel / Instruments et effets
 parent: devices
 order: 19
+kind: guide
+previous: modulators
+next:
 sourceRevision: 272deb6392baaf46
 ---
 

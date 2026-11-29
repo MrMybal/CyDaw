@@ -2,9 +2,12 @@
 id: sync
 title: Transport synchronisation
 description: Follow or drive a transport using compatible protocols.
-section: Manual / Build and connect
 parent: controllers
 order: 29
+kind: guide
+previous: controllers
+next: mcp
+section: Manual / Connections and assistance
 revision: 20f63acaa1293747
 ---
 

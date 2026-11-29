@@ -5,6 +5,7 @@ description: Launch clips and scenes on your Studio tracks.
 section: Manual / Compose and edit
 parent: studio
 order: 4
+kind: guide
 revision: ffd590db56d5aae1
 ---
 

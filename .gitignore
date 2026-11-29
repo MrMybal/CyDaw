@@ -26,6 +26,10 @@ __pycache__/
 # Local scratch files.
 /scratch_*
 
+# Signing secrets always live outside the repository.
+publisher.key
+*.private.key
+
 # The example projects stay local for now (tools/templates builds them).
 /templates/
 # The factory sound models too, until they are ready (tools/factory_content builds them).

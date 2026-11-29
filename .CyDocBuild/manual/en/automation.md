@@ -5,6 +5,9 @@ description: Draw and edit changes to track and device settings.
 section: Manual / Compose and edit
 parent: studio
 order: 7
+kind: guide
+previous: audio
+next: mixing
 revision: 49d8f12b179aaebe
 ---
 

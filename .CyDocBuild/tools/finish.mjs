@@ -16,7 +16,7 @@ await writeFile(join(dataRoot,'routes.json'),JSON.stringify({format:'CyDAW CyDoc
 const notices=join(dataRoot,'Licenses');await mkdir(notices,{recursive:true});
 for(const [name,file] of [['cydoc','LICENSE'],['marked','LICENSE.md'],['prismjs','LICENSE']])await copyFile(join(tools,'node_modules',name,file),join(notices,name==='cydoc'?'CyDoc-MIT.txt':name+'-LICENSE.txt'));
 const pin=JSON.parse(await readFile(join(work,'vendor/cydoc.json'),'utf8'));
-await writeFile(join(dataRoot,'build-info.json'),JSON.stringify({format:'CyDAW CyDoc Export',schema:2,version:data.version,cydoc:pin.revision,modules:['image'],defaultLocale:'en',pageCount:data.pages.length},null,2));
+await writeFile(join(dataRoot,'build-info.json'),JSON.stringify({format:'CyDAW CyDoc Export',schema:2,version:data.version,cydoc:pin.revision,cydocVersion:pin.version,modules:pin.modules,defaultLocale:'en',pageCount:data.pages.length},null,2));
 // Compatibility entry for existing Pages URLs; the actual reader is Documentation.html.
 await writeFile(join(site,'index.html'),'<!doctype html><html lang="en"><meta charset="utf-8"><title>CyDAW Documentation</title><script>const target=new URL("Documentation.html",location.href);target.search=location.search;target.hash=location.hash;location.replace(target.href);</script><a href="Documentation.html">Documentation</a></html>');
 const files={};

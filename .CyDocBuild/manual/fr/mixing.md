@@ -5,6 +5,9 @@ description: Router les pistes à travers les bus, envois et sidechains.
 section: Manuel / Composer et éditer
 parent: studio
 order: 8
+kind: guide
+previous: automation
+next: import-export
 sourceRevision: 2624a3d201a0b0c4
 ---
 

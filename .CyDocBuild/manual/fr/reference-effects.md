@@ -5,6 +5,9 @@ description: Consulter les plages, valeurs par défaut et ports des effets natif
 section: Manuel / Référence
 parent: studio-effects
 order: 38
+kind: guide
+previous: devices
+next:
 sourceRevision: 999c61348685a603
 ---
 

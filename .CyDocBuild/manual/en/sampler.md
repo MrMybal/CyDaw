@@ -5,6 +5,9 @@ description: Map samples, velocity layers and SFZ instruments.
 section: Manual / Instruments and effects
 parent: devices
 order: 12
+kind: guide
+previous: prisme
+next: drums
 revision: 7516866469500268
 ---
 

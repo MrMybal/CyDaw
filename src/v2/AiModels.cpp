@@ -11,6 +11,7 @@
 
 #include <array>
 #include <cstring>
+#include <utility>
 
 namespace cydaw::v2 {
 
@@ -234,6 +235,8 @@ void AiModels::loadCatalogue()
             model.host = source.getProperty("host", {}).toString();
             model.revision = source.getProperty("revision", {}).toString();
             model.baseUrl = source.getProperty("baseUrl", {}).toString();
+            model.repository = source.getProperty("repository", {}).toString();
+            model.variant = source.getProperty("variant", {}).toString();
             if (const auto* files = item.getProperty("files", {}).getArray())
                 for (const auto& file : *files)
                     model.files.push_back({ file.getProperty("path", {}).toString(),
@@ -267,6 +270,13 @@ const AiModel* AiModels::find(const cydaw::base::Text& id) const
 
 cydaw::base::File AiModels::folderOf(const AiModel& model) const
 {
+    {
+        const std::scoped_lock lock(mutex_);
+        if (auto found = shared_.find(model.id); found != shared_.end()) {
+            const auto bytes = found->second.entry.u8string();
+            return cydaw::base::File(cydaw::base::Text::fromUTF8(reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size())));
+        }
+    }
     return locations::folder(Location::aiModels).getChildFile(model.id).getChildFile(model.version);
 }
 
@@ -275,6 +285,7 @@ bool AiModels::installed(const cydaw::base::Text& id) const
     const auto* model = find(id);
     if (model == nullptr)
         return false;
+    if (shared(model->id)) return folderOf(*model).isDirectory();
     const auto folder = folderOf(*model);
     if (!folder.getChildFile("receipt.json").existsAsFile())
         return false;
@@ -287,391 +298,252 @@ bool AiModels::installed(const cydaw::base::Text& id) const
 cydaw::base::Value AiModels::receiptOf(const cydaw::base::Text& id) const
 {
     const auto* model = find(id);
-    return model != nullptr ? cydaw::base::JSON::parse(folderOf(*model).getChildFile("receipt.json")) : cydaw::base::Value();
+    if (model == nullptr) return {};
+    const auto receipt = shared(model->id)
+        ? locations::folder(Location::aiModels).getChildFile(".cymodelhub").getChildFile(model->key() + ".json")
+        : folderOf(*model).getChildFile("receipt.json");
+    return cydaw::base::JSON::parse(receipt);
 }
 
-// ---- The download -----------------------------------------------------------------------------
+// ---- Shared models: all service calls run on this background job -----------------------------
+namespace {
+std::filesystem::path nativePath(const cydaw::base::Text& value) {
+    return std::filesystem::u8path(value.toStdString());
+}
+cydaw::base::Text pathText(const std::filesystem::path& value) {
+    const auto bytes = value.u8string();
+    return cydaw::base::Text::fromUTF8(reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size()));
+}
+SharedModelContract contract(const AiModel& model) {
+    SharedModelContract result;
+    result.name = model.id.toStdString();
+    result.repository = model.repository.toStdString();
+    if (result.repository.empty() && model.baseUrl.startsWithIgnoreCase("https://huggingface.co/"))
+        result.repository = model.baseUrl.fromFirstOccurrenceOf("huggingface.co/", false, true)
+            .upToFirstOccurrenceOf("/resolve/", false, true).toStdString();
+    result.revision = model.revision.toStdString();
+    result.variant = model.variant.toStdString();
+    for (const auto& file : model.files)
+        result.files.push_back({file.path.toStdString(), static_cast<std::uint64_t>(file.size), file.sha256.toStdString()});
+    return result;
+}
+cydaw::base::File hubReceipt(const AiModel& model) {
+    return locations::folder(Location::aiModels).getChildFile(".cymodelhub").getChildFile(model.key() + ".json");
+}
+bool accepted(const AiModel& model) {
+    return !model.requiresAcceptance || static_cast<bool>(cydaw::base::JSON::parse(hubReceipt(model))
+        .getProperty("licence", {}).getProperty("acceptedByPerson", false));
+}
+} // namespace
 
 class AiModels::Job final : public cydaw::base::Thread {
 public:
-    Job(AiModels& owner, AiModel model, cydaw::base::File target, cydaw::base::File from, const bool accepted)
-        : cydaw::base::Thread("CyDAW model install"),
-          owner_(owner), model_(std::move(model)), target_(std::move(target)), from_(std::move(from)), accepted_(accepted)
-    {
-    }
-
-    ~Job() override
-    {
-        stop_ = true;
-        stopThread(30'000);
-    }
-
+    enum Mode { refresh, install, select, importModel };
+    Job(AiModels& owner, Mode mode, AiModel model = {}, cydaw::base::Text wanted = {},
+        cydaw::base::File from = {}, bool licenceAccepted = false)
+        : cydaw::base::Thread("CyDaw shared models"), owner_(owner), mode_(mode), model_(std::move(model)),
+          wanted_(std::move(wanted)), from_(std::move(from)), accepted_(licenceAccepted),
+          models_(owner.models_), service_(owner.serviceExecutable()) {}
+    ~Job() override { stop_ = true; stopThread(30'000); }
     void cancel() { stop_ = true; }
-
-    void run() override
-    {
-        cydaw::base::Text error;
-        const auto ok = install(error);
-        const std::scoped_lock lock(owner_.mutex_);
-        owner_.progress_.running = false;
-        owner_.progress_.error = ok ? cydaw::base::Text() : error;
-        owner_.finished_ = Finished { model_.id, ok, stop_.load() && !ok, error };
-    }
-
-private:
-    void step(const cydaw::base::Text& name, const cydaw::base::Text& file)
-    {
-        const std::scoped_lock lock(owner_.mutex_);
-        owner_.progress_.step = name;
-        owner_.progress_.file = file;
-    }
-
-    void addDone(const std::int64_t bytes)
-    {
-        const std::scoped_lock lock(owner_.mutex_);
-        owner_.progress_.done += bytes;
-        const auto elapsed = cydaw::base::Time::getMillisecondCounterHiRes() * 0.001 - started_;
-        if (elapsed > 0.5)
-            owner_.progress_.bytesPerSecond = static_cast<double>(transferred_ += std::max<std::int64_t>(0, bytes)) / elapsed;
-    }
-
-    bool install(cydaw::base::Text& error)
-    {
-        if (!makeFolder(target_)) {
-            error = "cannot make " + target_.getFullPathName();
-            return false;
-        }
-        const auto partials = locations::folder(Location::downloads).getChildFile("models").getChildFile(model_.id + "-" + model_.version);
-        if (from_ == cydaw::base::File {} && !makeFolder(partials)) {
-            error = "cannot make " + partials.getFullPathName();
-            return false;
-        }
-        cydaw::base::Array<cydaw::base::Value> files;
-        for (const auto& file : model_.files) {
-            if (stop_)
-                return fail(error);
-            const auto destination = target_.getChildFile(file.path);
-            cydaw::base::Text hash;
-            // Already there and whole (a run stopped after it): checked again.
-            if (destination.getSize() == file.size) {
-                step("verify", file.path);
-                hash = Sha256::ofFile(destination, &stop_);
-                if (file.sha256.isEmpty() || hash == file.sha256) {
-                    addDone(file.size);
-                    files.add(entry(file, hash));
-                    continue;
-                }
-                (void) destination.deleteFile();
-            }
-            if (!makeFolder(destination.getParentDirectory())) {
-                error = "cannot make " + destination.getParentDirectory().getFullPathName();
-                return false;
-            }
-            const auto ok = from_ != cydaw::base::File {} ? copy(file, destination, hash, error)
-                                                   : download(file, partials.getChildFile(file.path + ".part"), destination, hash, error);
-            if (!ok)
-                return stop_ ? fail(error) : false;
-            files.add(entry(file, hash));
-        }
-        // The receipt last: without it, the model is not installed.
-        auto* receipt = new cydaw::base::Object();
-        receipt->setProperty("model", model_.key());
-        receipt->setProperty("title", model_.title);
-        receipt->setProperty("revision", model_.revision);
-        receipt->setProperty("source", from_ != cydaw::base::File {} ? from_.getFullPathName() : model_.baseUrl);
-        receipt->setProperty("installed", cydaw::base::Time::getCurrentTime().toISO8601(true));
-        auto* licence = new cydaw::base::Object();
-        licence->setProperty("name", model_.licence);
-        licence->setProperty("url", model_.licenceUrl);
-        licence->setProperty("page", model_.licencePage);
-        licence->setProperty("requiresAcceptance", model_.requiresAcceptance);
-        // Ticked by the person, never by CyDAW: said for the record.
-        licence->setProperty("acceptedByPerson", accepted_);
-        receipt->setProperty("licence", cydaw::base::Value(licence));
-        receipt->setProperty("files", files);
-        if (!target_.getChildFile("receipt.json").replaceWithText(cydaw::base::JSON::toString(cydaw::base::Value(receipt)))) {
-            error = "cannot write the receipt in " + target_.getFullPathName();
-            return false;
-        }
-        (void) partials.deleteRecursively();
-        return true;
-    }
-
-    static cydaw::base::Value entry(const AiModel::File& file, const cydaw::base::Text& hash)
-    {
-        auto* object = new cydaw::base::Object();
-        object->setProperty("path", file.path);
-        object->setProperty("size", file.size);
-        object->setProperty("sha256", hash);
-        return cydaw::base::Value(object);
-    }
-
-    bool fail(cydaw::base::Text& error)
-    {
-        error = "cancelled";
-        return false;
-    }
-
-    bool verify(const AiModel::File& file, const cydaw::base::File& written, const cydaw::base::Text& hash, cydaw::base::Text& error)
-    {
-        if (written.getSize() != file.size) {
-            error = file.path + ": " + cydaw::base::Text(written.getSize()) + " bytes of " + cydaw::base::Text(file.size);
-            return false;
-        }
-        if (file.sha256.isNotEmpty() && hash != file.sha256) {
-            error = file.path + ": SHA-256 " + hash + " instead of " + file.sha256;
-            return false;
-        }
-        return true;
-    }
-
-    bool copy(const AiModel::File& file, const cydaw::base::File& destination, cydaw::base::Text& hash, cydaw::base::Text& error)
-    {
-        const auto source = from_.getChildFile(file.path);
-        step("verify", file.path);
-        if (source.getSize() != file.size) {
-            error = file.path + (source.existsAsFile() ? ": not the expected size in " : ": missing in ") + from_.getFullPathName();
-            return false;
-        }
-        hash = Sha256::ofFile(source, &stop_);
-        if (stop_)
-            return false;
-        if (file.sha256.isNotEmpty() && hash != file.sha256) {
-            error = file.path + ": not the file expected (SHA-256 differs)";
-            return false;
-        }
-        step("copy", file.path);
-        const auto temporary = destination.getSiblingFile(destination.getFileName() + ".part");
-        if (!source.copyFileTo(temporary) || !verify(file, temporary, hash, error) || !temporary.moveFileTo(destination)) {
-            (void) temporary.deleteFile();
-            if (error.isEmpty())
-                error = "cannot copy " + file.path + " into " + target_.getFullPathName();
-            return false;
-        }
-        addDone(file.size);
-        return true;
-    }
-
-    bool download(const AiModel::File& file, const cydaw::base::File& partial, const cydaw::base::File& destination, cydaw::base::Text& hash,
-                  cydaw::base::Text& error)
-    {
-        if (!makeFolder(partial.getParentDirectory())) {
-            error = "cannot make " + partial.getParentDirectory().getFullPathName();
-            return false;
-        }
-        const auto url = model_.baseUrl + cydaw::base::Url::addEscapeChars(file.path, false).replace("%2F", "/").replace("%2f", "/");
-        for (auto attempt = 0; attempt < 4; ++attempt) {
-            if (stop_)
-                return false;
-            if (attempt > 0)
-                cydaw::base::Thread::sleep(1'500 * attempt);
-            // Where a stopped download got to: asked for from there.
-            auto have = partial.existsAsFile() ? partial.getSize() : 0;
-            if (have > file.size) {
-                (void) partial.deleteFile();
-                have = 0;
-            }
-            step("download", file.path);
-            auto status = 0;
-            cydaw::base::TextMap headers;
-            const auto options = cydaw::base::Url::InputStreamOptions(cydaw::base::Url::ParameterHandling::inAddress)
-                                     .withConnectionTimeoutMs(30'000)
-                                     .withNumRedirectsToFollow(8)
-                                     .withStatusCode(&status)
-                                     .withResponseHeaders(&headers);
-            std::unique_ptr<cydaw::base::InputStream> stream;
-            if (have > 0 && have < file.size)
-                stream = cydaw::base::Url(url).createInputStream(options.withExtraHeaders("Range: bytes=" + cydaw::base::Text(have) + "-"));
-            else if (have != file.size)
-                stream = cydaw::base::Url(url).createInputStream(options);
-            if (have != file.size) {
-                if (stream == nullptr || status >= 400) {
-                    error = file.path + ": HTTP " + cydaw::base::Text(status) + " (" + model_.host + ")";
-                    if (status == 416)
-                        (void) partial.deleteFile();
-                    continue;
-                }
-                // The server sent it from its start: written again whole.
-                const auto resumed = status == 206 && have > 0;
-                if (!resumed)
-                    have = 0;
-                cydaw::base::FileOutputStream out(partial);
-                if (!out.openedOk()) {
-                    error = "cannot write " + partial.getFullPathName();
-                    return false;
-                }
-                if (!resumed) {
-                    out.setPosition(0);
-                    out.truncate();
-                }
-                addDone(have);
-                std::vector<char> buffer(1 << 16);
-                auto written = have;
-                while (!stop_) {
-                    const auto read = stream->read(buffer.data(), 1 << 16);
-                    if (read <= 0)
-                        break;
-                    if (written + read > file.size) {
-                        error = file.path + ": more than " + cydaw::base::Text(file.size) + " bytes";
-                        break;
+    void run() override {
+        cydaw::base::Text error, code;
+        bool ok = false;
+        try {
+            ModelHubClient hub(nativePath(service_));
+            if (mode_ == refresh) {
+                std::size_t total = 0;
+                auto entries = hub.list(wanted_.toStdString(), total);
+                std::map<cydaw::base::Text, SharedModel> ready;
+                for (const auto& model : models_) {
+                    if (stop_) break;
+                    const auto found = hub.check(contract(model));
+                    if (found.ready() && found.model && accepted(model)) {
+                        auto value = *found.model; value.entry = found.entry;
+                        ready.emplace(model.id, std::move(value));
                     }
-                    if (!out.write(buffer.data(), static_cast<std::size_t>(read))) {
-                        error = "cannot write " + partial.getFullPathName();
-                        break;
-                    }
-                    written += read;
-                    addDone(read);
                 }
-                out.flush();
-                if (stop_)
-                    return false;
-                if (written != file.size) {
-                    // Kept: the next attempt goes on from there.
-                    addDone(-written);
-                    if (error.isEmpty())
-                        error = file.path + ": " + cydaw::base::Text(written) + " bytes of " + cydaw::base::Text(file.size);
-                    if (written > file.size)
-                        (void) partial.deleteFile();
-                    continue;
+                const std::scoped_lock lock(owner_.mutex_);
+                if (!stop_) {
+                    owner_.shared_ = std::move(ready);
+                    owner_.hub_ = {true, true, {}, {}, wanted_, total, std::move(entries)};
                 }
             } else {
-                addDone(have);
+                std::string selected;
+                if (mode_ == select) {
+                    const auto candidate = hub.resolve(wanted_.toStdString());
+                    if (stop_) throw ModelHubError("Cancelled", "Cancelled");
+                    if (!candidate) throw ModelHubError("Absent", "Model absent from CyModelHub");
+                    selected = candidate->id;
+                    bool compatible = false;
+                    for (const auto& model : models_) {
+                        if (stop_) throw ModelHubError("Cancelled", "Cancelled");
+                        const auto found = hub.check(contract(model), selected);
+                        if (found.status == "ready" || found.status == "unverified") {
+                            model_ = model; compatible = true; break;
+                        }
+                    }
+                    if (!compatible) throw ModelHubError("Incompatible",
+                        "This catalogue entry does not match a CLAP model supported by CyDaw");
+                }
+                if (model_.requiresAcceptance && !accepted_ && !accepted(model_))
+                    throw ModelHubError("LicenceRequired", "Read and accept this model's licence in CyDaw first");
+                if (stop_) throw ModelHubError("Cancelled", "Cancelled");
+                const auto found = hub.acquire(contract(model_), model_.baseUrl.toStdString(),
+                    nativePath(from_.getFullPathName()), stop_, [&](const std::string& step, std::uint64_t done, std::uint64_t total) {
+                        const std::scoped_lock lock(owner_.mutex_);
+                        owner_.progress_.step = "hub";
+                        owner_.progress_.file = cydaw::base::Text(step);
+                        owner_.progress_.done = static_cast<std::int64_t>(done);
+                        owner_.progress_.total = static_cast<std::int64_t>(total);
+                    }, selected);
+                // Application-owned licence receipt, outside the shared weights.
+                auto* receipt = new cydaw::base::Object();
+                receipt->setProperty("model", model_.key());
+                receipt->setProperty("source", "CyModelHub");
+                receipt->setProperty("path", pathText(found.entry));
+                receipt->setProperty("installed", cydaw::base::Time::getCurrentTime().toISO8601(true));
+                auto* licence = new cydaw::base::Object();
+                licence->setProperty("name", model_.licence);
+                licence->setProperty("acceptedByPerson", accepted_ || accepted(model_));
+                receipt->setProperty("licence", cydaw::base::Value(licence));
+                cydaw::base::Array<cydaw::base::Value> files;
+                for (const auto& file : model_.files) {
+                    auto* item = new cydaw::base::Object();
+                    item->setProperty("path", file.path); item->setProperty("size", file.size); item->setProperty("sha256", file.sha256);
+                    files.add(cydaw::base::Value(item));
+                }
+                receipt->setProperty("files", files);
+                const auto file = hubReceipt(model_);
+                if (!makeFolder(file.getParentDirectory()) || !file.replaceWithText(cydaw::base::JSON::toString(cydaw::base::Value(receipt))))
+                    throw ModelHubError("ReceiptFailed", "Cannot save the application's licence receipt");
+                const std::scoped_lock lock(owner_.mutex_);
+                auto shared = *found.model; shared.entry = found.entry;
+                owner_.shared_[model_.id] = std::move(shared);
+                owner_.hub_.connected = true;
+                owner_.hub_.changed = true;
+                owner_.hub_.error.clear(); owner_.hub_.code.clear();
             }
-            step("verify", file.path);
-            hash = Sha256::ofFile(partial, &stop_);
-            if (stop_)
-                return false;
-            if (!verify(file, partial, hash, error)) {
-                // A file that is not the one expected is not kept.
-                (void) partial.deleteFile();
-                addDone(-file.size);
-                continue;
-            }
-            if (!partial.moveFileTo(destination)) {
-                error = "cannot move into " + destination.getFullPathName();
-                return false;
-            }
-            error.clear();
-            return true;
+            ok = !stop_;
+        } catch (const ModelHubError& e) {
+            code = e.code; error = e.what();
+        } catch (const std::exception& e) {
+            code = "ClientError"; error = e.what();
         }
-        return false;
+        const std::scoped_lock lock(owner_.mutex_);
+        owner_.progress_.running = false;
+        owner_.progress_.error = error;
+        if (mode_ == refresh) {
+            if (!ok) {
+                owner_.hub_.connected = false;
+                owner_.hub_.error = error; owner_.hub_.code = code;
+                owner_.hub_.changed = true;
+                owner_.shared_.clear();
+            }
+        } else {
+            owner_.finished_ = Finished {model_.id, ok, stop_.load() || code == "Cancelled", error, mode_ == select};
+            if (code == "ServiceUnavailable") {
+                owner_.hub_.connected = false; owner_.hub_.error = error; owner_.hub_.code = code;
+            }
+        }
     }
-
+private:
     AiModels& owner_;
+    Mode mode_;
     AiModel model_;
-    cydaw::base::File target_;
+    cydaw::base::Text wanted_;
     cydaw::base::File from_;
-    bool accepted_ {};
+    bool accepted_;
+    std::vector<AiModel> models_;
+    cydaw::base::Text service_;
     std::atomic<bool> stop_ {};
-    double started_ { cydaw::base::Time::getMillisecondCounterHiRes() * 0.001 };
-    std::int64_t transferred_ {};
 };
 
-bool AiModels::start(const cydaw::base::Text& id, const bool licenceAccepted, const cydaw::base::File& from, cydaw::base::Text& error)
-{
-    const auto* model = find(id);
-    if (model == nullptr) {
-        error = ui::Ls("Modèle inconnu : ", "Unknown model: ") + id;
-        return false;
-    }
-    if (model->requiresAcceptance && !licenceAccepted) {
-        // Never accepted for the person: they read it and tick it themselves.
-        error = ui::Ls("Lisez et acceptez la licence de ", "Read and accept the licence of ") + model->title + " : "
-                + model->licencePage;
-        return false;
-    }
+bool AiModels::launch(std::unique_ptr<Job> job, const cydaw::base::Text& id, cydaw::base::Text& error) {
     {
         const std::scoped_lock lock(mutex_);
-        if (progress_.running) {
-            error = ui::Ls("Une installation est déjà en cours", "An install is already running");
-            return false;
-        }
-    }
-    if (from != cydaw::base::File {} && !from.isDirectory()) {
-        error = ui::Ls("Pas de dossier ", "No folder ") + from.getFullPathName();
-        return false;
-    }
-    const auto target = folderOf(*model);
-    // Free space for what is not there yet, with room to spare.
-    auto needed = model->bytes() + 256LL * 1024 * 1024;
-    for (const auto& file : model->files)
-        if (target.getChildFile(file.path).getSize() == file.size)
-            needed -= file.size;
-    auto existing = target;
-    while (!existing.isDirectory() && existing.getParentDirectory() != existing)
-        existing = existing.getParentDirectory();
-    if (const auto free = existing.getBytesFreeOnVolume(); free > 0 && free < needed) {
-        error = ui::Ls("Pas assez de place sur le disque : il faut ", "Not enough disk space: it needs ")
-                + cydaw::base::File::descriptionOfSizeInBytes(needed);
-        return false;
+        if (progress_.running) { error = ui::Ls("Une opération CyModelHub est en cours", "A CyModelHub operation is running"); return false; }
     }
     job_.reset();
     {
         const std::scoped_lock lock(mutex_);
-        progress_ = {};
-        progress_.running = true;
-        progress_.id = model->id;
-        progress_.total = model->bytes();
-        progress_.step = from == cydaw::base::File {} ? "download" : "copy";
+        progress_ = {}; progress_.running = true; progress_.id = id; progress_.step = "hub";
         finished_.reset();
     }
-    job_ = std::make_unique<Job>(*this, *model, target, from, licenceAccepted);
+    job_ = std::move(job);
     job_->startThread(cydaw::base::Thread::Priority::low);
     return true;
 }
-
-bool AiModels::install(const cydaw::base::Text& id, const bool licenceAccepted, cydaw::base::Text& error)
-{
-    return start(id, licenceAccepted, {}, error);
-}
-
-bool AiModels::importFrom(const cydaw::base::Text& id, const cydaw::base::File& folder, const bool licenceAccepted, cydaw::base::Text& error)
-{
-    return start(id, licenceAccepted, folder, error);
-}
-
-void AiModels::cancel()
-{
-    if (job_ != nullptr)
-        job_->cancel();
-}
-
-bool AiModels::remove(const cydaw::base::Text& id, cydaw::base::Text& error)
-{
+bool AiModels::start(const cydaw::base::Text& id, bool licenceAccepted, const cydaw::base::File& from, cydaw::base::Text& error) {
     const auto* model = find(id);
-    if (model == nullptr) {
-        error = ui::Ls("Modèle inconnu : ", "Unknown model: ") + id;
+    if (!model) { error = ui::Ls("Modèle inconnu : ", "Unknown model: ") + id; return false; }
+    if (model->requiresAcceptance && !licenceAccepted && !accepted(*model)) {
+        error = ui::Ls("Lisez et acceptez la licence de ", "Read and accept the licence of ") + model->title + ": " + model->licencePage;
         return false;
     }
+    return launch(std::make_unique<Job>(*this, from == cydaw::base::File{} ? Job::install : Job::importModel, *model,
+        cydaw::base::Text{}, from, licenceAccepted), model->id, error);
+}
+bool AiModels::install(const cydaw::base::Text& id, bool accepted, cydaw::base::Text& error) { return start(id, accepted, {}, error); }
+bool AiModels::importFrom(const cydaw::base::Text& id, const cydaw::base::File& folder, bool accepted, cydaw::base::Text& error) {
+    if (!folder.isDirectory()) { error = "No model directory"; return false; }
+    return start(id, accepted, folder, error);
+}
+bool AiModels::refreshHub(const cydaw::base::Text& query, cydaw::base::Text& error) {
+    return launch(std::make_unique<Job>(*this, Job::refresh, AiModel{}, query), {}, error);
+}
+bool AiModels::selectShared(const cydaw::base::Text& wanted, bool accepted, cydaw::base::Text& error) {
+    return launch(std::make_unique<Job>(*this, Job::select, AiModel{}, wanted, cydaw::base::File{}, accepted), wanted, error);
+}
+void AiModels::cancel() { if (job_) job_->cancel(); }
+bool AiModels::shared(const cydaw::base::Text& id) const {
+    const std::scoped_lock lock(mutex_); return shared_.find(id) != shared_.end();
+}
+AiModels::HubState AiModels::hubState() const { const std::scoped_lock lock(mutex_); return hub_; }
+bool AiModels::takeHubChanged() { const std::scoped_lock lock(mutex_); return std::exchange(hub_.changed, false); }
+void AiModels::setServiceExecutable(const cydaw::base::Text& path) {
+    const std::scoped_lock lock(mutex_);
+    if (serviceExecutable_ == path) return;
+    serviceExecutable_ = path; shared_.clear(); hub_ = {}; hub_.changed = true;
+}
+cydaw::base::Text AiModels::serviceExecutable() const { const std::scoped_lock lock(mutex_); return serviceExecutable_; }
+cydaw::base::File AiModels::pathForLoading(const AiModel& model, cydaw::base::Text& error) const {
+    std::string id;
     {
         const std::scoped_lock lock(mutex_);
-        if (progress_.running && progress_.id == model->id) {
-            error = ui::Ls("Il s'installe en ce moment", "It is being installed");
-            return false;
-        }
+        if (auto found = shared_.find(model.id); found != shared_.end()) id = found->second.id;
     }
-    const auto folder = folderOf(*model);
-    if (!folder.isDirectory())
-        return true;
-    if (!folder.moveToTrash() && !folder.deleteRecursively()) {
-        error = ui::Ls("Impossible de retirer ", "Cannot remove ") + folder.getFullPathName();
+    if (id.empty()) {
+        const auto folder = folderOf(model);
+        if (folder.isDirectory()) return folder;
+        error = "Model absent: " + model.id;
+        return {};
+    }
+    try {
+        ModelHubClient hub(nativePath(serviceExecutable()));
+        const auto found = hub.check(contract(model), id);
+        if (found.ready()) return cydaw::base::File(pathText(found.entry));
+        error = "CyModelHub: " + cydaw::base::Text(found.status) + " " + cydaw::base::Text(found.detail);
+    } catch (const std::exception& e) { error = e.what(); }
+    return {};
+}
+bool AiModels::remove(const cydaw::base::Text& id, cydaw::base::Text& error) {
+    if (const auto current = progress(); current.running && current.id == id) {
+        error = "A model operation is running"; return false;
+    }
+    if (shared(id)) {
+        error = ui::Ls("Modèle partagé en lecture seule : gérez-le dans CyModelHub.", "Shared model is read-only: manage it in CyModelHub.");
         return false;
     }
+    const auto* model = find(id);
+    if (!model) { error = "Unknown model: " + id; return false; }
+    const auto folder = folderOf(*model);
+    if (!folder.isDirectory()) return true;
+    if (!folder.moveToTrash() && !folder.deleteRecursively()) { error = "Cannot remove " + folder.getFullPathName(); return false; }
     return true;
 }
-
-AiModels::Progress AiModels::progress() const
-{
-    const std::scoped_lock lock(mutex_);
-    return progress_;
+AiModels::Progress AiModels::progress() const { const std::scoped_lock lock(mutex_); return progress_; }
+std::optional<AiModels::Finished> AiModels::takeFinished() {
+    const std::scoped_lock lock(mutex_); return std::exchange(finished_, {});
 }
-
-std::optional<AiModels::Finished> AiModels::takeFinished()
-{
-    const std::scoped_lock lock(mutex_);
-    auto finished = std::move(finished_);
-    finished_.reset();
-    return finished;
-}
-
 } // namespace cydaw::v2

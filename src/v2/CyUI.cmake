@@ -17,10 +17,20 @@ endif()
 set(CYUI_MODULES "${CYDAW_UI_MODULES}")
 FetchContent_Declare(CyUI
     GIT_REPOSITORY https://github.com/MrMybal/CyUI.git
-    GIT_TAG 6ef01cfcdb197f3a89d64618ce5ef8818c704728
+    GIT_TAG 1e9ed1f5fb6981fb54644184766c44a3cb93691e
     GIT_SHALLOW FALSE)
 FetchContent_MakeAvailable(CyUI)
 # Check developer-provided source overrides as well as the published pin.
+file(READ "${cyui_SOURCE_DIR}/include/cyui/CyUI.h" cydaw_cyui_header)
+string(REGEX MATCH "#define CYUI_VERSION \"([0-9.]+)\"" cydaw_cyui_version_define "${cydaw_cyui_header}")
+set(cydaw_cyui_version "${CMAKE_MATCH_1}")
+string(REGEX MATCH "#define CYUI_VERSION_NUM ([0-9]+)" cydaw_cyui_version_num_define "${cydaw_cyui_header}")
+set(cydaw_cyui_version_num "${CMAKE_MATCH_1}")
+if(NOT cydaw_cyui_version_define OR NOT cydaw_cyui_version_num_define OR
+   cydaw_cyui_version VERSION_LESS "1.3.0" OR cydaw_cyui_version_num LESS 10300)
+    message(FATAL_ERROR "CyDaw requires CyUI 1.3.0 or newer. Check FETCHCONTENT_SOURCE_DIR_CYUI; see docs/CYUI_MIGRATION.md.")
+endif()
+message(STATUS "CyDaw uses CyUI ${cydaw_cyui_version} (${cydaw_cyui_version_num}) from ${cyui_SOURCE_DIR}")
 file(READ "${cyui_SOURCE_DIR}/include/cyui/modules/Plots.h" cydaw_cyui_plots_api)
 file(READ "${cyui_SOURCE_DIR}/include/cyui/modules/AudioViews.h" cydaw_cyui_audio_views_api)
 if(NOT cydaw_cyui_plots_api MATCHES "drawCurveFill" OR
@@ -30,7 +40,7 @@ endif()
 
 # Runtime notices are copied by each UI target's packaging step.
 function(cydaw_copy_cyui_notices target)
-    set(notices LICENSE THIRD_PARTY_NOTICES.md)
+    set(notices LICENSE THIRD_PARTY_NOTICES.md third_party/jetbrains-mono/OFL.txt)
     if(TARGET cyui_codeeditor)
         list(APPEND notices third_party/texteditor/LICENSE third_party/lexilla/License.txt
                     third_party/scintilla/License.txt third_party/SciTE-Properties-License.txt)

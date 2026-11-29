@@ -90,9 +90,11 @@ conservant les ressources de la bundle. Une absence de worker, un protocole
 incompatible, un test en échec ou une erreur d'installation empêche la
 publication de l'artefact.
 
-L'application est CyDAW 2, construite sous Windows (`CYDAW_BUILD_V2`) ; l'ancienne
-interface multiplateforme a été retirée le 19 octobre 2026. Sous Linux et macOS, ces
-presets construisent les bibliothèques, le worker, la sonde audio et leurs tests.
+L'application est CyDAW 2 (`CYDAW_BUILD_V2`) : Win32/Direct3D 11 sous Windows,
+GLFW/X11/OpenGL 3.3 sous Linux. Le preset macOS construit les bibliothèques,
+le worker, la sonde audio et leurs tests ; son hôte graphique reste à porter.
+Voir [la validation et le setup Linux](LINUX_VALIDATION.fr.md) pour les
+dépendances Ubuntu et les deux manifestes CyInstaller distincts.
 
 
 ## CyDAW V2 Alpha releases on GitHub

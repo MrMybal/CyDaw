@@ -12,26 +12,19 @@
     </td>
     <td width="300" align="right" valign="top">
       <p><sub>Licence de l’application</sub><br><a href="LICENSE"><strong>AGPL-3.0</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>0.79.0 · Alpha 4</strong></a><br><strong>ALPHA</strong></p>
-      <p><a href="https://github.com/MrMybal/CyDaw/releases/download/v2-0.79.0-alpha.4/CyDAW2-0.79.0-Windows-x64-Alpha.zip"><strong>Télécharger</strong></a><br><sub>Windows x64 · archive portable</sub></p>
+      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>0.79.2 · Alpha</strong></a><br><strong>ALPHA</strong></p>
+      <p><a href="https://github.com/MrMybal/CyDaw/releases/download/v0.79.2/CyDaw-0.79.2-win-x64-setup.exe"><strong>Télécharger</strong></a><br><sub>Windows x64 · setup hors ligne</sub></p>
     </td>
   </tr>
 </table>
 
 <h1 align="center">CyDaw</h1>
 
-> **Moteur audio natif :** l'intégration audio utilise désormais **CyAudioCore**,
-> qui gère **CyDSP** en interne pour le calcul DSP, y compris les plugins internes/exportés.
-> Le desktop Windows et le worker isolé compilent sans JUCE. CyAudioCore assure
-> l’audio/MIDI, les fichiers et l’hébergement VST3/CLAP/LV2/JSFX ; CyUI assure l’interface. Voir le
-> [guide de compilation](docs/CyAudioCoreIntegration.md) et le
-> [bilan de validation et limites restantes](docs/NativeRelease.fr.md).
-
 **CyDaw** est une station audionumérique open source pour les musiciens, sound designers et créateurs audio. Composez et arrangez un morceau, jouez un set DJ, montez des enregistrements, travaillez à l’image ou créez vos propres instruments et effets.
 
-> **ALPHA · 0.79.0 · Alpha 4**
+> **ALPHA · 0.79.2 · Alpha**
 >
-> Version expérimentale Windows x64 destinée aux essais et aux retours. Consultez les [notes de version et les limites connues](VERSION.fr.md).
+> Version expérimentale Windows/Linux x64 destinée aux essais et aux retours. Consultez les [notes de version et les limites connues](VERSION.fr.md).
 
 [![Studio CyDaw avec arrangement MIDI, instruments et effets natifs](docs/images/cydaw-studio.png)](docs/images/cydaw-studio.png)
 
@@ -84,18 +77,33 @@ Les échantillons ne sont pas stockés dans ce dépôt. Ouvrez **Options > Banqu
 
 Ouvrez **Aide > Manuel utilisateur** ou appuyez sur **Ctrl+F1** pour lire le manuel de votre version. CyDoc ouvre `Documentation/Documentation.html` et lit le dossier `DocData/` en local, même hors ligne. La copie en ligne est actualisée lors du déploiement GitHub Pages. [Documentation française](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/fr/welcome) · [English documentation](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/welcome).
 
+Commencez par [votre premier son](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/fr/welcome/first-project), les [réglages audio](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/fr/setup) ou le [dépannage](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/fr/troubleshooting). Le manuel CyDoc 0.2.0 généré localement propose des parcours guidés, des étapes avec résultats attendus, des schémas accessibles et un graphe de signal avec vue textuelle. **Ctrl+Maj+F1** ouvre l’aide contextuelle ; **F1** seul sélectionne l’Arrangement du Studio.
+
 ---
 
 ## Installation
 
-L’**Alpha 4** est distribuée en archive portable pour **Windows 10/11 x64**.
+L’**Alpha 0.79.2** prend en charge Windows 10/11 x64 et Ubuntu 24.04 x64. [Tous les téléchargements et SHA-256](https://github.com/MrMybal/CyDaw/releases/tag/v0.79.2).
 
-1. [Télécharger CyDaw 0.79.0 Alpha 4](https://github.com/MrMybal/CyDaw/releases/download/v2-0.79.0-alpha.4/CyDAW2-0.79.0-Windows-x64-Alpha.zip). Les [notes de publication](https://github.com/MrMybal/CyDaw/releases/tag/v2-0.79.0-alpha.4) et [sommes SHA-256](https://github.com/MrMybal/CyDaw/releases/download/v2-0.79.0-alpha.4/SHA256SUMS.txt) l’accompagnent.
-2. Extraire toute l’archive dans un dossier accessible en écriture. Garder DLL, worker de plugins, polices, traductions et licences à côté de l’exécutable.
-3. Lancer **`CyDAW 2.exe`** (nom interne de l’exécutable), sélectionner **Windows Audio / WASAPI** dans les réglages audio et choisir les sorties reliées aux enceintes.
-4. Télécharger les banques souhaitées dans **Options > Banques de sons**. L’Alpha Windows inclut WASAPI et ASIO (PortAudio avec le SDK GPL). VST2 n’est pas pris en charge.
+| Système | Installateur hors ligne | Portable autonome |
+| --- | --- | --- |
+| Windows x64 | [Setup .exe](https://github.com/MrMybal/CyDaw/releases/download/v0.79.2/CyDaw-0.79.2-win-x64-setup.exe) | [ZIP portable](https://github.com/MrMybal/CyDaw/releases/download/v0.79.2/CyDaw-0.79.2-win-x64-portable.zip) |
+| Ubuntu 24.04 x64 | [.run](https://github.com/MrMybal/CyDaw/releases/download/v0.79.2/CyDaw-0.79.2-linux-x64-setup.run) · [.deb](https://github.com/MrMybal/CyDaw/releases/download/v0.79.2/CyDaw-0.79.2-linux-x64.deb) | [ZIP portable](https://github.com/MrMybal/CyDaw/releases/download/v0.79.2/CyDaw-0.79.2-linux-x64-portable.zip) |
+
+Exécuter le setup ou extraire tout le ZIP portable dans un dossier accessible en écriture. Pour un .deb local : `sudo apt install ./CyDaw-0.79.2-linux-x64.deb` ; aucun dépôt APT éditeur n’est ajouté. Lancer CyDaw, choisir la carte/paire de sortie, puis télécharger les banques souhaitées dans Options. Les données portables restent sous UserData ; déplacer tout le dossier.
+
+**Aide > Rechercher des mises à jour** utilise le moteur CyInstaller de cette installation ou copie portable. Les mises à jour utilisent GitHub en HTTPS et les SHA-256, sans signature cryptographique de l’éditeur. Les anciens essais signés locaux demandent une migration par nouvelle installation ; [lire le guide](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/fr/setup/updates). Sauvegarder les projets et médias sources.
 
 ## Sources, compilation et bibliothèques nécessaires
+
+> **Moteur audio natif :** l'intégration audio utilise désormais **CyAudioCore**,
+> qui gère **CyDSP** en interne pour le calcul DSP, y compris les plugins internes/exportés.
+> Le desktop Windows et le worker isolé compilent sans JUCE. CyAudioCore assure
+> l’audio/MIDI, les fichiers et l’hébergement VST3/CLAP/LV2/JSFX ; CyUI assure l’interface. Voir le
+> [guide de compilation](docs/CyAudioCoreIntegration.md) et le
+> [bilan de validation et limites restantes](docs/NativeRelease.fr.md).
+
+[Guide de paquetage local](.cyinstaller/README.md).
 
 <details>
 <summary><strong>Compilation Windows depuis les sources</strong></summary>
@@ -138,6 +146,7 @@ CyDaw est distribué sous la [GNU Affero General Public License v3](LICENSE) (AG
 | [CyUI](https://github.com/MrMybal/CyUI) | [MIT](https://github.com/MrMybal/CyUI/blob/6ef01cfcdb197f3a89d64618ce5ef8818c704728/LICENSE) | Contrôles d’interface et vues audio partagés. L’accès aux sources dépend des permissions du dépôt. |
 | [Composants d’édition CyUI](https://github.com/MrMybal/CyUI) | [MIT et conditions permissives des composants](https://github.com/MrMybal/CyUI/blob/6ef01cfcdb197f3a89d64618ce5ef8818c704728/THIRD_PARTY_NOTICES.md) | ImGuiColorTextEdit, Lexilla, en-têtes Scintilla et données de langages SciTE. Notices dans `Licenses/CyUI`. |
 | [CyMCPSDK](https://github.com/MrMybal/CyMCPSDK) | [MIT](https://github.com/MrMybal/CyMCPSDK/blob/e562c731a146d599e3404718ea8414bb5b96b66d/LICENSE) | Chat intégré, serveur MCP natif et CLI. Notices dans `Licenses/CyMCPSDK`. |
+| [Client CyModelHub](https://github.com/MrMybal/CyModelHub) | [MIT](https://github.com/MrMybal/CyModelHub/blob/bda477b76f563fef6b02213fe630a87530399c9f/LICENSE-MIT) | Catalogue CLAP partagé, résolution stricte et installation déléguée ; seul le client C++20 est lié. Service installé séparément. Notices dans `Licenses/CyModelHub`. |
 | [CLAP](https://github.com/free-audio/clap) | [MIT](third_party/clap/LICENSE) | API d’hébergement dans le worker et export natif CLAP. |
 | [LV2](https://lv2plug.in/) | [ISC](third_party/lv2/COPYING) | API/métadonnées d’export natif ; CyAudioCore fournit le moteur d’hébergement LV2 et ses notices. |
 | [ysfx](https://github.com/jpcima/ysfx) | [Apache-2.0](third_party/ysfx/LICENSE) | Compilation/exécution JSFX dans le worker isolé. |
@@ -149,14 +158,14 @@ CyDaw est distribué sous la [GNU Affero General Public License v3](LICENSE) (AG
 | [FFmpeg shared libraries](https://ffmpeg.org/) | [LGPL-3.0-or-later et notices des composants](third_party/FFMPEG.md) | Décodage vidéo, vignettes et bande son du mode Cinéma ; SDK partagé Windows, non lié aux exports natifs de plugins. |
 | [Zstandard](https://github.com/facebook/zstd) | [BSD-3-Clause](third_party/zstd/LICENSE) | Décodage des données compressées des projets Zrythm. |
 | [Pugl](https://github.com/lv2/pugl) | [ISC](third_party/pugl/COPYING) | Éditeurs natifs Linux X11/OpenGL ; dépendance d’export, pas une application Linux publiée. |
-| [CyDoc 0.1.0](https://github.com/MrMybal/CyDoc) | [MIT](https://github.com/MrMybal/CyDoc/blob/6ddf9a582defb2f11fbb3f992afef6f98dcadc93/LICENSE) | Lecteur HTML hors ligne ; Node.js, marked, Prism et esbuild servent à générer la documentation. |
+| [CyDoc 0.2.0](https://github.com/MrMybal/CyDoc) | [MIT](https://github.com/MrMybal/CyDoc/blob/9837f815cdaa67e3206f68e15d04f4700f040dbf/LICENSE) | Lecteur HTML hors ligne ; Node.js, marked, Prism et esbuild servent à générer la documentation. |
 
 Ce tableau indexe les principaux composants ; il ne remplace pas leurs notices transitives. Conserver `LICENSE` et le dossier `Licenses/` de l’archive, notamment `Licenses/CyUI`, `Licenses/FFmpeg` et `Licenses/PluginFormats`. Les polices et codecs conservent aussi leurs notices. Les dépendances facultatives et outils de compilation ne changent pas la licence de CyDaw. Voir les [dépendances des formats](third_party/PLUGIN_FORMAT_DEPENDENCIES.md), celles du [transport](third_party/TRANSPORT_DEPENDENCIES.md) et les [conditions de FFmpeg](third_party/FFMPEG.md).
 
 ## Références et liens
 
 - [Présentation](https://mrmybal.github.io/CyDaw/?lang=fr) · [Manuel français](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/fr/welcome) · [English manual](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/welcome).
-- [Notes de version](VERSION.fr.md) · [Alpha 4](https://github.com/MrMybal/CyDaw/releases/tag/v2-0.79.0-alpha.4) · [Toutes les versions](https://github.com/MrMybal/CyDaw/releases).
+- [Notes de version](VERSION.fr.md) · [Alpha 0.79.2](https://github.com/MrMybal/CyDaw/releases/tag/v0.79.2) · [Toutes les versions](https://github.com/MrMybal/CyDaw/releases).
 - [Dépôt des sources](https://github.com/MrMybal/CyDaw) · [Suivi des problèmes](https://github.com/MrMybal/CyDaw/issues).
 
 <details>

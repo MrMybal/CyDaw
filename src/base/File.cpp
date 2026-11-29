@@ -1,6 +1,9 @@
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
+#include <stdexcept>
 #include <cydaw/base/File.h>
+#include <cydaw/base/Platform.h>
 #include <random>
 #if defined(_WIN32)
 #define NOMINMAX
@@ -11,10 +14,25 @@
 // clang-format on
 #else
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 namespace cydaw::base {
 namespace {
+#if defined(__linux__)
+bool openOnDesktop(const File& file) {
+  const auto path=file.getFullPathName().toStdString();
+  const auto child=fork();
+  if(child==0) {
+    const auto grandchild=fork();
+    if(grandchild<0)_exit(1);
+    if(grandchild>0)_exit(0);
+    setsid();execlp("xdg-open","xdg-open",path.c_str(),static_cast<char*>(nullptr));_exit(127);
+  }
+  if(child<0)return false;
+  int status{};return waitpid(child,&status,0)==child&&WIFEXITED(status)&&WEXITSTATUS(status)==0;
+}
+#endif
 Text textPath(const std::filesystem::path &p) {
   auto s = p.u8string();
   return Text::fromUTF8(reinterpret_cast<const char *>(s.data()),
@@ -386,7 +404,43 @@ Text SystemStats::getOperatingSystemName() {
   return "Linux";
 #endif
 }
+File File::getPortableRoot() {
+  static const File portable = [] {
+    const auto root = getSpecialLocation(currentExecutableFile).getParentDirectory();
+    const auto metadata = root.getChildFile("_cyinstall/portable.json");
+    if (!metadata.existsAsFile()) return File{};
+    const auto marker = JSON::parse(metadata);
+    // Exported plugins may run inside another application's portable host.
+    const auto executable = getSpecialLocation(currentExecutableFile).getFileName();
+    if (marker.getProperty("app_id", {}).toString() != "mrmybal.cydaw"
+        && executable != "CyDAW 2.exe" && executable != "CyDaw") return File{};
+    const auto record = JSON::parse(root.getChildFile("_cyinstall/app-install.json"));
+    if (int(marker.getProperty("portable_format", 0)) != 1
+        || marker.getProperty("app_id", {}).toString() != "mrmybal.cydaw"
+        || record.getProperty("app_id", {}).toString() != "mrmybal.cydaw"
+        || !bool(record.getProperty("portable", false))
+        || record.getProperty("install_dir", {}).toString() != ".")
+      throw std::runtime_error("Invalid CyDaw portable metadata; restore the complete portable archive.");
+    std::error_code error;
+    const auto boundary = std::filesystem::weakly_canonical(root.path(), error);
+    if (error) throw std::runtime_error("Cannot resolve the portable application directory.");
+    for (const auto* name : {"UserData/config", "UserData/data", "UserData/cache", "UserData/logs", "UserData/Documents"}) {
+      const auto destination = std::filesystem::weakly_canonical(root.getChildFile(name).path(), error);
+      if (error || std::mismatch(boundary.begin(), boundary.end(), destination.begin(), destination.end()).first != boundary.end())
+        throw std::runtime_error("Portable user storage must stay inside this copy, without external symbolic links.");
+    }
+    return root;
+  }();
+  return portable;
+}
 File File::getSpecialLocation(SpecialLocationType kind) {
+  if (kind == userApplicationDataDirectory || kind == windowsLocalAppData || kind == userDocumentsDirectory) {
+    if (const auto portable = getPortableRoot(); portable != File{}) {
+      if (kind == userApplicationDataDirectory) return portable.getChildFile("UserData/config");
+      if (kind == windowsLocalAppData) return portable.getChildFile("UserData/data");
+      return portable.getChildFile("UserData/Documents");
+    }
+  }
   auto env = [](const char *key) {
     return SystemStats::getEnvironmentVariable(key);
   };
@@ -446,7 +500,7 @@ File File::getSpecialLocation(SpecialLocationType kind) {
 #if defined(_WIN32)
     return File(env("LOCALAPPDATA"));
 #else
-    return home.getChildFile(".local/share");
+    return env("XDG_DATA_HOME").isEmpty() ? home.getChildFile(".local/share") : File(env("XDG_DATA_HOME"));
 #endif
   case commonApplicationDataDirectory:
 #if defined(_WIN32)
@@ -487,7 +541,11 @@ bool File::startAsProcess(const Text &parameters) const {
                                                  nullptr, SW_SHOWNORMAL)) > 32;
 #else
   (void)parameters;
+#if defined(__linux__)
+  return launchDesktopResource(getFullPathName());
+#else
   return false;
+#endif
 #endif
 }
 void File::revealToUser() const {
@@ -496,6 +554,8 @@ void File::revealToUser() const {
   auto wide = args.toWideString();
   ShellExecuteW(nullptr, L"open", L"explorer.exe", wide.c_str(), nullptr,
                 SW_SHOWNORMAL);
+#elif defined(__linux__)
+  (void)launchDesktopResource((isDirectory()?*this:getParentDirectory()).getFullPathName());
 #endif
 }
 FileInputStream::FileInputStream(const File &f)

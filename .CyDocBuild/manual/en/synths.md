@@ -5,6 +5,9 @@ description: Choose a synthesis engine and shape a playable sound.
 section: Manual / Instruments and effects
 parent: devices
 order: 10
+kind: guide
+previous: devices
+next: prisme
 revision: 752f553c7d7cfb3b
 ---
 

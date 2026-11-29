@@ -1,4 +1,5 @@
 #include <cydaw/base/Url.h>
+#include <cydaw/base/Platform.h>
 #ifdef _WIN32
 #define NOMINMAX
 // clang-format off
@@ -54,7 +55,7 @@ bool Url::launchInDefaultBrowser() const {
              ShellExecuteW(nullptr, L"open", value_.toWideCharPointer(),
                            nullptr, nullptr, SW_SHOWNORMAL)) > 32;
 #else
-  return false;
+  return launchDesktopResource(value_);
 #endif
 }
 #ifdef _WIN32
@@ -95,6 +96,7 @@ public:
 };
 } // namespace
 #endif
+#if !defined(__linux__)
 std::unique_ptr<InputStream>
 Url::createInputStream(const InputStreamOptions &options) const {
   if (options.status)
@@ -187,4 +189,5 @@ Url::createInputStream(const InputStreamOptions &options) const {
   return {};
 #endif
 }
+#endif
 } // namespace cydaw::base

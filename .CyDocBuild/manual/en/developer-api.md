@@ -4,6 +4,9 @@ title: Extend and control CyDAW
 description: Choose the public contract for custom components, controllers or automation.
 section: Develop / Public API
 order: 100
+kind: guide
+previous: workshop
+next:
 revision: 50dad86ee80c0b28
 ---
 

@@ -4251,7 +4251,7 @@ private:
     // The plan this block: the engine's when it gives one, else the
     // publisher's, borrowed for the call.
     template <typename Use>
-    auto withPlan(Use&& use)
+    bool withPlan(Use&& use)
     {
         if (heard_ != nullptr && *heard_ != nullptr)
             return use(**heard_);
@@ -4262,7 +4262,7 @@ private:
     // The plan as the lanes and the cables leave it this block, handed to
     // `use`; the plan itself when nothing moves it.
     template <typename Use>
-    auto withModulation(const cydaw::engine::PolySynthGraphPlan& plan, Use&& use)
+    bool withModulation(const cydaw::engine::PolySynthGraphPlan& plan, Use&& use)
     {
         if (modulation_.count == 0)
             return use(plan);
@@ -8991,7 +8991,7 @@ cydaw::base::Result AudioTrackController::selfTestAudioTakeRendering(
             cydaw::base::Thread::sleep(2);
         return track->clipSource->arrangementHasReadAhead();
     };
-    const auto renderCorrelation = [track, &waitForReadAhead](
+    const auto renderCorrelation = [track, &waitForReadAhead, blockSize](
                                        const double frequency) {
         if (!waitForReadAhead())
             return 0.0;

@@ -1,0 +1,143 @@
+{
+  "$schema": "https://raw.githubusercontent.com/MrMybal/CyInstaller/main/schema/cyinstaller.schema.json",
+  "schema_version": 1,
+  "app": {
+    "id": "mrmybal.cydaw",
+    "name": "CyDaw",
+    "file_name": "CyDaw",
+    "publisher": "CyberAlien",
+    "description": {
+      "fr": "Station de travail audio numérique",
+      "en": "Digital audio workstation"
+    },
+    "homepage": "https://github.com/MrMybal/CyDaw",
+    "icon": "assets/cydaw.ico",
+    "license": "assets/LICENSE.txt"
+  },
+  "source": {
+    "github": "MrMybal/CyDaw"
+  },
+  "platforms": {
+    "windows": {
+      "archs": [
+        "x64"
+      ],
+      "main_executable": "CyDAW 2.exe",
+      "min_os": "10.0"
+    },
+    "linux": {
+      "archs": [
+        "x64"
+      ],
+      "main_executable": "CyDaw",
+      "min_os": "Ubuntu 24.04"
+    }
+  },
+  "install": {
+    "scopes": [
+      "user",
+      "machine"
+    ],
+    "default_scope": "user",
+    "default_dir": {
+      "user": "{programs}/CyDaw-CyInstaller",
+      "machine": "{programfiles}/CyDaw-CyInstaller"
+    },
+    "allow_custom_dir": true,
+    "launch_after_install": true
+  },
+  "paths": {
+    "config": "{appdata}/CyDAW",
+    "data": "{localappdata}/CyDAW",
+    "cache": "{localappdata}/CyDAW/Cache",
+    "logs": "{localappdata}/CyDAW/Logs",
+    "extra": [
+      {
+        "path": "{documents}/CyDAW",
+        "category": "user_files"
+      }
+    ]
+  },
+  "files": {
+    "mutable": []
+  },
+  "options": [
+    {
+      "id": "desktop_shortcut",
+      "type": "bool",
+      "label": {
+        "fr": "Créer un raccourci sur le bureau",
+        "en": "Create a desktop shortcut"
+      },
+      "default": false
+    }
+  ],
+  "integration": {
+    "shortcuts": [
+      {
+        "location": "start_menu",
+        "name": "CyDaw",
+        "target": "{install_dir}/{app.main_executable}"
+      },
+      {
+        "location": "desktop",
+        "name": "CyDaw",
+        "target": "{install_dir}/{app.main_executable}",
+        "option": "desktop_shortcut"
+      }
+    ],
+    "file_associations": [
+      {
+        "extension": ".cydaw",
+        "prog_id": "CyDaw.Project",
+        "description": "CyDaw project",
+        "command": "\"{install_dir}/{app.main_executable}\" \"%1\""
+      }
+    ],
+    "path_env": {
+      "dirs": [
+        "{install_dir}"
+      ],
+      "option": "add_to_path"
+    }
+  },
+  "processes": {
+    "close_strategy": "graceful",
+    "graceful_timeout_s": 60
+  },
+  "update": {
+    "channels": [
+      "stable",
+      "beta"
+    ],
+    "default_channel": "beta",
+    "check_interval_hours": 24,
+    "auto_download": false,
+    "confirm_startup": true,
+    "confirm_attempts": 3
+  },
+  "signing": {
+    "mode": "github"
+  },
+  "portable": {
+    "windows": true,
+    "config": "UserData/config",
+    "data": "UserData/data",
+    "cache": "UserData/cache",
+    "logs": "UserData/logs",
+    "preserve": [
+      "UserData/Documents"
+    ],
+    "linux": true
+  },
+  "linux_packages": {
+    "run": true,
+    "deb": {
+      "enabled": true,
+      "package": "cydaw",
+      "maintainer": "CyberAlien <9800352+MrMybal@users.noreply.github.com>",
+      "section": "sound",
+      "depends": "libc6 (>= 2.39), libstdc++6 (>= 13), libasound2t64, libjack-jackd2-0, libglfw3, libgl1, libavcodec60, libavformat60, libavutil58, libswresample4, libswscale7, libcurl4t64, libfreetype6, libfontconfig1, libx11-6"
+    }
+  }
+}

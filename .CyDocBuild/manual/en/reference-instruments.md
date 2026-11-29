@@ -5,6 +5,9 @@ description: Look up native instrument parameters and typed ports.
 section: Manual / Reference
 parent: synths
 order: 37
+kind: guide
+previous: devices
+next:
 revision: 2452167cfe1ec554
 ---
 

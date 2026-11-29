@@ -17,6 +17,7 @@
 #include "RemoteControlServer.h"
 #include "CrashReport.h"
 #include "ProjectFileAssociation.h"
+#include "CyInstaller.h"
 #include "ImGuiHost.h"
 #include "Studio.h"
 #include "Widgets.h"
@@ -25,6 +26,7 @@
 
 
 // clang-format off
+#if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -37,6 +39,12 @@
 // clang-format on
 #undef min
 #undef max
+#else
+#include <GLFW/glfw3.h>
+#include <csignal>
+#include <thread>
+#include <chrono>
+#endif
 #include <stdexcept>
 #include <cstdio>
 #include <cstdlib>
@@ -48,6 +56,8 @@ namespace {
 // Probes: --snapshot=<png> renders the window into a PNG after
 // --snapshot-delay=<ms> (default 1500), then quits when --quit is given.
 struct LaunchOptions {
+    bool checkUpdates{};
+    cydaw::base::Text updatedFrom;
     cydaw::base::File snapshot;
     int snapshotDelayMs { 1'500 };
     bool quitAfterSnapshot {};
@@ -84,8 +94,12 @@ struct LaunchOptions {
 LaunchOptions parseOptions(const cydaw::base::Text& commandLine)
 {
     LaunchOptions options;
+    bool updatedVersion = false;
     for (const auto& argument : cydaw::base::TextList::fromTokens(commandLine, true)) {
         const auto value = argument.unquoted();
+        if (updatedVersion) { options.updatedFrom = value; updatedVersion = false; continue; }
+        if (value == "--cy-updated-from") { updatedVersion = true; continue; }
+        if (value == "--check-updates") { options.checkUpdates = true; continue; }
         if (value.startsWith("--snapshot="))
             options.snapshot = cydaw::base::File(value.fromFirstOccurrenceOf("=", false, false).unquoted());
         else if (value.startsWith("--snapshot-delay="))
@@ -170,6 +184,7 @@ private:
     ImGuiHost host_;
     AppUi ui_;
 };
+#if defined(_WIN32)
 class MainWindow final {
     HWND window_{};
     std::unique_ptr<MainContent> content_;
@@ -274,6 +289,40 @@ public:
     void poll(){if(content_)content_->host().poll();}
     void toFront(bool focus){if(hidden_)return;ShowWindow(window_,SW_RESTORE);if(focus)SetForegroundWindow(window_);}
 };
+#else
+class MainWindow final {
+    GLFWwindow* window_{};
+    std::unique_ptr<MainContent> content_;
+    std::function<void()> close_;
+    bool hidden_{};
+    inline static MainWindow* current_{};
+public:
+    MainWindow(Studio& studio,const LaunchOptions& options,std::function<void()> close,std::function<void()> forceQuit)
+        :close_(std::move(close)),hidden_(options.hidden) {
+        if(!glfwInit())throw std::runtime_error("GLFW cannot initialise the Linux display");
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR,3);glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR,3);
+        glfwWindowHint(GLFW_OPENGL_PROFILE,GLFW_OPENGL_CORE_PROFILE);
+        glfwWindowHint(GLFW_VISIBLE,hidden_?GLFW_FALSE:GLFW_TRUE);
+        glfwWindowHint(GLFW_FOCUSED,hidden_?GLFW_FALSE:GLFW_TRUE);
+        window_=glfwCreateWindow(options.width,options.height,"CyDaw",nullptr,nullptr);
+        if(!window_) {glfwTerminate();throw std::runtime_error("CyDaw OpenGL window creation failed");}
+        current_=this;
+        glfwSetWindowCloseCallback(window_,[](GLFWwindow* window) {
+            glfwSetWindowShouldClose(window,GLFW_FALSE);
+            if(current_&&current_->window_==window&&current_->close_)current_->close_();
+        });
+        content_=std::make_unique<MainContent>(studio);
+        content_->ui().onQuit=close_;content_->ui().onQuitNow=std::move(forceQuit);
+        content_->ui().onTitle=[this](const cydaw::base::Text& title){glfwSetWindowTitle(window_,title.toRawUTF8());};
+        content_->host().background=hidden_;content_->host().create(window_,options.width,options.height);
+        if(!content_->host().isReady())throw std::runtime_error("CyDaw OpenGL surface creation failed");
+    }
+    ~MainWindow(){content_.reset();current_=nullptr;if(window_)glfwDestroyWindow(window_);glfwTerminate();}
+    MainContent& content()noexcept{return *content_;}
+    void poll(){glfwPollEvents();if(content_)content_->host().poll();}
+    void toFront(bool focus){if(hidden_)return;glfwShowWindow(window_);if(focus)glfwFocusWindow(window_);}
+};
+#endif
 
 } // namespace
 
@@ -1058,7 +1107,13 @@ public:
 
         // Probes keep the speakers silent and leave the saved device alone.
         const auto probe = options_.snapshot != cydaw::base::File {};
-        if (!options_.hidden && !options_.silent && !probe) {
+        updater_ = std::make_unique<CyInstaller>(
+            cydaw::base::File::getSpecialLocation(cydaw::base::File::currentExecutableFile).getParentDirectory(),
+            CYDAW_AUTOMATIC_UPDATES != 0);
+        updater_->updatedFrom(options_.updatedFrom);
+        if (!probe) updater_->start();
+        // CyInstaller owns managed associations, including an explicit opt-out.
+        if (!options_.hidden && !options_.silent && !probe && !updater_->ownsIntegrations()) {
             const auto registered = shell::registerCurrentProjectFiles();
             if (!registered) std::fprintf(stderr, "CyDaw project file registration failed (%lu)\n",
                 static_cast<unsigned long>(registered.error));
@@ -1100,6 +1155,8 @@ public:
            #endif
         }
         window_ = std::make_unique<MainWindow>(*studio_, options_, [this]{systemRequestedQuit();}, [this]{quit();});
+        window_->content().ui().setUpdater(updater_.get());
+        if (options_.checkUpdates) window_->content().ui().showUpdates();
         window_->content().ui().setLayoutSaving(!noRecovery_);
 
         tick_ = std::make_unique<TickTimer>(*studio_);
@@ -1153,6 +1210,15 @@ public:
                         object->setProperty("error", "no window");
                         return cydaw::base::Value(object);
                     }
+                    if (request.getProperty("cmd", {}).toString() == "updates" && updater_) {
+                        const auto action = request.getProperty("action", "status").toString();
+                        const auto accepted = action == "status" || (action == "check" && updater_->check())
+                            || (action == "open" && updater_->openWindow());
+                        auto* result = new cydaw::base::Object();
+                        result->setProperty("ok", accepted);
+                        result->setProperty("result", updater_->status());
+                        return cydaw::base::Value(result);
+                    }
                     return handleRemoteCommand(*studio_, window_->content().ui(), request);
                 },
                 cydaw::base::SystemStats::getEnvironmentVariable("CYDAW_CONTROL_TOKEN", {}));
@@ -1173,6 +1239,7 @@ public:
     void shutdown()
     {
         remoteControl_.reset();
+        updater_.reset();
         tick_.reset();
         if (studio_ != nullptr && options_.snapshot == cydaw::base::File {}) {
             studio_->saveAudioSetup();
@@ -1216,11 +1283,20 @@ public:
     void setApplicationReturnValue(int value){returnCode_=value;}
     int returnCode()const{return returnCode_;}
     bool quitting()const{return quitting_;}
-    void poll(){if(window_)window_->poll();}
+    void poll(){
+        if(window_)window_->poll();
+        if(updater_ && window_ && options_.snapshot == cydaw::base::File{}) {
+            updater_->poll(studio_ && !studio_->projectOpening().active);
+            const auto notification = updater_->takeNotification();
+            if(notification.isNotEmpty()) window_->content().ui().notify(notification);
+            if(updater_->quitRequested()) systemRequestedQuit();
+        }
+    }
 private:
     LaunchOptions options_;
     std::unique_ptr<Studio> studio_;
     std::unique_ptr<MainWindow> window_;
+    std::unique_ptr<CyInstaller> updater_;
     std::unique_ptr<TickTimer> tick_;
     std::unique_ptr<app::RemoteControlServer> remoteControl_;
     bool noRecovery_ {};
@@ -1228,6 +1304,7 @@ private:
 
 } // namespace cydaw::v2
 
+#if defined(_WIN32)
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR commandLine,int){
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const auto com=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
@@ -1250,3 +1327,31 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR commandLine,int){
     } catch(const std::exception& error){std::fprintf(stderr,"CyDaw startup failed: %s\n",error.what());}
     timeEndPeriod(1);if(SUCCEEDED(com))CoUninitialize();return result;
 }
+
+#else
+namespace {
+volatile std::sig_atomic_t linuxCloseRequested{};
+void requestLinuxClose(int) { linuxCloseRequested=1; }
+}
+int main(int argc,char** argv) {
+    int result=1;
+    try {
+        cydaw::base::Text arguments;
+        for(int i=1;i<argc;++i)arguments+="\"" + cydaw::base::Text::fromUTF8(argv[i]).replace("\"","\\\"") + "\" ";
+        cydaw::v2::CyDaw2Application app;
+        std::signal(SIGTERM,requestLinuxClose);
+        std::signal(SIGINT,requestLinuxClose);
+        app.initialise(arguments);
+        while(!app.quitting()) {
+            if(linuxCloseRequested) {
+                linuxCloseRequested=0;
+                app.systemRequestedQuit();
+            }
+            cydaw::base::EventLoop::dispatchPending();app.poll();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        app.shutdown();result=app.returnCode();
+    } catch(const std::exception& error) {std::fprintf(stderr,"CyDaw startup failed: %s\n",error.what());}
+    return result;
+}
+#endif

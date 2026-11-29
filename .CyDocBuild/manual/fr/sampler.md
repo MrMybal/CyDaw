@@ -5,6 +5,9 @@ description: Répartir les échantillons, couches de vélocité et instruments S
 section: Manuel / Instruments et effets
 parent: devices
 order: 12
+kind: guide
+previous: prisme
+next: drums
 sourceRevision: 7516866469500268
 ---
 

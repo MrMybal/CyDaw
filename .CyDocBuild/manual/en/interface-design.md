@@ -2,9 +2,12 @@
 id: interface-design
 title: Design full windows and module cards
 description: Design the full plugin window and the compact module card.
-section: Manual / Build and connect
 parent: workshop
 order: 26
+kind: guide
+previous: graphs
+next: plugin-formats
+section: Manual / Create devices
 revision: c8dee75dd9f8b555
 ---
 

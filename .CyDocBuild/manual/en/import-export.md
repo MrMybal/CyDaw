@@ -2,9 +2,13 @@
 id: import-export
 title: Save, import and render deliverables
 description: Save projects, import material and render audio.
-section: Manual / Build and connect
 order: 32
-revision: 6081dbde8a76a015
+kind: guide
+previous: mixing
+next:
+section: Manual / Compose and edit
+parent: studio
+revision: 921857f939b7fb4f
 ---
 
 ## Overview {#overview}
@@ -26,6 +30,29 @@ Save Studio projects under a useful name and keep their source/edits folders. Fo
 File > Import project opens a new session and reports unsupported/missing items. Supported readers include Live .als, Bitwig .bwproject, Reaper .rpp, FL Studio .flp, Ardour, LMMS, Zrythm, DAWproject and AAF; MIDI plus neighbouring audio files is a fallback. Studio One .song is approximate; use a supported interchange export where possible. Imported native instruments can become CyDAW equivalents; this does not guarantee their original timbre. External plugins may become missing-plugin placeholders. Automation, sends, folder hierarchies and mixer FX vary by reader: read the report and compare against a rendered reference.
 
 ## Render and verify {#render}
-Choose mix/stems, range, destination, sample rate and available file format/bit depth. Include a deliberate tail for delays/reverbs. A master limiter cannot repair clipped source files. Reimport or play the result in another player, checking start, end, silence, channel order and loudness. Keep editable work for revisions.
 
-Plugin builds need the full bundle/resources; graph transfer needs compatible CyDAW schema and external media. Cross-compilation is not runtime validation. See [format export](doc:plugin-formats), [Foundry](doc:foundry#saving), [Cinema](doc:cinema#delivery) and [licences](doc:licenses).
+**Goal:** produce an audio file and check the deliverable. **Before you start:** save the project, resolve missing media and listen to the mix.
+
+~~~steps
+{
+  "items": [
+    {
+      "title": "Define the render",
+      "body": "Choose mix/stems, range, destination, rate and available format/bit depth. Include a deliberate delay/reverb tail.",
+      "result": "The range includes the intended start, end and effect tails."
+    },
+    {
+      "title": "Render",
+      "body": "Start rendering to the chosen destination. A master limiter cannot repair clipped source files.",
+      "result": "An audio file is written; the editable project remains available."
+    },
+    {
+      "title": "Check the file",
+      "body": "Reimport or play the result in another player. Check start, end, silence, channel order and loudness.",
+      "result": "The file delivers the intended range and channels without an unintended cutoff."
+    }
+  ]
+}
+~~~
+
+Plugin builds need their full bundle and resources; graph transfer needs a compatible schema and external media. Cross-compilation does not validate runtime behavior. See [format export](doc:plugin-formats), [Foundry](doc:foundry#saving), [Cinema](doc:cinema#delivery) and [licences](doc:licenses).

@@ -4,6 +4,9 @@ title: Périphériques, presets et panneaux natifs
 description: Ajouter instruments et effets et gérer leurs presets.
 section: Manuel / Instruments et effets
 order: 9
+kind: guide
+previous: welcome
+next: synths
 sourceRevision: 9821d0d814f9d701
 ---
 

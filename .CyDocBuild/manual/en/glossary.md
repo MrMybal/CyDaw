@@ -4,6 +4,9 @@ title: Glossary and units
 description: Understand audio units and CyDAW terminology.
 section: Manual / Reference
 order: 35
+kind: guide
+previous: welcome
+next:
 revision: c0159b7901fa88ac
 ---
 

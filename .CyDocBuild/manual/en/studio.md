@@ -4,7 +4,10 @@ title: Studio: arrange and record
 description: Build a song with audio and MIDI tracks.
 section: Manual / Compose and edit
 order: 3
-revision: 9e974e9569855dcc
+kind: guide
+previous: workspace
+next: midi
+revision: 5dadfcc015d8f81b
 ---
 
 ## Overview {#overview}
@@ -25,10 +28,33 @@ Use the plus/Track menu or drag files from Browser or the file manager. An audio
 Drag a clip to move it in time or to a compatible track. Its edges trim it. Split at the playhead, duplicate with Ctrl+D and delete a selection with Delete. Use short fades at audio joins. Reverse reverses time; polarity inversion changes waveform sign and is a separate operation.
 
 ## Record {#recording}
-1. Set the audio/MIDI input and destination track; choose an instrument for notes.
-2. Arm the intended track and check monitoring quietly. Avoid monitoring an input twice through hardware and software.
-3. Place transport, set a loop if needed and record. Stop and inspect the resulting clip.
-4. Repeated audio passes can become takes. Choose desired sections in Takes and keep the original recordings with the project.
+
+**Goal:** produce a recorded clip you can play back. **Before you start:** [configure the input](doc:setup#midi), choose a compatible track and load an instrument for notes.
+
+~~~steps
+{
+  "items": [
+    {
+      "title": "Prepare",
+      "body": "Choose the input and destination track; arm that track.",
+      "result": "The intended track is armed and receives signal.",
+      "troubleshooting": "Check input, instrument and monitoring. Avoid double monitoring through hardware and software."
+    },
+    {
+      "title": "Record",
+      "body": "Place the playhead, set a loop if needed, then start recording and perform.",
+      "result": "The take is captured on the armed track.",
+      "troubleshooting": "If nothing arrives, check the input before retrying in a copy of the project."
+    },
+    {
+      "title": "Listen back",
+      "body": "Stop and inspect the clip, then play it. Repeated audio passes can become takes to select in Takes.",
+      "result": "The clip reproduces the performance. Keep original recordings with the project.",
+      "troubleshooting": "Follow [no sound](doc:troubleshooting#silence) if the clip exists but is silent."
+    }
+  ]
+}
+~~~
 
 ## Finish an arrangement {#song}
 Set tempo and signature before aligning beat-based material. Use meaningful names and colours. Add automation where values must follow project time and route related tracks through a bus. Save editable versions before structural changes. Check the master and effect tails before rendering.

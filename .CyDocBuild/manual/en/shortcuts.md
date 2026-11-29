@@ -4,6 +4,9 @@ title: Keyboard and mouse reference
 description: Look up keyboard shortcuts and mouse gestures.
 section: Manual / Reference
 order: 34
+kind: guide
+previous: workspace
+next:
 revision: d24730438920027c
 ---
 

@@ -32,6 +32,8 @@ std::atomic<bool>& saving()
 
 cydaw::base::File localData()
 {
+    if (const auto root = cydaw::base::File::getPortableRoot(); root != cydaw::base::File{})
+        return root.getChildFile("UserData/data/CyDAW");
    #if defined(_WIN32)
     return cydaw::base::File::getSpecialLocation(cydaw::base::File::windowsLocalAppData).getChildFile("CyDAW");
    #else
@@ -49,8 +51,17 @@ void save(const std::map<Location, cydaw::base::File>& folders)
     if (!saving().load())
         return;
     auto* list = new cydaw::base::Object();
-    for (const auto& [location, folder] : folders)
-        list->setProperty(key(location), folder.getFullPathName());
+    for (const auto& [location, folder] : folders) {
+        auto path = folder.getFullPathName();
+        if (const auto portable = cydaw::base::File::getPortableRoot(); portable != cydaw::base::File{}) {
+            const auto relative = folder.path().lexically_relative(portable.path());
+            if (!relative.empty() && !relative.is_absolute() && *relative.begin() != "..") {
+                const auto utf8 = relative.generic_u8string();
+                path = "portable:" + cydaw::base::Text::fromUTF8(reinterpret_cast<const char*>(utf8.data()), int(utf8.size()));
+            }
+        }
+        list->setProperty(key(location), path);
+    }
     auto* root = new cydaw::base::Object();
     root->setProperty("format", "CyDAW Locations");
     root->setProperty("version", 1);
@@ -97,7 +108,10 @@ cydaw::base::File defaultFolder(const Location location)
             return cydaw::base::File(other);
         return localData().getChildFile("Banks");
     case Location::downloads: return localData().getChildFile("Downloads");
-    case Location::cache: return localData().getChildFile("Cache");
+    case Location::cache:
+        if (const auto root = cydaw::base::File::getPortableRoot(); root != cydaw::base::File{})
+            return root.getChildFile("UserData/cache/CyDAW");
+        return localData().getChildFile("Cache");
     // Local, not roaming: with PyTorch for CUDA it weighs a few gigabytes.
     case Location::companion: return localData().getChildFile("companion");
     // Local too: a model weighs from a few hundred megabytes to a gigabyte.
@@ -146,7 +160,12 @@ void load()
     if (const auto* folders = json.getProperty("folders", {}).getDynamicObject())
         for (const auto& [name, value] : folders->getProperties())
             if (const auto location = fromKey(name.toString()); location.has_value())
-                if (const auto path = value.toString(); cydaw::base::File::isAbsolutePath(path))
+                if (const auto path = value.toString(); path.startsWith("portable:")) {
+                    const auto portable = cydaw::base::File::getPortableRoot();
+                    const auto relative = std::filesystem::u8path(path.substring(9).toStdString()).lexically_normal();
+                    if (portable != cydaw::base::File{} && !relative.empty() && !relative.is_absolute() && *relative.begin() != "..")
+                        chosen()[*location] = cydaw::base::File(portable.path() / relative);
+                } else if (cydaw::base::File::isAbsolutePath(path))
                     chosen()[*location] = cydaw::base::File(path);
 }
 

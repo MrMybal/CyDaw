@@ -4,6 +4,9 @@ title: DJ mix: decks and transitions
 description: Mix two or four decks with sync, loops and cue monitoring.
 section: Manual / Dedicated modes
 order: 20
+kind: guide
+previous: welcome
+next: import-export
 revision: 130ea3bc8a43a6c9
 ---
 

@@ -5,6 +5,9 @@ description: Choisir un moteur de synthèse et créer un son jouable.
 section: Manuel / Instruments et effets
 parent: devices
 order: 10
+kind: guide
+previous: devices
+next: prisme
 sourceRevision: 752f553c7d7cfb3b
 ---
 

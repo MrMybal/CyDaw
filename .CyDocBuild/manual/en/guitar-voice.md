@@ -5,6 +5,9 @@ description: Build an amplifier, cabinet and microphone chain.
 section: Manual / Instruments and effects
 parent: devices
 order: 17
+kind: guide
+previous: creative-effects
+next: modulators
 revision: 445ed23ed261ad0e
 ---
 

@@ -5,6 +5,9 @@ description: Utiliser égalisation, compression, réverbération et filtres.
 section: Manuel / Instruments et effets
 parent: devices
 order: 14
+kind: guide
+previous: drums
+next: mixing-effects
 sourceRevision: 611785a27954d0aa
 ---
 

@@ -5,6 +5,9 @@ description: Edit notes, velocity and per-note expression.
 section: Manual / Compose and edit
 parent: studio
 order: 5
+kind: guide
+previous: studio
+next: audio
 revision: b7e576b7acb39a16
 ---
 

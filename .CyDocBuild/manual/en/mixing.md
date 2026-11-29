@@ -5,6 +5,9 @@ description: Route tracks through buses, sends and sidechains.
 section: Manual / Compose and edit
 parent: studio
 order: 8
+kind: guide
+previous: automation
+next: import-export
 revision: 2624a3d201a0b0c4
 ---
 

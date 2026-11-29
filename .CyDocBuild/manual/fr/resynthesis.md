@@ -2,9 +2,12 @@
 id: resynthesis
 title: Recréer un son en instrument
 description: Analyser un son enregistré et créer un instrument jouable.
-section: Manuel / Créer et connecter
 parent: library
 order: 31
+kind: guide
+previous: library
+next:
+section: Manuel / Instruments et effets
 sourceRevision: a9537e29bff295a7
 ---
 

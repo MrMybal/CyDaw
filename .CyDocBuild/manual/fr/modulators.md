@@ -5,6 +5,9 @@ description: Relier LFO, enveloppes et macros aux réglages.
 section: Manuel / Instruments et effets
 parent: devices
 order: 18
+kind: guide
+previous: guitar-voice
+next: containers
 sourceRevision: e888c958ccb1398f
 ---
 

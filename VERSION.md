@@ -2,6 +2,25 @@
 
 [Back to README](README.md) · [Français](VERSION.fr.md)
 
+## 0.79.2 · Alpha · Windows and Linux
+
+Native Windows x64 and Ubuntu 24.04 x64 release. The application remains experimental.
+
+- CyInstaller 0.1.0 (official release revision 410d520) with explicit GitHub-mode updates: HTTPS and SHA-256, without publisher signatures or signing keys.
+- Windows setup, Linux .run/.deb and complete autonomous portables, each using its own `_cyinstall` engine. Portable settings, data and documents stay under UserData and survive folder moves, updates and rollback.
+- Current CyUI 1.3.0 integration, CyModelHub model catalogue and native Linux desktop support. No macOS application package is supplied.
+- CyDoc 0.2.0 bilingual offline manual, clearer learning paths, worked steps and accessible diagrams/graph.
+- Earlier local Ed25519 preparations require an explicit fresh-install migration; an ordinary update cannot lower their trust policy. See [installation and updates](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/setup/updates).
+
+[Release and all downloads](https://github.com/MrMybal/CyDaw/releases/tag/v0.79.2). Hardware audio/GPU behavior and third-party plugins still depend on the user’s system; consult the manual’s known limits.
+
+## 0.79.1 · CyInstaller · local preparation
+
+- Installation and updates delegated to CyInstaller 0.1.0, with Ed25519 signed metadata, startup confirmation and rollback.
+- **Help > Check for updates** uses the installed engine. Portable copies offer setup handoff; existing settings and projects stay in place.
+- CyMCPSDK 0.7.5 with public MCP advertisements and discovery fixes `35d2d4f`.
+- CyInstaller packages are produced locally by `tools/release_cyinstaller.py`; these signed validation packages were not publicly published.
+
 **0.79.0 · Alpha 4 · Windows x64**<br>
 **Release tag `v2-0.79.0-alpha.4`**
 
@@ -13,7 +32,7 @@ CyDaw is the public product name. Build targets, the executable `CyDAW 2.exe` an
 - **Local controlled** checks session permissions, **Token only** requires a bearer token and **Protected** requires both the token and permission to edit. Saved selections carry over.
 - Use **Help → AI assistant → Enable local MCP**, then **Copy address**. Argument validation still applies. The bilingual offline guide documents the profiles and command-line options.
 
-[Download Alpha 4](https://github.com/MrMybal/CyDaw/releases/download/v2-0.79.0-alpha.4/CyDAW2-0.79.0-Windows-x64-Alpha.zip) · [Release](https://github.com/MrMybal/CyDaw/releases/tag/v2-0.79.0-alpha.4) · [SHA-256](https://github.com/MrMybal/CyDaw/releases/download/v2-0.79.0-alpha.4/SHA256SUMS.txt)
+[Alpha 4 source history](https://github.com/MrMybal/CyDaw/tags) · retired downloads
 
 ## Alpha 3 · AI assistant and automation
 
@@ -21,11 +40,11 @@ CyDaw is the public product name. Build targets, the executable `CyDAW 2.exe` an
 - Control graphs, Cinema, DJ Mix, Foundry and Plugin Workshop alongside Studio. Session changes require **Allow session edits**. Import and export tools use the selected media and export folder.
 - The portable package includes the CLI, the CyMCPSDK notices and the updated English/French offline guide. [Assistant and MCP guide](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/mcp).
 
-[Download Alpha 3](https://github.com/MrMybal/CyDaw/releases/download/v2-0.79.0-alpha.3/CyDAW2-0.79.0-Windows-x64-Alpha.zip) · [Release](https://github.com/MrMybal/CyDaw/releases/tag/v2-0.79.0-alpha.3) · [SHA-256](https://github.com/MrMybal/CyDaw/releases/download/v2-0.79.0-alpha.3/SHA256SUMS.txt)
+[Alpha 3 source history](https://github.com/MrMybal/CyDaw/tags) · retired downloads
 
 ## Alpha 2 · Instruments and session delivery
 
-Play VST3 and CLAP instruments from MIDI and route their additional outputs to the mixer. The update also introduced tempo mapping and session rendering. [Alpha 2](https://github.com/MrMybal/CyDaw/releases/tag/v2-0.79.0-alpha.2).
+Play VST3 and CLAP instruments from MIDI and route their additional outputs to the mixer. The update also introduced tempo mapping and session rendering. [Alpha 2](https://github.com/MrMybal/CyDaw/tree/v2-0.79.0-alpha.2).
 
 ## Alpha 1 · Native audio engine
 
@@ -39,7 +58,7 @@ This Alpha replaces the JUCE integration with **CyAudioCore**, using its **CyDSP
 - Fixed ASIO CUE returns, exact-length WAV recording and silence after DJ pause across Studio/Cinema transitions.
 - Illustrated English/French CyDoc help, available offline in the complete archive.
 
-[Alpha 1](https://github.com/MrMybal/CyDaw/releases/tag/v2-0.79.0-alpha.1).
+[Alpha 1](https://github.com/MrMybal/CyDaw/tree/v2-0.79.0-alpha.1).
 
 Extract the complete ZIP and keep its DLLs, documentation, fonts and notices beside the executable. Factory sample banks are downloaded separately. Personal test projects and unfinished sound models are excluded.
 
@@ -47,6 +66,6 @@ Extract the complete ZIP and keep its DLLs, documentation, fonts and notices bes
 
 See the [native release report](docs/NativeRelease.fr.md), [comparison results](docs/CyAudioCoreComparison.fr.md), [CUE/export update](docs/CyAudioCore040Update.fr.md) and [cross-mode audio fix](docs/CinemaDcFix.fr.md).
 
-The migration does not promise bit-identical rendering of every old project. The historical project 08 comparison still has an approximately **0.49 dB** chain-level difference, and a first-block reload difference remains. These findings are preserved. Linux/macOS application builds are not part of this release; macOS plugin export remains deferred. Native plugin compilation requires the source tree and suitable C++ tools. Plugin compatibility and project imports must be checked with the user's own material.
+The migration does not promise bit-identical rendering of every old project. The historical project 08 comparison still has an approximately **0.49 dB** chain-level difference, and a first-block reload difference remains. These findings are preserved. The historical 0.79.0 release contained no Linux/macOS application builds; 0.79.2 adds Ubuntu 24.04 support; macOS plugin export remains deferred. Native plugin compilation requires the source tree and suitable C++ tools. Plugin compatibility and project imports must be checked with the user's own material.
 
-The previous JUCE main is preserved by `archive/juce-main-2026-11-17`. Older packages remain in the [release history](https://github.com/MrMybal/CyDaw/releases).
+The previous JUCE main is preserved by `archive/juce-main-2026-11-17`. Retired release downloads have been removed. Their [Git tags and source history](https://github.com/MrMybal/CyDaw/tags) remain available.

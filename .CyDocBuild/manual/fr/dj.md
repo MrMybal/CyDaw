@@ -4,6 +4,9 @@ title: Mix DJ : platines et transitions
 description: Mixer deux ou quatre platines avec synchro, boucles et préécoute.
 section: Manuel / Modes dédiés
 order: 20
+kind: guide
+previous: welcome
+next: import-export
 sourceRevision: 130ea3bc8a43a6c9
 ---
 

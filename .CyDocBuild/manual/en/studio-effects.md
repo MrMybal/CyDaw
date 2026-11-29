@@ -5,6 +5,9 @@ description: Use equalisation, compression, reverb and filters.
 section: Manual / Instruments and effects
 parent: devices
 order: 14
+kind: guide
+previous: drums
+next: mixing-effects
 revision: 611785a27954d0aa
 ---
 

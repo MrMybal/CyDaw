@@ -1,6 +1,7 @@
 #include "Theme.h"
 #include "Widgets.h"
 #include "SourceEditor.h"
+#include <cyui/CyUI.h>
 #include <cyui/modules/AudioViews.h>
 #include <cyui/modules/Plots.h>
 #include <cyui/modules/Images.h>
@@ -11,6 +12,11 @@
 #include <numeric>
 #include <algorithm>
 #include <limits>
+#include <string_view>
+
+static_assert(CYUI_VERSION_NUM >= 10300, "CyDaw requires CyUI 1.3.0 or newer");
+static_assert(CYUI_VERSION_NUM != 10300 || std::string_view(CYUI_VERSION) == "1.3.0",
+              "CyUI version macros must agree");
 
 using namespace cydaw::v2;
 namespace {
@@ -222,6 +228,7 @@ void audioViews() {
 
 }
 int main() {
+    std::printf("CyDAW uses CyUI %s (%d)\n", CYUI_VERSION, CYUI_VERSION_NUM);
     auto* first = ImGui::CreateContext(); initialize(first);
     auto custom = theme::palette(); custom.audio = cyui::rgb(0x123456); custom.bg1 = cyui::rgb(0x222333);
     custom.meterLow = cyui::rgb(0x228844);

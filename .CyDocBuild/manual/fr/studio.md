@@ -4,7 +4,10 @@ title: Studio : arranger et enregistrer
 description: Composer un morceau avec des pistes audio et MIDI.
 section: Manuel / Composer et éditer
 order: 3
-sourceRevision: 9e974e9569855dcc
+kind: guide
+previous: workspace
+next: midi
+sourceRevision: 5dadfcc015d8f81b
 ---
 
 ## Vue d’ensemble {#overview}
@@ -25,10 +28,33 @@ Utiliser le plus/menu Piste ou glisser les fichiers du Navigateur/explorateur. U
 Glisser un clip le déplace dans le temps ou sur une piste compatible. Ses bords le rognent. Scinder au curseur, dupliquer avec Ctrl+D et retirer avec Suppr. Ajouter des fondus aux raccords audio. Reverse inverse le temps ; la polarité change le signe de l'onde, une autre opération.
 
 ## Enregistrer {#recording}
-1. Régler entrée audio/MIDI et piste destination ; choisir l'instrument des notes.
-2. Armer la piste et contrôler l'écoute à faible niveau. Éviter une double écoute matériel/logiciel.
-3. Placer le transport, définir une boucle si besoin et enregistrer. Arrêter et examiner le clip.
-4. Plusieurs passages audio peuvent devenir des prises. Choisir leurs régions dans Prises et garder les originaux avec le projet.
+
+**Objectif :** obtenir un clip enregistré et réécoutable. **Pré-requis :** [entrée configurée](doc:setup#midi), piste compatible et instrument chargé pour les notes.
+
+~~~steps
+{
+  "items": [
+    {
+      "title": "Préparer",
+      "body": "Choisir entrée et piste destination ; armer cette piste.",
+      "result": "La piste prévue est armée et reçoit le signal.",
+      "troubleshooting": "Vérifier entrée, instrument et monitoring. Éviter la double écoute matériel/logiciel."
+    },
+    {
+      "title": "Enregistrer",
+      "body": "Placer le curseur, définir une boucle si besoin, puis lancer l’enregistrement et jouer.",
+      "result": "La prise est capturée sur la piste armée.",
+      "troubleshooting": "Si rien n’arrive, contrôler l’entrée avant de réessayer sur une copie du projet."
+    },
+    {
+      "title": "Réécouter",
+      "body": "Arrêter et inspecter le clip, puis le relire. Plusieurs passages audio peuvent devenir des prises à sélectionner dans Prises.",
+      "result": "Le clip reproduit la performance. Garder les enregistrements originaux avec le projet.",
+      "troubleshooting": "Suivre [aucun son](doc:troubleshooting#silence) si le clip existe mais reste muet."
+    }
+  ]
+}
+~~~
 
 ## Terminer l'arrangement {#song}
 Fixer tempo et signature avant le calage musical. Donner noms et couleurs utiles. Ajouter l'automation pour les changements temporels et router les pistes liées dans un bus. Garder des versions éditables avant les changements de structure. Contrôler master et queues d'effets avant le rendu.

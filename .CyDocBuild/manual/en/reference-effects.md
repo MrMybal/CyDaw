@@ -5,6 +5,9 @@ description: Look up native effect ranges, defaults and ports.
 section: Manual / Reference
 parent: studio-effects
 order: 38
+kind: guide
+previous: devices
+next:
 revision: 999c61348685a603
 ---
 

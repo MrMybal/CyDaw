@@ -58,6 +58,7 @@ class TransportSync;
 class Controllers;
 class JsfxView;
 class HelpDocumentation;
+class CyInstaller;
 #if defined(CYDAW_HAS_ASSISTANT)
 class Assistant;
 struct AssistantOptions;
@@ -95,6 +96,8 @@ public:
     // never write it.
     void setLayoutSaving(bool enabled) noexcept { layoutSaving_ = enabled; }
     void notify(const cydaw::base::Text& message, bool error = false);
+    void setUpdater(CyInstaller* updater) noexcept { updater_ = updater; }
+    void showUpdates();
     // Sound matching: the notes to analyse, a model to load, and the result
     // followed from frame to frame.
     // `kind`: "auto" (what the companion finds best), "string" (a plucked
@@ -419,6 +422,9 @@ private:
     bool showControllers_{};
     std::unique_ptr<JsfxView> jsfx_;
     std::unique_ptr<HelpDocumentation> help_;
+    CyInstaller* updater_{};
+    bool showUpdates_{};
+    void drawUpdates();
     bool showTransportSync_{};
     // The devices' windows, as plugins' (their designed interfaces).
     std::unique_ptr<PluginWindows> pluginWindows_;

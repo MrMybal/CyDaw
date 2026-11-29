@@ -12,6 +12,7 @@
 #include <cydaw/base/File.h>
 #include "JsfxView.h"
 #include "HelpDocumentation.h"
+#include "CyInstaller.h"
 #include "AppUi.h"
 
 #include "ArrangementView.h"
@@ -1223,6 +1224,49 @@ void AppUi::redo()
 
 // ---- Frame ----------------------------------------------------------------------------------
 
+void AppUi::showUpdates()
+{
+    showUpdates_ = true;
+    if (updater_) (void) updater_->check();
+}
+
+void AppUi::drawUpdates()
+{
+    if (!showUpdates_ || !updater_) return;
+    ImGui::SetNextWindowSize({ui::dp(560), ui::dp(300)}, ImGuiCond_FirstUseEver);
+    if (ImGui::Begin(L("Mises à jour###cydawUpdates", "Updates###cydawUpdates"), &showUpdates_)) {
+        const auto status = updater_->status();
+        const auto state = status.getProperty("state", {}).toString();
+        const auto busy = static_cast<bool>(status.getProperty("busy", false));
+        ImGui::Text("CyDaw %s", CYDAW_APPLICATION_VERSION);
+        if (!updater_->managesInstallation()) {
+            ImGui::TextWrapped("%s", L("Cette copie nécessite une installation ou une réparation avec le setup CyInstaller. Vos réglages et projets sont conservés.",
+                "This copy needs installation or repair with the CyInstaller setup. Your settings and projects are preserved."));
+            if (ImGui::Button(L("Ouvrir les téléchargements", "Open downloads")))
+                (void) cydaw::base::Url("https://github.com/MrMybal/CyDaw/releases").launchInDefaultBrowser();
+        } else {
+            if (busy) ImGui::TextWrapped("%s", L("CyInstaller est en cours d’exécution…", "CyInstaller is running…"));
+            else if (state == "up_to_date") ImGui::TextWrapped("%s", L("Aucune mise à jour disponible.", "No update available."));
+            else if (state == "error" || state == "repair_required")
+                ImGui::TextWrapped("%s", L("La vérification a échoué. Réessayez ou réparez l’installation avec le setup.",
+                    "The check failed. Try again or repair the installation with the setup."));
+            const auto result = status.getProperty("result", {});
+            const auto latest = result.getProperty("latest_version", {}).toString();
+            if (latest.isNotEmpty()) ImGui::Text("%s: %s", L("Version proposée", "Offered version"), latest.toRawUTF8());
+            if (static_cast<bool>(result.getProperty("offline", false)))
+                ImGui::TextWrapped("%s", L("Hors ligne : résultat conservé par CyInstaller.", "Offline: result cached by CyInstaller."));
+            ImGui::BeginDisabled(busy);
+            if (ImGui::Button(L("Rechercher à nouveau", "Check again"))) (void) updater_->check();
+            ImGui::SameLine();
+            if (ImGui::Button(L("Ouvrir CyInstaller", "Open CyInstaller"))) (void) updater_->openWindow();
+            ImGui::EndDisabled();
+        }
+        const auto detail = status.getProperty("detail", {}).toString();
+        if (detail.isNotEmpty() && updater_->managesInstallation()) ImGui::TextWrapped("%s", detail.toRawUTF8());
+    }
+    ImGui::End();
+}
+
 void AppUi::frame()
 {
     struct InspectorFrameEnd {
@@ -1309,6 +1353,7 @@ void AppUi::frame()
     JsfxView::drawQuitPrompts();
     contextMenus_->draw();
     drawDialogs();
+    drawUpdates();
 #if defined(CYDAW_HAS_ASSISTANT)
     if (showAssistant_ && !assistant_)
         assistant_ = std::make_unique<Assistant>(studio_, *this);
@@ -3337,6 +3382,7 @@ void AppUi::drawMenuBar()
 #endif
         if (ImGui::MenuItem(L("Manuel utilisateur", "User manual"), "Ctrl+F1")) openManual();
         if (ImGui::MenuItem(L("Aide pour cet éditeur", "Help for this editor"), "Ctrl+Shift+F1")) openContextHelp();
+        if (ImGui::MenuItem(L("Rechercher des mises à jour…", "Check for updates…"))) showUpdates();
         ImGui::Separator();
         if (ImGui::MenuItem(L("Raccourcis clavier", "Keyboard shortcuts"), "?"))
             openManual("shortcuts");

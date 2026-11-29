@@ -4,6 +4,9 @@ title: Référence clavier et souris
 description: Retrouver les raccourcis clavier et les gestes de souris.
 section: Manuel / Référence
 order: 34
+kind: guide
+previous: workspace
+next:
 sourceRevision: d24730438920027c
 ---
 

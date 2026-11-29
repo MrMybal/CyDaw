@@ -5,6 +5,9 @@ description: Look up MIDI, control and container node settings.
 section: Manual / Reference
 parent: graphs
 order: 39
+kind: guide
+previous: graphs
+next:
 revision: 304dab179f130caa
 ---
 

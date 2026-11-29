@@ -57,6 +57,7 @@ public:
     // catalogue's default first); empty when none is.
     [[nodiscard]] cydaw::base::Text activeModel() const;
     void setActiveModel(const cydaw::base::Text& id);
+    void setModelHubService(const cydaw::base::Text& path);
     // A model installed and some sounds indexed with it: a phrase can be asked.
     [[nodiscard]] bool available() const;
     // A model was installed or removed: the index follows.

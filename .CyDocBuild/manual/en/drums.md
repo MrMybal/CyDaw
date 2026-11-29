@@ -5,6 +5,9 @@ description: Choose synthesized drums, acoustic kits or instrument pads.
 section: Manual / Instruments and effects
 parent: devices
 order: 13
+kind: guide
+previous: sampler
+next: studio-effects
 revision: 67f950632e75555c
 ---
 

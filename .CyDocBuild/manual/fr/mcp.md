@@ -2,9 +2,11 @@
 id: mcp
 title: Assistant IA, ligne de commande et MCP
 description: Piloter une session CyDaw depuis l’assistant, le terminal ou un client MCP externe.
-section: Développer / API publique
 order: 100
-parent: developer-api
+kind: guide
+previous: sync
+next:
+section: Manuel / Connexions et assistance
 sourceRevision: 25a331a57a124715
 ---
 

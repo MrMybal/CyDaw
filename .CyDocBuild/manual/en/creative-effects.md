@@ -5,6 +5,9 @@ description: Transform audio and MIDI with creative processors.
 section: Manual / Instruments and effects
 parent: devices
 order: 16
+kind: guide
+previous: mixing-effects
+next: guitar-voice
 revision: 73914b87f10d1eae
 ---
 

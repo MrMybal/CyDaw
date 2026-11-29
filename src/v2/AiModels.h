@@ -8,6 +8,8 @@
 #include <mutex>
 #include <optional>
 #include <vector>
+#include <map>
+#include "ModelHubClient.h"
 
 // The optional AI models CyDAW can use (the semantic sample search's CLAP),
 // none shipped: each is downloaded on request, from its own publisher, once
@@ -24,13 +26,11 @@
 //                                            "dimension", "sampleRate", "windowSeconds",
 //                                            "similarity": [low, high] } ] }
 //
-// A file comes from baseUrl + path (pinned to a revision), into the downloads
-// folder as .part (a download stopped goes on from where it was), checked
-// against its size and SHA-256, then moved to <models>/<id>/<version>/<path>
-// (Options › Emplacements). receipt.json says what was installed, from where,
-// when, and the licence shown; a model is installed when its receipt is there
-// and every file has its size. CYDAW_MODELS_CATALOGUE names another catalogue
-// (a test's, whose baseUrl is a local server).
+// New installations and imports go through CyModelHub, which validates the
+// complete contract and returns a shared read-only directory. Application-owned
+// licence receipts remain in <aiModels>/.cymodelhub, outside those weights.
+// Existing private installations remain readable/removable. CYDAW_MODELS_CATALOGUE
+// names another catalogue (tests use a local server).
 
 namespace cydaw::v2 {
 
@@ -52,6 +52,8 @@ struct AiModel {
     cydaw::base::Text host;
     cydaw::base::Text revision;
     cydaw::base::Text baseUrl;
+    cydaw::base::Text repository;
+    cydaw::base::Text variant;
     struct File {
         cydaw::base::Text path;
         std::int64_t size {};
@@ -109,12 +111,28 @@ public:
     [[nodiscard]] bool installed(const cydaw::base::Text& id) const;
     // When it was installed, and whether the person accepted its licence then.
     [[nodiscard]] cydaw::base::Value receiptOf(const cydaw::base::Text& id) const;
+    [[nodiscard]] bool shared(const cydaw::base::Text& id) const;
+    // Fresh strict check immediately before the worker opens shared weights.
+    // This method blocks and is only called from the semantic worker thread.
+    [[nodiscard]] cydaw::base::File pathForLoading(const AiModel&, cydaw::base::Text& error) const;
+
+    struct HubState {
+        bool connected {}, changed {};
+        cydaw::base::Text error, code, query;
+        std::size_t total {};
+        std::vector<SharedModel> entries;
+    };
+    [[nodiscard]] HubState hubState() const;
+    bool takeHubChanged();
+    bool refreshHub(const cydaw::base::Text& query, cydaw::base::Text& error);
+    bool selectShared(const cydaw::base::Text& wanted, bool licenceAccepted, cydaw::base::Text& error);
+    void setServiceExecutable(const cydaw::base::Text& path);
+    [[nodiscard]] cydaw::base::Text serviceExecutable() const;
 
     // Downloads a model on a thread of its own. Refused (false, `error`) when
     // its licence asks to be accepted and was not, when one runs already.
     bool install(const cydaw::base::Text& id, bool licenceAccepted, cydaw::base::Text& error);
-    // The same from a folder holding its files (another program's copy):
-    // each checked against its size and SHA-256, then copied.
+    // Register an existing folder in place, with size/hash validation; no copy.
     bool importFrom(const cydaw::base::Text& id, const cydaw::base::File& folder, bool licenceAccepted, cydaw::base::Text& error);
     void cancel();
     // Its files to the recycle bin.
@@ -137,11 +155,13 @@ public:
         bool ok {};
         bool cancelled {};
         cydaw::base::Text error;
+        bool selected {};
     };
     [[nodiscard]] std::optional<Finished> takeFinished();
 
 private:
     class Job;
+    bool launch(std::unique_ptr<Job>, const cydaw::base::Text& id, cydaw::base::Text& error);
     bool start(const cydaw::base::Text& id, bool licenceAccepted, const cydaw::base::File& from, cydaw::base::Text& error);
 
     std::vector<AiModel> models_;
@@ -153,6 +173,9 @@ private:
     mutable std::mutex mutex_;
     Progress progress_;
     std::optional<Finished> finished_;
+    std::map<cydaw::base::Text, SharedModel> shared_;
+    HubState hub_;
+    cydaw::base::Text serviceExecutable_;
     friend class Job;
 };
 

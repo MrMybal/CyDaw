@@ -1,0 +1,13 @@
+Microsoft Visual C++ Runtime (Windows x64)
+
+The Windows distribution includes the application-local Microsoft VC143 CRT
+DLLs from the installed Visual Studio 2022 redistributable directory, version
+14.40.33807. They retain their Microsoft ownership and licensing terms and are
+not covered by CyDaw's GPL license.
+
+Redistribution reference and Microsoft license terms:
+https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution
+https://visualstudio.microsoft.com/license-terms/
+https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files
+
+Linux packages do not include these Windows runtime files.

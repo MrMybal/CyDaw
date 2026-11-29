@@ -1,0 +1,25 @@
+# Changelog
+
+## [0.79.2] - 2026-11-28
+<!-- cyinstaller: severity=recommended -->
+
+- Native Windows x64 and Ubuntu 24.04 x64 distributions from the current sources.
+- CyInstaller GitHub-mode updates over HTTPS with SHA-256 checks, without signing keys or a claimed publisher signature.
+- Autonomous portable copies with their own updater and preserved local configuration, libraries and documents.
+- Linux .run and .deb installers, without adding a publisher APT repository.
+- CyDoc 0.2.0 English/French manual with learning paths, expected results, accessible diagrams and signal-flow graph.
+- Preserve normal save/close behavior, relaunch, startup confirmation and rollback. Signed local test installations require an explicit fresh-install migration.
+
+## [0.79.1] - 2026-11-26
+<!-- cyinstaller: severity=recommended -->
+
+- Install and update CyDaw with CyInstaller, with signed release metadata, startup confirmation and rollback.
+- Check for updates from Help; keep session save prompts when the updater requests closure.
+- Preserve existing settings, MCP profiles, sound libraries and personal projects.
+
+## [0.79.0] - 2026-11-26
+<!-- cyinstaller: severity=recommended -->
+
+- Initial CyInstaller integration baseline for local installation and update acceptance.
+- CyMCPSDK 0.7.5 with public local MCP advertisements and the discovery fixes in 35d2d4f.
+- Native assistant, provider support, MCP access profiles and the shared business operation catalogue.

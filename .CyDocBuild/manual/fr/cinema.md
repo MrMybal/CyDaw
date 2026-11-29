@@ -4,6 +4,9 @@ title: Cinéma : travailler le son à l’image
 description: Caler des sons éditables sur les images vidéo et les conteneurs de bus.
 section: Manuel / Modes dédiés
 order: 22
+kind: guide
+previous: welcome
+next: import-export
 sourceRevision: 52e81bb062439e59
 ---
 

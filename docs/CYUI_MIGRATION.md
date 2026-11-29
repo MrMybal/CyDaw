@@ -1,9 +1,10 @@
 # CyDAW 2 — modular CyUI integration
 
-CyUI is pinned to `6ef01cfcdb197f3a89d64618ce5ef8818c704728` (1.2.0),
-from https://github.com/MrMybal/CyUI, under its [MIT licence](https://github.com/MrMybal/CyUI/blob/6ef01cfcdb197f3a89d64618ce5ef8818c704728/LICENSE).
+CyUI is pinned to `1e9ed1f5fb6981fb54644184766c44a3cb93691e` (1.3.0),
+from https://github.com/MrMybal/CyUI, under its [MIT licence](https://github.com/MrMybal/CyUI/blob/1e9ed1f5fb6981fb54644184766c44a3cb93691e/LICENSE).
 The complete licence and upstream notices are shipped in `Licenses/CyUI`, so
 reading them does not require access to the source repository.
+This includes the SIL OFL notice for the bundled JetBrains Mono font.
 Integration uses FetchContent;
 there is no copied CyUI implementation in the application. `src/v2/CyUI.cmake`
 selects modules before adding the library and supplies the host's `cydaw_imgui`
@@ -22,6 +23,7 @@ built. The existing Windows ImGui/D3D11 host and its context lifecycle remain.
 | Code / CodeEditor | Native JSFX/EEL2, processing, JSON interface and C++ component source editors; syntax, keyboard editing and editor Undo |
 | Images | Cinema reference-video preview, fit/pan/zoom; decoding and texture lifetime stay in CyDAW |
 | Inspector | Master gain/mute property drafts, live preview, commit, Escape/hidden-panel cancellation and external revision invalidation |
+| DocumentViews | Assistant chat transcript through CyMCPSDK's native chat UI; selected only for assistant-enabled desktop builds |
 
 Canvas, Plots and Code are enabled by the selected modules' dependency closure.
 Consumers link explicit `CyUI::<Module>` targets. There is no `CyUI::CyUI`
@@ -83,8 +85,10 @@ No Python, Web, CEF or Unreal integration is used by this application.
 
 The normal desktop presets fetch the pinned dependency automatically. To use an
 existing checkout for an offline developer build, set CMake's standard
-`FETCHCONTENT_SOURCE_DIR_CYUI` cache override to that checkout (it must match the
-pinned revision). No workstation path is stored in project files.
+`FETCHCONTENT_SOURCE_DIR_CYUI` cache override to that checkout. Release verification
+uses the pinned revision; an explicitly selected newer checkout remains allowed.
+Configuration rejects versions older than 1.3.0 and reports the effective source
+directory and both version macros. No workstation path is stored in project files.
 
 ```text
 cmake --preset desktop-windows-wasapi -DCYDAW_BUILD_V2=ON
@@ -126,9 +130,55 @@ Verified on this revision:
 
 ## Offline user manual
 
-The user manual now uses CyDoc's local browser reader. CyUI DocumentViews is no
-longer selected or linked. Images remains available for Cinema. Native exported
+The user manual uses CyDoc's local browser reader. CyUI DocumentViews is selected
+separately for the optional assistant chat. Images remains available for Cinema. Native exported
 plugins retain their smaller explicit module closure. See [CyDoc integration](../.CyDocBuild/README.md).
+
+## CyUI 1.3.0 update — 2026-11-27
+
+The previous repository pin was `6ef01cfcdb197f3a89d64618ce5ef8818c704728`
+(1.2.0). FetchContent and the existing host ImGui target are retained. The local
+developer build had overridden FetchContent with a shared checkout already at
+1.3.0, containing unrelated edits. Verification instead uses a clean, detached
+checkout of the exact release commit without altering that shared checkout.
+
+The [1.3.0 release notes](https://github.com/MrMybal/CyUI/blob/1e9ed1f5fb6981fb54644184766c44a3cb93691e/VERSION.fr.md)
+and selected modules' API changes were reviewed. Existing Core, Audio/AudioViews,
+Canvas/Plots, Nodes layout, CodeEditor, Images, Inspector and assistant
+DocumentViews calls remain compatible. The release includes Markdown selection
+and layout fixes and additional code languages; no new module is enabled.
+
+Separate adoption candidates include the task panel for host task progress,
+the file picker for application-owned file dialogs, and node navigation/change
+views for graph browsing. They are not adopted by this dependency migration.
+CyDaw's domain editors, DSP, persistence and Undo ownership remain as documented
+above. The integration test now prints the effective version macros and rejects
+inconsistent 1.3.0 macros; packaging requires the font's OFL notice.
+
+Validation for 1.3.0 (Windows x64, MSVC, Release):
+
+- Built only CyDaw (`CyDAW2`), its dependencies and `cydaw_cyui_tests`.
+  The compiled test reports `CyUI 1.3.0 (10300)` with zero failures. The generated
+  application project references the same clean source tree and host ImGui.
+- All five targeted CTest checks pass: CyUI context/theme/DPI/source/audio views,
+  instrument envelope gestures, native hidden rendering, help entrypoints and
+  the production graph dependency check.
+- Real master-inspector preview/cancel/revision gestures and Cinema layout,
+  filmstrip, video decoding and navigation checks pass. Ambre and Cinema captures
+  were visually inspected.
+- Assistant chat with a local fixture provider, discovery, SDK probe, all four
+  access profiles, CLI and real business operations pass, including Cinema video.
+- All ten packaging tests pass, including rejecting a missing font OFL notice.
+  The actual build's copied OFL notice matches the selected CyUI source.
+
+The CMake Python environment lacks Pillow; envelope tests use the existing
+Python 3.12 QA environment's packages through `PYTHONPATH`. Cinema and inspector
+scripts use that QA interpreter directly. A Cinema fixture initially failed
+because D: filled up; rerunning with scratch files on C: passed. These retries
+required no application changes. Tests use isolated profiles and virtual audio.
+Local provenance and test logs are in `build/assistant/cyui130-checks`.
+No CI or push was performed. Linux/macOS, physical audio hardware, native plugin
+export rebuilds and regenerated installers were not validated by this update.
 
 
 ## AudioViews update — 2026-11-14

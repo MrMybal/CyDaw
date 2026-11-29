@@ -4,6 +4,9 @@ title: Fonderie : montage sonore multipiste
 description: Assembler, réparer et traiter des fichiers son.
 section: Manuel / Modes dédiés
 order: 21
+kind: guide
+previous: welcome
+next: import-export
 sourceRevision: 84e56ff09e2ce8fe
 ---
 

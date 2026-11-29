@@ -5,6 +5,9 @@ description: Retrouver les panneaux, parcourir le temps et ajuster le zoom.
 section: Manuel / Bien démarrer
 parent: welcome
 order: 2
+kind: guide
+previous: setup
+next: studio
 sourceRevision: 0e4d5feb7323a1eb
 ---
 

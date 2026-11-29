@@ -2,9 +2,12 @@
 id: resynthesis
 title: Recreate a sound as an instrument
 description: Analyse a recorded sound and build a playable instrument.
-section: Manual / Build and connect
 parent: library
 order: 31
+kind: guide
+previous: library
+next:
+section: Manual / Instruments and effects
 revision: a9537e29bff295a7
 ---
 

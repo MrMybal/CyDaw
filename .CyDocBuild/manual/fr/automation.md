@@ -5,6 +5,9 @@ description: Dessiner et modifier les variations des réglages de piste et de p�
 section: Manuel / Composer et éditer
 parent: studio
 order: 7
+kind: guide
+previous: audio
+next: mixing
 sourceRevision: 49d8f12b179aaebe
 ---
 

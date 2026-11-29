@@ -12,26 +12,19 @@
     </td>
     <td width="300" align="right" valign="top">
       <p><sub>Application license</sub><br><a href="LICENSE"><strong>AGPL-3.0</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.79.0 · Alpha 4</strong></a><br><strong>ALPHA</strong></p>
-      <p><a href="https://github.com/MrMybal/CyDaw/releases/download/v2-0.79.0-alpha.4/CyDAW2-0.79.0-Windows-x64-Alpha.zip"><strong>Download</strong></a><br><sub>Windows x64 · portable ZIP</sub></p>
+      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.79.2 · Alpha</strong></a><br><strong>ALPHA</strong></p>
+      <p><a href="https://github.com/MrMybal/CyDaw/releases/download/v0.79.2/CyDaw-0.79.2-win-x64-setup.exe"><strong>Download</strong></a><br><sub>Windows x64 · offline setup</sub></p>
     </td>
   </tr>
 </table>
 
 <h1 align="center">CyDaw</h1>
 
-> **Native audio engine:** the audio integration now uses **CyAudioCore**, which manages
-> **CyDSP** internally for numerical DSP, including the internal/exported plugins.
-> The Windows desktop and isolated plugin worker build without JUCE. Audio/MIDI,
-> files and VST3/CLAP/LV2/JSFX hosting use CyAudioCore; the interface uses CyUI. See the
-> [build and integration guide](docs/CyAudioCoreIntegration.md) and the
-> [current validation and remaining limits (French)](docs/NativeRelease.fr.md).
-
 **CyDaw** is an open-source digital audio workstation for musicians, sound designers and audio creators. Compose and arrange music, perform a DJ set, edit recordings, work to picture or build your own instruments and effects.
 
-> **ALPHA · 0.79.0 · Alpha 4**
+> **ALPHA · 0.79.2 · Alpha**
 >
-> Experimental Windows x64 release for testing and feedback. Read the [version notes and known limitations](VERSION.md).
+> Experimental Windows/Linux x64 release for testing and feedback. Read the [version notes and known limitations](VERSION.md).
 
 [![CyDaw Studio with MIDI arrangement, native instruments and effects](docs/images/cydaw-studio.png)](docs/images/cydaw-studio.png)
 
@@ -84,18 +77,33 @@ Samples are not stored in this repository. Open **Options > Sound banks** to dow
 
 Open **Help > User manual** or press **Ctrl+F1** for the manual that matches your build. CyDoc opens `Documentation/Documentation.html` and reads its local `DocData/` folder, so it works offline. The online copy updates when GitHub Pages is deployed. [English documentation](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/welcome) · [Documentation française](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/fr/welcome).
 
+Start with [your first sound](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/welcome/first-project), [audio setup](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/setup) or [troubleshooting](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/troubleshooting). The locally generated CyDoc 0.2.0 manual offers guided paths, steps with expected results, accessible diagrams and a signal-flow graph with a text view. **Ctrl+Shift+F1** opens contextual help; plain **F1** selects Studio Arrangement.
+
 ---
 
 ## Installation
 
-The portable **Alpha 4** package is for **Windows 10/11 x64**.
+**Alpha 0.79.2** supports Windows 10/11 x64 and Ubuntu 24.04 x64. [All downloads and SHA-256 checksums](https://github.com/MrMybal/CyDaw/releases/tag/v0.79.2).
 
-1. [Download CyDaw 0.79.0 Alpha 4](https://github.com/MrMybal/CyDaw/releases/download/v2-0.79.0-alpha.4/CyDAW2-0.79.0-Windows-x64-Alpha.zip). [Release notes](https://github.com/MrMybal/CyDaw/releases/tag/v2-0.79.0-alpha.4) and [SHA-256 checksums](https://github.com/MrMybal/CyDaw/releases/download/v2-0.79.0-alpha.4/SHA256SUMS.txt) accompany it.
-2. Extract the complete ZIP to a writable folder. Keep the DLLs, plugin worker, fonts, translations and license folders beside the executable.
-3. Start **`CyDAW 2.exe`** (the internal executable name), select **Windows Audio / WASAPI** in audio settings and choose the output channels connected to your speakers.
-4. Download any wanted sound banks in **Options > Sound banks**. The Windows Alpha includes WASAPI and ASIO (PortAudio with the GPL SDK). VST2 is not supported.
+| System | Offline installer | Autonomous portable |
+| --- | --- | --- |
+| Windows x64 | [Setup .exe](https://github.com/MrMybal/CyDaw/releases/download/v0.79.2/CyDaw-0.79.2-win-x64-setup.exe) | [Portable ZIP](https://github.com/MrMybal/CyDaw/releases/download/v0.79.2/CyDaw-0.79.2-win-x64-portable.zip) |
+| Ubuntu 24.04 x64 | [.run](https://github.com/MrMybal/CyDaw/releases/download/v0.79.2/CyDaw-0.79.2-linux-x64-setup.run) · [.deb](https://github.com/MrMybal/CyDaw/releases/download/v0.79.2/CyDaw-0.79.2-linux-x64.deb) | [Portable ZIP](https://github.com/MrMybal/CyDaw/releases/download/v0.79.2/CyDaw-0.79.2-linux-x64-portable.zip) |
+
+Run the setup or extract the whole portable ZIP into a writable folder. For a local .deb use `sudo apt install ./CyDaw-0.79.2-linux-x64.deb`; no publisher APT repository is added. Launch CyDaw, select the audio device/output pair, then download wanted sound banks in Options. Portable user state lives inside UserData; move the complete folder.
+
+**Help > Check for updates** uses this installation or portable copy’s own CyInstaller engine. Updates use GitHub over HTTPS and SHA-256, with no cryptographic publisher signature. Earlier signed local test installations require a fresh-install migration; [read the update guide](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/setup/updates). Keep projects and source media backed up.
 
 ## Source, build and required libraries
+
+> **Native audio engine:** the audio integration now uses **CyAudioCore**, which manages
+> **CyDSP** internally for numerical DSP, including the internal/exported plugins.
+> The Windows desktop and isolated plugin worker build without JUCE. Audio/MIDI,
+> files and VST3/CLAP/LV2/JSFX hosting use CyAudioCore; the interface uses CyUI. See the
+> [build and integration guide](docs/CyAudioCoreIntegration.md) and the
+> [current validation and remaining limits (French)](docs/NativeRelease.fr.md).
+
+[Local release packaging guide](.cyinstaller/README.md).
 
 <details>
 <summary><strong>Windows source build</strong></summary>
@@ -138,6 +146,7 @@ CyDaw is distributed under the [GNU Affero General Public License v3](LICENSE) (
 | [CyUI](https://github.com/MrMybal/CyUI) | [MIT](https://github.com/MrMybal/CyUI/blob/6ef01cfcdb197f3a89d64618ce5ef8818c704728/LICENSE) | Shared UI controls and audio views. Source access depends on repository permissions. |
 | [CyUI editor components](https://github.com/MrMybal/CyUI) | [MIT and permissive component terms](https://github.com/MrMybal/CyUI/blob/6ef01cfcdb197f3a89d64618ce5ef8818c704728/THIRD_PARTY_NOTICES.md) | ImGuiColorTextEdit, Lexilla, Scintilla headers and SciTE language data. Notices in `Licenses/CyUI`. |
 | [CyMCPSDK](https://github.com/MrMybal/CyMCPSDK) | [MIT](https://github.com/MrMybal/CyMCPSDK/blob/e562c731a146d599e3404718ea8414bb5b96b66d/LICENSE) | Built-in chat, native MCP server and CLI. Notices in `Licenses/CyMCPSDK`. |
+| [CyModelHub client](https://github.com/MrMybal/CyModelHub) | [MIT](https://github.com/MrMybal/CyModelHub/blob/bda477b76f563fef6b02213fe630a87530399c9f/LICENSE-MIT) | Shared CLAP model catalogue, strict resolution and delegated installation; only the C++20 client is linked. Install the service separately. Notices in `Licenses/CyModelHub`. |
 | [CLAP](https://github.com/free-audio/clap) | [MIT](third_party/clap/LICENSE) | Plugin worker host API and native CLAP export. |
 | [LV2](https://lv2plug.in/) | [ISC](third_party/lv2/COPYING) | Native export API/metadata; CyAudioCore supplies the LV2 host runtime and its notices. |
 | [ysfx](https://github.com/jpcima/ysfx) | [Apache-2.0](third_party/ysfx/LICENSE) | JSFX compiler/runtime inside the isolated worker. |
@@ -149,14 +158,14 @@ CyDaw is distributed under the [GNU Affero General Public License v3](LICENSE) (
 | [FFmpeg shared libraries](https://ffmpeg.org/) | [LGPL-3.0-or-later and component notices](third_party/FFMPEG.md) | Cinema video, filmstrip and soundtrack decoding; shared Windows SDK, not linked into native plugin exports. |
 | [Zstandard](https://github.com/facebook/zstd) | [BSD-3-Clause](third_party/zstd/LICENSE) | Decoding compressed Zrythm project data. |
 | [Pugl](https://github.com/lv2/pugl) | [ISC](third_party/pugl/COPYING) | Linux X11/OpenGL native plugin editors; export dependency, not a Linux application release. |
-| [CyDoc 0.1.0](https://github.com/MrMybal/CyDoc) | [MIT](https://github.com/MrMybal/CyDoc/blob/6ddf9a582defb2f11fbb3f992afef6f98dcadc93/LICENSE) | Offline HTML reader; Node.js, marked, Prism and esbuild are documentation build tools. |
+| [CyDoc 0.2.0](https://github.com/MrMybal/CyDoc) | [MIT](https://github.com/MrMybal/CyDoc/blob/9837f815cdaa67e3206f68e15d04f4700f040dbf/LICENSE) | Offline HTML reader; Node.js, marked, Prism and esbuild are documentation build tools. |
 
 This table indexes the main components; it does not replace their transitive notices. Keep `LICENSE` and the archive’s `Licenses/` directory, including `Licenses/CyUI`, `Licenses/FFmpeg` and `Licenses/PluginFormats`. Fonts and codecs also retain their notices. Optional dependencies and build tools do not change CyDaw’s license. See the [format dependencies](third_party/PLUGIN_FORMAT_DEPENDENCIES.md), [transport dependencies](third_party/TRANSPORT_DEPENDENCIES.md) and [FFmpeg terms](third_party/FFMPEG.md).
 
 ## References and links
 
 - [Product website](https://mrmybal.github.io/CyDaw/) · [English manual](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/welcome) · [Manuel en français](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/fr/welcome).
-- [Version notes](VERSION.md) · [Alpha 4](https://github.com/MrMybal/CyDaw/releases/tag/v2-0.79.0-alpha.4) · [All releases](https://github.com/MrMybal/CyDaw/releases).
+- [Version notes](VERSION.md) · [Alpha 0.79.2](https://github.com/MrMybal/CyDaw/releases/tag/v0.79.2) · [All releases](https://github.com/MrMybal/CyDaw/releases).
 - [Source repository](https://github.com/MrMybal/CyDaw) · [Issue tracker](https://github.com/MrMybal/CyDaw/issues).
 
 <details>
