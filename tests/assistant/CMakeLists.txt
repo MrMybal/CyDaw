@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.24)
+project(CyDawAssistantTests LANGUAGES CXX)
+enable_testing()
+get_filename_component(cydaw_root "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
+set(CYDAW_CYMCPSDK_SOURCE_DIR "${cydaw_root}/../CyMCPSDK" CACHE PATH "SDK sources")
+set(CYDAW_CYDSP_SOURCE_DIR "${cydaw_root}/../CyDSP" CACHE PATH "CyDSP headers")
+foreach(component HTTP PLATFORM MCP AI LOCAL EXAMPLES BENCHMARKS CHAT_UI CHAT_APP)
+    set(CYMCP_BUILD_${component} OFF)
+endforeach()
+option(CYMCP_BUILD_CODE_MODE "Test the embedded interpreter" OFF)
+set(CYMCP_BUILD_TESTS ON)
+add_subdirectory("${CYDAW_CYMCPSDK_SOURCE_DIR}" sdk)
+find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+set(assistant_catalogue "${CMAKE_CURRENT_BINARY_DIR}/assistant-generated/AssistantLegacyCatalogue.inc")
+add_custom_command(OUTPUT "${assistant_catalogue}"
+    COMMAND "${Python3_EXECUTABLE}" "${cydaw_root}/tools/mcp/build_assistant_catalogue.py"
+        --legacy "${cydaw_root}/tools/mcp/cydaw_mcp_server.py" --output "${assistant_catalogue}"
+    DEPENDS "${cydaw_root}/tools/mcp/build_assistant_catalogue.py" "${cydaw_root}/tools/mcp/cydaw_mcp_server.py" VERBATIM)
+add_custom_target(cydaw_assistant_catalogue DEPENDS "${assistant_catalogue}")
+include("${cydaw_root}/cmake/AssistantTests.cmake")
+cydaw_assistant_tests("${cydaw_root}")

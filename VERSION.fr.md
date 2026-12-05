@@ -2,6 +2,16 @@
 
 [Retour au README](README.fr.md) · [English](VERSION.md)
 
+## 0.79.3 · Alpha · Windows et Linux
+
+- CyMCPSDK 0.8.0, avec 50 fonctions applicatives découvrables à la demande dans 13 catégories.
+- Code Mode embarqué est activé par défaut dans les binaires fournis. Enchaîner plusieurs API applicatives et retourner uniquement le résultat utile ; `CYDAW_MCP_CODE_MODE=0` permet d'utiliser la passerelle standard.
+- L'index documentaire est activé par défaut. Découvrir le guide IA livré et le manuel CyDoc complet sans charger leur contenu au démarrage. `CYDAW_MCP_DOCUMENTATION=0` le désactive ; un index personnalisé reste configurable.
+- Grep natif des résultats avec contexte et pagination sur le résultat conservé, en préservant profils d'accès, schémas, annulation et propriété.
+- Exemples CLI, aide hors ligne anglais/français et paquets locaux Windows/Linux actualisés.
+
+[Release et téléchargements](https://github.com/MrMybal/CyDaw/releases/tag/v0.79.3).
+
 ## 0.79.2 · Alpha · Windows et Linux
 
 Version native Windows x64 et Ubuntu 24.04 x64. L’application reste expérimentale.

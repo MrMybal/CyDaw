@@ -46,7 +46,7 @@ def package(build, output, alpha=False):
     if cli.is_file() or sdk_notices.is_dir():
         executables.append(cli)
         required.extend((cli, sdk_notices / 'LICENSE', sdk_notices / 'THIRD_PARTY_NOTICES.md',
-                         build / 'Licenses/CyUI/third_party/md4c/LICENSE.md'))
+                         build / 'Licenses/CyUI/third_party/md4c/LICENSE.md', build / 'AssistantGuide.md'))
     for component in ('avcodec', 'avformat', 'avutil', 'swscale', 'swresample'):
         candidates = list(build.glob(component + '-*.dll'))
         if not candidates:
@@ -93,7 +93,7 @@ def package(build, output, alpha=False):
         temporary = Path(temporary)
         stage = temporary / name
         stage.mkdir()
-        for file in executables + sorted(build.glob('*.dll')):
+        for file in executables + sorted(build.glob('*.dll')) + ([build / 'AssistantGuide.md'] if cli.is_file() else []):
             shutil.copy2(file, stage / file.name)
         for folder in ('fonts', 'i18n', 'tools', 'Licenses', 'JSFX', 'ControlPlugins'):
             source = build / folder

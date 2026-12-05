@@ -15,6 +15,8 @@ import wave
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+TOOL_NAMES = {}
+
 
 class Fixture(BaseHTTPRequestHandler):
     def log_message(self, *_args):
@@ -76,7 +78,7 @@ class Fixture(BaseHTTPRequestHandler):
                 assert {"cy_tools_search", "cy_tools_describe", "cy_tools_call"} <= tools, tools
                 self.event({"content": "Creating the track."})
                 time.sleep(0.55)
-                edits = [("add_midi_track", {"name": "Assistant QA"}), ("workshop", {
+                edits = [("tracks.add_midi_track", {"name": "Assistant QA"}), ("workshop.control", {
                     "action": "new", "name": "Assistant device"})]
                 calls = [{"index": index, "id": f"edit-{index}", "type": "function",
                           "function": {"name": "cy_tools_call", "arguments": json.dumps({
@@ -141,6 +143,9 @@ class ExternalMcp:
         return True
 
     def tool(self, name, arguments=None):
+        if not name.startswith("cy_"):
+            return self.request("tools/call", {"name": "cy_tools_call", "arguments": {
+                "name": TOOL_NAMES.get(name, name), "arguments": arguments or {}}})
         return self.request("tools/call", {"name": name, "arguments": arguments or {}})
 
 
@@ -167,6 +172,34 @@ def apply(peer, tool, params=None):
 def error_code(response):
     assert response["isError"], response
     return json.loads(response["content"][0]["text"])["code"]
+
+
+def exercise_gateway(peer, catalogue):
+    exposed = {tool["name"] for tool in peer.request("tools/list")["tools"]}
+    assert {"cy_tools_search", "cy_tools_describe", "cy_tools_call", "cy_resources_read", "cy_resources_grep"} <= exposed
+    assert len(exposed) in (5, 6), exposed
+    groups = apply(peer, "cy_tools_search", {"view": "categories"})
+    assert groups["total_functions"] == len(catalogue), groups
+    assert sum(group["functions"] for group in groups["categories"]) == len(catalogue)
+    tracks = apply(peer, "cy_tools_search", {"category": "tracks"})
+    assert tracks["tools"] and all(tool["category"] == "tracks" for tool in tracks["tools"])
+    documents = apply(peer, "cy_tools_search", {"view": "documentation"})["documentation"]
+    guide = next(doc for doc in documents if doc["kind"] == "ai")
+    assert guide["readable"] and not next(doc for doc in documents if doc["format"] == "cydoc")["readable"]
+    assert "CyDaw agent guide" in json.dumps(apply(peer, "cy_resources_read", {"uri": guide["uri"]}))
+    grep = {"text": "name", "limit": 1, "context_lines": 1}
+    page = apply(peer, "cy_tools_call", {"name": "catalog.list_factory_effects", "arguments": {"limit": 5}, "grep": grep})
+    assert page["matches"] and page["matches"][0]["after"]
+    uri = page["resource"]["uri"]
+    matches = len(page["matches"])
+    while not page["complete"]:
+        page = apply(peer, "cy_resources_grep", dict(grep, uri=uri, cursor=page["nextCursor"]))
+        matches += len(page["matches"])
+    assert matches == 5
+    if "cy_tools_execute" in exposed:
+        result = apply(peer, "cy_tools_execute", {"code":
+            "const t=await tools.call('tracks.list_tracks',{}); const e=await tools.call('catalog.list_factory_effects',{limit:2}); return {tracks:t.total,effects:e.effects.length};"})
+        assert result["calls"] == 2 and result["result"]["effects"] == 2, result
 
 
 def discovery(args, port, protected, version, env, folder, hub=False):
@@ -314,12 +347,41 @@ def instance(exe, environment, *arguments):
 def run(args, folder, provider):
     assert "describe NAME" in cli(args.cli, "--help")
     version = cli(args.cli, "--version")
-    assert version["sdkVersion"] == "0.7.5" and version["sdkRevision"]
+    assert version["sdkVersion"] == "0.8.0" and version["sdkRevision"]
+    defaults = dict(os.environ)
+    for key in ("CYDAW_MCP_CODE_MODE", "CYDAW_MCP_DOCUMENTATION", "CYDAW_MCP_DOCUMENTATION_INDEX", "CYDAW_TRACE_FILE"):
+        defaults.pop(key, None)
+    indexed = cli(args.cli, "gateway", "cy_tools_search", "-", env=defaults,
+                  data='{"view":"documentation"}')["documentation"]
+    assert len(indexed) == 2 and next(doc for doc in indexed if doc["kind"] == "ai")["readable"]
+    if version["codeModeCompiled"]:
+        active = cli(args.cli, "gateway", "cy_tools_execute", "-", env=defaults,
+                     data=json.dumps({"code": "return (await tools.call('catalog.list_factory_effects',{limit:1})).effects.length;"}))
+        assert active == {"result": 1, "calls": 1}, active
+    disabled = dict(defaults, CYDAW_MCP_DOCUMENTATION="0")
+    assert cli(args.cli, "gateway", "cy_tools_search", "-", env=disabled,
+               data='{"view":"documentation"}', expected=1)["code"] == "InvalidParameters"
     catalogue = {tool["name"] for tool in cli(args.cli, "list")}
-    assert {"session_status", "set_tempo", "list_tracks", "dj", "cinema", "foundry", "workshop"} <= catalogue
+    TOOL_NAMES.update({name.rsplit(".", 1)[-1]: name for name in catalogue})
+    TOOL_NAMES.update({mode: mode + ".control" for mode in ("dj", "cinema", "foundry", "workshop")})
+    assert {"session.session_status", "session.set_tempo", "tracks.list_tracks", "dj.control", "cinema.control", "foundry.control", "workshop.control"} <= catalogue
     assert cli(args.cli, "describe", "set_tempo")["inputSchema"]["required"] == ["bpm"]
     page = cli(args.cli, "call", "list_factory_effects", "-", data='{"limit":2}')
     assert len(page["effects"]) == 2 and page["nextOffset"] == 2, page
+    index = folder / "documentation-index.json"
+    index.write_text(json.dumps({"enabled": True, "entries": [{"id": "guide", "title": "Configured guide",
+        "uri": "cydaw://documentation/configured", "kind": "ai", "format": "markdown", "path": "guide.md"}]}), encoding="utf-8")
+    (folder / "guide.md").write_text("Configured guide content", encoding="utf-8")
+    configured = dict(os.environ, CYDAW_MCP_DOCUMENTATION_INDEX=str(index))
+    documents = cli(args.cli, "gateway", "cy_tools_search", "-", env=configured,
+                    data='{"view":"documentation"}')["documentation"]
+    assert len(documents) == 1 and documents[0]["readable"], documents
+    content = cli(args.cli, "gateway", "cy_resources_read", "-", env=configured,
+                  data='{"uri":"cydaw://documentation/configured"}')
+    assert "Configured guide content" in json.dumps(content)
+    index.write_text('{"enabled":false}', encoding="utf-8")
+    assert cli(args.cli, "gateway", "cy_tools_search", "-", env=configured,
+               data='{"view":"documentation"}', expected=1)["code"] == "InvalidParameters"
     assert cli(args.cli, "call", "session_status", expected=1)["code"] == "InstanceRequired"
 
     token = secrets.token_hex(32)
@@ -329,7 +391,10 @@ def run(args, folder, provider):
                XDG_CONFIG_HOME=str(folder / "Roaming"), XDG_DATA_HOME=str(folder / "Local"),
                CYDAW_NO_RECOVERY="1", CYDAW_TEST_VIRTUAL_AUDIO="1",
                CYDAW_MCP_FILE_ROOT=str(folder / "Media"))
+    env["CYDAW_MCP_DOCUMENTATION"] = "1"
     env.pop("CYDAW_MCP_TOKEN", None)
+    env.pop("CYDAW_MCP_DOCUMENTATION_INDEX", None)
+    env.pop("CYDAW_TRACE_FILE", None)
     authenticated = dict(env, CYDAW_MCP_TOKEN=token)
     settings = folder / "Roaming/CyDAW/Assistant/mcp-settings.json"
 
@@ -343,6 +408,8 @@ def run(args, folder, provider):
         with instance(args.exe, env, f"--mcp-port={port}") as (process, legacy):
             peer = ExternalMcp(port)
             wait_for(peer.connect, 18, "default Free instance")
+            if previous is None:
+                exercise_gateway(peer, catalogue)
             discovery(args, port, False, version, env, folder, hub=previous is None)
             assert process.poll() is None and legacy("status")["ok"]
             assert apply(peer, "session_status")["tempo"] > 0
@@ -443,8 +510,8 @@ def run(args, folder, provider):
                   f"--assistant-check-port={provider.server_port}"):
         peer = ExternalMcp(port)
         wait_for(peer.connect, 18, "Free instance with chat enabled")
-        assert {tool["name"] for tool in peer.request("tools/list")["tools"]} == catalogue
-        assert cli(args.cli, f"--port={port}", "describe", "set_tempo", env=env)["name"] == "set_tempo"
+        assert len(peer.request("tools/list")["tools"]) in (5, 6)
+        assert cli(args.cli, f"--port={port}", "describe", "set_tempo", env=env)["name"] == "session.set_tempo"
         tempo = cli(args.cli, f"--port={port}", "call", "set_tempo", "-", data='{"bpm":132}', env=env)
         assert tempo["tempo"] == 132, tempo
         assert peer.tool("session_status")["structuredContent"]["tempo"] == 132

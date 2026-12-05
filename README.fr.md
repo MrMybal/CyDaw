@@ -12,8 +12,8 @@
     </td>
     <td width="300" align="right" valign="top">
       <p><sub>Licence de l’application</sub><br><a href="LICENSE"><strong>AGPL-3.0</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>0.79.2 · Alpha</strong></a><br><strong>ALPHA</strong></p>
-      <p><a href="https://github.com/MrMybal/CyDaw/releases/download/v0.79.2/CyDaw-0.79.2-win-x64-setup.exe"><strong>Télécharger</strong></a><br><sub>Windows x64 · setup hors ligne</sub></p>
+      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>0.79.3 · Alpha</strong></a><br><strong>ALPHA</strong></p>
+      <p><a href="https://github.com/MrMybal/CyDaw/releases/download/v0.79.3/CyDaw-0.79.3-win-x64-setup.exe"><strong>Télécharger</strong></a><br><sub>Windows x64 · setup hors ligne</sub></p>
     </td>
   </tr>
 </table>
@@ -22,7 +22,7 @@
 
 **CyDaw** est une station audionumérique open source pour les musiciens, sound designers et créateurs audio. Composez et arrangez un morceau, jouez un set DJ, montez des enregistrements, travaillez à l’image ou créez vos propres instruments et effets.
 
-> **ALPHA · 0.79.2 · Alpha**
+> **ALPHA · 0.79.3 · Alpha**
 >
 > Version expérimentale Windows/Linux x64 destinée aux essais et aux retours. Consultez les [notes de version et les limites connues](VERSION.fr.md).
 
@@ -83,16 +83,16 @@ Commencez par [votre premier son](https://mrmybal.github.io/CyDaw/manual/Documen
 
 ## Installation
 
-L’**Alpha 0.79.2** prend en charge Windows 10/11 x64 et Ubuntu 24.04 x64. [Tous les téléchargements et SHA-256](https://github.com/MrMybal/CyDaw/releases/tag/v0.79.2).
+L’**Alpha 0.79.3** prend en charge Windows 10/11 x64 et Ubuntu 24.04 x64. [Tous les téléchargements et SHA-256](https://github.com/MrMybal/CyDaw/releases/tag/v0.79.3).
 
 | Système | Installateur hors ligne | Portable autonome |
 | --- | --- | --- |
-| Windows x64 | [Setup .exe](https://github.com/MrMybal/CyDaw/releases/download/v0.79.2/CyDaw-0.79.2-win-x64-setup.exe) | [ZIP portable](https://github.com/MrMybal/CyDaw/releases/download/v0.79.2/CyDaw-0.79.2-win-x64-portable.zip) |
-| Ubuntu 24.04 x64 | [.run](https://github.com/MrMybal/CyDaw/releases/download/v0.79.2/CyDaw-0.79.2-linux-x64-setup.run) · [.deb](https://github.com/MrMybal/CyDaw/releases/download/v0.79.2/CyDaw-0.79.2-linux-x64.deb) | [ZIP portable](https://github.com/MrMybal/CyDaw/releases/download/v0.79.2/CyDaw-0.79.2-linux-x64-portable.zip) |
+| Windows x64 | [Setup .exe](https://github.com/MrMybal/CyDaw/releases/download/v0.79.3/CyDaw-0.79.3-win-x64-setup.exe) | [ZIP portable](https://github.com/MrMybal/CyDaw/releases/download/v0.79.3/CyDaw-0.79.3-win-x64-portable.zip) |
+| Ubuntu 24.04 x64 | [.run](https://github.com/MrMybal/CyDaw/releases/download/v0.79.3/CyDaw-0.79.3-linux-x64-setup.run) · [.deb](https://github.com/MrMybal/CyDaw/releases/download/v0.79.3/CyDaw-0.79.3-linux-x64.deb) | [ZIP portable](https://github.com/MrMybal/CyDaw/releases/download/v0.79.3/CyDaw-0.79.3-linux-x64-portable.zip) |
 
-Exécuter le setup ou extraire tout le ZIP portable dans un dossier accessible en écriture. Pour un .deb local : `sudo apt install ./CyDaw-0.79.2-linux-x64.deb` ; aucun dépôt APT éditeur n’est ajouté. Lancer CyDaw, choisir la carte/paire de sortie, puis télécharger les banques souhaitées dans Options. Les données portables restent sous UserData ; déplacer tout le dossier.
+Exécuter le setup ou extraire tout le ZIP portable dans un dossier accessible en écriture. Pour un .deb local : `sudo apt install ./CyDaw-0.79.3-linux-x64.deb` ; aucun dépôt APT éditeur n’est ajouté. Lancer CyDaw, choisir la carte/paire de sortie, puis télécharger les banques souhaitées dans Options. Les données portables restent sous UserData ; déplacer tout le dossier.
 
-Le setup Windows et le .run Linux proposent désormais **CyDaw** comme nom du dossier final et permettent de choisir une autre destination accessible en écriture, avec les permissions nécessaires à la portée choisie. Les installations existantes gardent leur emplacement réel, y compris un ancien dossier `CyDaw-CyInstaller`. Pour le changer, suivre la [réinstallation avec conservation des données](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/fr/setup/updates). Le .deb natif reste géré par APT sous `/opt/mrmybal.cydaw`. Cette correction du paquetage conserve les binaires applicatifs 0.79.2 validés.
+Le setup Windows et le .run Linux proposent désormais **CyDaw** comme nom du dossier final et permettent de choisir une autre destination accessible en écriture, avec les permissions nécessaires à la portée choisie. Les installations existantes gardent leur emplacement réel, y compris un ancien dossier `CyDaw-CyInstaller`. Pour le changer, suivre la [réinstallation avec conservation des données](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/fr/setup/updates). Le .deb natif reste géré par APT sous `/opt/mrmybal.cydaw`. La version 0.79.3 active Code Mode embarqué et la découverte documentaire à la demande, avec CyMCPSDK 0.8.0 et le filtrage natif paginé des résultats.
 
 **Aide > Rechercher des mises à jour** utilise le moteur CyInstaller de cette installation ou copie portable. Les mises à jour utilisent GitHub en HTTPS et les SHA-256, sans signature cryptographique de l’éditeur. Les anciens essais signés locaux demandent une migration par nouvelle installation ; [lire le guide](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/fr/setup/updates). Sauvegarder les projets et médias sources.
 
@@ -167,7 +167,7 @@ Ce tableau indexe les principaux composants ; il ne remplace pas leurs notices t
 ## Références et liens
 
 - [Présentation](https://mrmybal.github.io/CyDaw/?lang=fr) · [Manuel français](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/fr/welcome) · [English manual](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/welcome).
-- [Notes de version](VERSION.fr.md) · [Alpha 0.79.2](https://github.com/MrMybal/CyDaw/releases/tag/v0.79.2) · [Toutes les versions](https://github.com/MrMybal/CyDaw/releases).
+- [Notes de version](VERSION.fr.md) · [Alpha 0.79.3](https://github.com/MrMybal/CyDaw/releases/tag/v0.79.3) · [Toutes les versions](https://github.com/MrMybal/CyDaw/releases).
 - [Dépôt des sources](https://github.com/MrMybal/CyDaw) · [Suivi des problèmes](https://github.com/MrMybal/CyDaw/issues).
 
 <details>

@@ -2,6 +2,16 @@
 
 [Back to README](README.md) · [Français](VERSION.fr.md)
 
+## 0.79.3 · Alpha · Windows and Linux
+
+- CyMCPSDK 0.8.0, with 50 application functions discoverable on demand across 13 categories.
+- Embedded Code Mode is enabled by default in the supplied builds. Chain several application APIs and return only useful data; set `CYDAW_MCP_CODE_MODE=0` to use the standard gateway.
+- The documentation index is enabled by default. Discover the shipped agent guide and complete CyDoc manual without loading their contents at startup. Set `CYDAW_MCP_DOCUMENTATION=0` to disable it or configure a custom index.
+- Native result grep with context and pagination over retained results, preserving access profiles, schemas, cancellation and ownership.
+- Updated CLI examples, offline English/French help and local Windows/Linux packages.
+
+[Release and downloads](https://github.com/MrMybal/CyDaw/releases/tag/v0.79.3).
+
 ## 0.79.2 · Alpha · Windows and Linux
 
 Native Windows x64 and Ubuntu 24.04 x64 release. The application remains experimental.

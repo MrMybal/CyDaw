@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.79.3] - 2026-12-05
+<!-- cyinstaller: severity=recommended -->
+
+- Enable embedded Code Mode and the on-demand documentation index by default, with explicit opt-outs.
+- Upgrade to CyMCPSDK 0.8.0 with category discovery, lazy schemas and native paginated result grep.
+- Preserve MCP access profiles, argument validation, cancellation and retained-result ownership.
+- Refresh the CLI examples, bilingual offline manual and locally built Windows/Linux distributions.
+
 ## [0.79.2] - 2026-11-28
 <!-- cyinstaller: severity=recommended -->
 

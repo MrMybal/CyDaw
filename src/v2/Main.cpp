@@ -7,6 +7,9 @@
 #include "AppUi.h"
 #if defined(CYDAW_HAS_ASSISTANT)
 #include "Assistant.h"
+#if defined(CYDAW_HAS_ASSISTANT)
+#include "AssistantInsight.h"
+#endif
 #endif
 #include "NativeDspRuntime.h"
 
@@ -1306,6 +1309,9 @@ private:
 
 #if defined(_WIN32)
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR commandLine,int){
+#if defined(CYDAW_HAS_ASSISTANT)
+    cydaw::v2::AssistantInsight insight;
+#endif
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const auto com=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     timeBeginPeriod(1);
@@ -1334,6 +1340,9 @@ volatile std::sig_atomic_t linuxCloseRequested{};
 void requestLinuxClose(int) { linuxCloseRequested=1; }
 }
 int main(int argc,char** argv) {
+#if defined(CYDAW_HAS_ASSISTANT)
+    cydaw::v2::AssistantInsight insight;
+#endif
     int result=1;
     try {
         cydaw::base::Text arguments;

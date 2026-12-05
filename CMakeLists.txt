@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(CyDAW VERSION 0.79.2 LANGUAGES C CXX)
+project(CyDAW VERSION 0.79.3 LANGUAGES C CXX)
 
 
 # zstd's decoder (third_party/zstd, BSD): Zrythm's projects are compressed with it.
@@ -604,23 +604,36 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                         --legacy "${CMAKE_CURRENT_SOURCE_DIR}/tools/mcp/cydaw_mcp_server.py" --output "${assistant_catalogue}"
                     DEPENDS tools/mcp/build_assistant_catalogue.py tools/mcp/cydaw_mcp_server.py VERBATIM)
                 add_custom_target(cydaw_assistant_catalogue DEPENDS "${assistant_catalogue}")
-                target_sources(CyDAW2 PRIVATE src/v2/Assistant.cpp src/v2/AssistantOperations.cpp)
+                target_sources(CyDAW2 PRIVATE src/v2/Assistant.cpp src/v2/AssistantOperations.cpp src/v2/AssistantGateway.cpp)
                 target_compile_definitions(CyDAW2 PRIVATE CYDAW_HAS_ASSISTANT=1)
                 target_link_libraries(CyDAW2 PRIVATE CyMCP::ChatUI CyMCP::MCP)
-                add_executable(cydawctl src/v2/AssistantMain.cpp src/v2/AssistantOperations.cpp)
+                add_executable(cydawctl src/v2/AssistantMain.cpp src/v2/AssistantOperations.cpp src/v2/AssistantGateway.cpp)
                 target_compile_features(cydawctl PRIVATE cxx_std_20)
                 target_include_directories(cydawctl PRIVATE include "${CYDAW_CYDSP_SOURCE_DIR}/include")
                 target_compile_options(cydawctl PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
-                target_compile_definitions(cydawctl PRIVATE CYDAW_MCP_REVISION="${cydaw_mcp_revision}")
+                target_compile_definitions(cydawctl PRIVATE CYDAW_MCP_REVISION="${cydaw_mcp_revision}"
+                    CYDAW_APPLICATION_VERSION="${PROJECT_VERSION}")
                 target_link_libraries(cydawctl PRIVATE CyMCP::MCP)
                 set_target_properties(cydawctl PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CYDAW_DESKTOP_RUNTIME_ROOT}/$<CONFIG>")
                 add_dependencies(CyDAW2 cydawctl)
                 foreach(target IN ITEMS CyDAW2 cydawctl)
+                    target_link_libraries(${target} PRIVATE CyMCP::Insight)
+                    if(CYMCP_BUILD_CODE_MODE)
+                        target_link_libraries(${target} PRIVATE CyMCP::CodeMode)
+                    endif()
                     add_dependencies(${target} cydaw_assistant_catalogue)
                     target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/assistant-generated")
                 endforeach()
                 cydaw_copy_cymcp_notices(CyDAW2)
+                cydaw_copy_cymcp_notices(cydawctl)
+                add_custom_target(cydaw_assistant_guide
+                    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:cydawctl>"
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/docs/AssistantGuide.md"
+                        "$<TARGET_FILE_DIR:cydawctl>/AssistantGuide.md" VERBATIM)
+                add_dependencies(cydawctl cydaw_assistant_guide)
                 if(CYDAW_BUILD_TESTS)
+                    include(cmake/AssistantTests.cmake)
+                    cydaw_assistant_tests("${CMAKE_CURRENT_SOURCE_DIR}")
                     add_executable(cydaw_assistant_mcp_probe tests/AssistantMcpProbe.cpp)
                     target_link_libraries(cydaw_assistant_mcp_probe PRIVATE CyMCP::MCP)
                     set_property(SOURCE src/v2/Assistant.cpp src/v2/Main.cpp APPEND PROPERTY
@@ -630,6 +643,15 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                         --exe "$<TARGET_FILE:CyDAW2>" --cli "$<TARGET_FILE:cydawctl>"
                         --probe "$<TARGET_FILE:cydaw_assistant_mcp_probe>")
                     set_tests_properties(cydaw2_assistant PROPERTIES TIMEOUT 150)
+                    set_tests_properties(cydaw2_assistant PROPERTIES ENVIRONMENT "CYDAW_MCP_CODE_MODE=0")
+                    if(CYMCP_BUILD_CODE_MODE)
+                        add_test(NAME cydaw2_assistant_code_mode COMMAND "${Python3_EXECUTABLE}"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_assistant_check.py"
+                            --exe "$<TARGET_FILE:CyDAW2>" --cli "$<TARGET_FILE:cydawctl>"
+                            --probe "$<TARGET_FILE:cydaw_assistant_mcp_probe>")
+                        set_tests_properties(cydaw2_assistant_code_mode PROPERTIES TIMEOUT 150
+                            ENVIRONMENT "CYDAW_MCP_CODE_MODE=1")
+                    endif()
                 endif()
 
             endif()

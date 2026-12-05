@@ -7,7 +7,7 @@ kind: guide
 previous: sync
 next:
 section: Manuel / Connexions et assistance
-sourceRevision: 25a331a57a124715
+sourceRevision: 132f0efd3e419871
 ---
 
 ## Ouvrir l’assistant {#overview}
@@ -49,7 +49,11 @@ Sans `--port`, le CLI peut afficher les schémas et interroger le catalogue d’
 
 Fournir les arguments en JSON, avec `-` pour l’entrée standard ou `@CHEMIN` pour un fichier JSON UTF-8. Les résultats sont écrits sur stdout et les erreurs sur stderr avec un code de sortie non nul. `--version` indique la version et la révision source du SDK.
 
-Le chat, le CLI et le serveur MCP utilisent le même catalogue. `list` affiche les outils et `describe NOM` détaille les arguments. Un profil contrôlé permet les consultations comme `{"action":"status"}` lorsque les modifications sont désactivées. Ouvrir un espace de travail ou sélectionner un onglet compte comme une modification.
+Le chat, le CLI et le serveur MCP utilisent le même catalogue. MCP expose cinq outils de passerelle : recherche, schéma, appel, lecture de ressources et grep natif. Commencer par `cy_tools_search`, charger le schéma nécessaire avec `cy_tools_describe`, puis appeler la fonction avec `cy_tools_call`. `{"view":"categories"}` donne les nombres de fonctions et `{"category":"tracks"}` limite la recherche à une catégorie. Les noms portent des préfixes, par exemple `tracks.list_tracks`, `session.set_tempo` et `workshop.control`. La console accepte encore les anciens noms avec `call` et `describe`. Un profil contrôlé permet les consultations comme `{"action":"status"}` lorsque les modifications sont désactivées. Ouvrir un espace de travail ou sélectionner un onglet compte comme une modification.
+
+Pour un résultat volumineux, fournir `grep:{text,limit:2,context_lines:1}` à `cy_tools_call`. Poursuivre avec `cy_resources_grep`, le `resource.uri` et le `nextCursor` retournés, en conservant les options de recherche. L’application conserve le résultat : ne pas réexécuter la commande pour obtenir une autre page.
+
+Code Mode et l’index documentaire sont activés par défaut dans les binaires fournis. Définir `CYDAW_MCP_CODE_MODE=0` avant le lancement pour utiliser la passerelle standard. Avec Code Mode embarqué, `cy_tools_execute` peut enchaîner des appels `await tools.call(...)` et retourner uniquement les données utiles. Les scripts s’exécutent dans CyDaw, sans Node.js ni shell. L’index documentaire par défaut se désactive avec `CYDAW_MCP_DOCUMENTATION=0` ; `cy_tools_search({view:"documentation"})` découvre le guide IA livré et le manuel CyDoc complet. Seules les entrées `readable:true` sont lisibles avec `cy_resources_read`. Un fichier JSON `CYDAW_MCP_DOCUMENTATION_INDEX` personnalisé peut fournir des liens Markdown, CyDoc, HTML, PDF, OpenAPI ou d’autres formats et des ressources textuelles locales explicitement enregistrées. Les liens ne téléchargent pas les documents automatiquement. Ces options conservent le profil d’accès choisi.
 
 | Espace de travail | Commandes |
 | --- | --- |
@@ -64,7 +68,7 @@ Pour les graphes de piste, utiliser `"track":"track-id:<trackId>"` avec l’iden
 
 Pour les commandes qui utilisent des fichiers, choisir **Dossier médias et exports** dans **Connexion**. Pour une instance automatisée, définir `CYDAW_MCP_FILE_ROOT` sur un dossier absolu avant de démarrer CyDaw. Fournir des chemins absolus dans ce dossier. Utiliser un nouveau fichier pour les exports et un dossier neuf ou vide pour les exports de plugins. Pour écraser un fichier existant, utiliser les commandes de sauvegarde ou d’export de l’interface. Les builds de plugins utilisent la configuration source de CyDaw.
 
-**Découverte des outils à la demande** est activée par défaut dans le chat. Le cache du catalogue MCP dure 30 secondes par défaut. `--mcp-cache-seconds=0` le désactive et une reconnexion rafraîchit la découverte. Les lectures et modifications utilisent l’état courant de la session. `--mcp-metrics` enregistre les durées, les volumes en octets, les statuts et le cache dans `%APPDATA%/CyDAW/Assistant/metrics.jsonl`. Ce journal exclut les arguments, les résultats, les messages et les secrets.
+Les outils sont découverts à la demande dans le chat et le serveur MCP natif. Le cache du catalogue MCP dure 30 secondes par défaut. `--mcp-cache-seconds=0` le désactive et une reconnexion rafraîchit la découverte. Les lectures et modifications utilisent l’état courant de la session. `--mcp-metrics` enregistre les durées, les volumes en octets, les statuts et le cache dans `%APPDATA%/CyDAW/Assistant/metrics.jsonl`. Ce journal exclut les arguments, les résultats, les messages et les secrets.
 
 ## Compatibilité avec la passerelle Python {#python-bridge}
 

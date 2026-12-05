@@ -76,6 +76,25 @@ Json factoryEffects(const Json& args)
 
 } // namespace
 
+std::string assistantToolName(const std::string& name)
+{
+    if (name.find('.') != std::string::npos) return name;
+    if (name == "dj" || name == "foundry" || name == "cinema" || name == "workshop")
+        return name + ".control";
+    const auto category = [&]() -> const char* {
+        if (name == "list_factory_effects") return "catalog";
+        if (name == "session_status" || name == "set_tempo" || name == "transport" || name == "set_loop" || name == "app_mode") return "session";
+        if (name == "undo" || name == "redo") return "history";
+        if (name == "add_midi_clip") return "clips";
+        if (name == "list_tracks" || name == "add_midi_track" || name == "add_bus_track" || name == "set_track_mix") return "tracks";
+        if (name == "routing" || name == "sidechain") return "routing";
+        if (name == "modulator" || name == "modulate" || name == "remove_modulation" || name == "track_modulation") return "modulation";
+        if (name.find("node") != std::string::npos || name == "connect" || name == "disconnect" || name == "expose_parameter" || name == "add_comment" || name == "remove_comment") return "graph";
+        return "devices";
+    }();
+    return std::string(category) + "." + name;
+}
+
 bool assistantReadOnly(const std::string& tool, const Json& arguments)
 {
     if (!arguments.is_object())
@@ -110,15 +129,19 @@ std::shared_ptr<cymcp::Registry> makeAssistantRegistry(AssistantDispatch dispatc
                                                      cymcp::LocalAccessProfile profile)
 {
     const auto access = cymcp::local_access_settings(profile);
+    auto legacyNames = std::make_shared<std::map<std::string, std::string>>();
     auto policy = access.control_operations ? cymcp::Policy(
-        [editGate](const cymcp::CallContext&, const std::string& name, const Json& arguments) {
-            return assistantReadOnly(name, arguments) || (editGate && editGate->load())
+        [editGate, legacyNames](const cymcp::CallContext&, const std::string& name, const Json& arguments) {
+            const auto legacy = legacyNames->find(name);
+            return (legacy != legacyNames->end() && assistantReadOnly(legacy->second, arguments)) || (editGate && editGate->load())
                 ? cymcp::Decision::allow : cymcp::Decision::deny;
         }) : cymcp::Policy::allow_all();
     auto registry = std::make_shared<cymcp::Registry>(std::move(policy));
     const auto add = [&](std::string name, const char* description, Json input, Json output,
                          bool readOnly = true, bool offline = false) {
-        registry->add({name, description, std::move(input), std::move(output), readOnly,
+        const auto canonical = assistantToolName(name);
+        legacyNames->emplace(canonical, name);
+        registry->add({canonical, description, std::move(input), std::move(output), readOnly,
                        [dispatch, name, offline](const Json& arguments, const cymcp::CallContext& context) {
                            context.cancellation.check();
                            if (offline)

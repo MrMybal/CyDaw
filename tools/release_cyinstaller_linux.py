@@ -35,6 +35,8 @@ def release(engine, build, output, engine_archive, engine_source, previous=None)
             if 'not found' in linked:raise RuntimeError('Unresolved runtime dependencies: '+linked)
             dependencies[name]=linked
             shutil.copy2(binary,payload/name)
+        if not (build/'AssistantGuide.md').is_file():raise ValueError('Missing assistant documentation resource')
+        shutil.copy2(build/'AssistantGuide.md',payload/'AssistantGuide.md')
         for name in ('fonts','i18n','tools','Licenses','JSFX','Documentation','ControlPlugins'):
             if (build/name).is_dir():shutil.copytree(build/name,payload/name,ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
         factory=ROOT/'content/factory'

@@ -1,4 +1,6 @@
 #include "AssistantOperations.h"
+#include "AssistantGateway.h"
+#include "AssistantInsight.h"
 
 #include <cymcp/mcp.hpp>
 
@@ -6,11 +8,18 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
 constexpr std::string_view help =
     "Usage: cydawctl [--port=PORT] list | describe NAME | call NAME [JSON|-|@FILE]\n"
+    "       cydawctl [--port=PORT] gateway NAME [JSON|-|@FILE]\n"
     "       cydawctl --help | --version\n"
     "Without --port, list and describe are local and list_factory_effects can be called offline.\n"
     "To control a live session, enable local MCP and choose its port, or start with --mcp-port=PORT.\n"
@@ -18,6 +27,23 @@ constexpr std::string_view help =
     "Use - for JSON on stdin or @FILE for a UTF-8 JSON file. Results go to stdout.\n";
 
 constexpr std::size_t maxArguments = 64 * 1024;
+
+std::filesystem::path documentationDirectory(const std::filesystem::path& fallback)
+{
+#if defined(_WIN32)
+    std::wstring buffer(32768, L'\0');
+    const auto length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (length && length < buffer.size()) {
+        buffer.resize(length);
+        return std::filesystem::path(buffer).parent_path() / "Documentation";
+    }
+#elif defined(__linux__)
+    std::error_code error;
+    auto executable = std::filesystem::read_symlink("/proc/self/exe", error);
+    if (!error) return executable.parent_path() / "Documentation";
+#endif
+    return std::filesystem::absolute(fallback).parent_path() / "Documentation";
+}
 
 std::string readArguments(std::istream& stream)
 {
@@ -72,6 +98,7 @@ int wmain(int argc, wchar_t** argv)
 int main(int argc, char** argv)
 #endif
 {
+    cydaw::v2::AssistantInsight insight;
     const auto* secret = std::getenv("CYDAW_MCP_TOKEN");
     const std::string token = secret ? secret : "";
     try {
@@ -96,24 +123,35 @@ int main(int argc, char** argv)
             return 0;
         }
         if (params.size() == 1 && params[0] == "--version") {
-            std::cout << cymcp::Json({{"sdkVersion", cymcp::version}, {"sdkRevision", CYDAW_MCP_REVISION}}).dump() << '\n';
+            #if defined(CYMCP_HAS_CODE_MODE)
+            constexpr bool codeModeCompiled = true;
+#else
+            constexpr bool codeModeCompiled = false;
+#endif
+            std::cout << cymcp::Json({{"applicationVersion", CYDAW_APPLICATION_VERSION},
+                {"sdkVersion", cymcp::version}, {"sdkRevision", CYDAW_MCP_REVISION},
+                {"codeModeCompiled", codeModeCompiled}}).dump() << '\n';
             return 0;
         }
         const auto& command = params[0];
         if (!((command == "list" && params.size() == 1) || (command == "describe" && params.size() == 2)
-              || (command == "call" && (params.size() == 2 || params.size() == 3))))
+              || ((command == "call" || command == "gateway") && (params.size() == 2 || params.size() == 3))))
             throw cymcp::Error("InvalidArguments", "Use cydawctl --help for the command syntax");
-        const auto name = params.size() > 1 ? params[1] : std::string{};
+        const auto name = params.size() > 1 ? cydaw::v2::assistantToolName(params[1]) : std::string{};
         const auto input = params.size() == 3 ? arguments(params[2]) : cymcp::Json::object();
         cymcp::Json result;
         if (port == 0) {
             const auto registry = cydaw::v2::makeAssistantRegistry();
+            const auto root = documentationDirectory(std::filesystem::path(argv[0]));
+            cydaw::v2::AssistantGateway gateway(registry, cydaw::v2::assistantGatewayOptions(root));
             if (command == "list")
-                result = registry->describe();
+                result = *registry->summaries();
             else if (command == "describe")
                 result = registry->describe(name);
-            else if (name == "list_factory_effects")
-                result = registry->invoke(name, input);
+            else if (command == "gateway")
+                result = gateway.tools()->invoke(params[1], input);
+            else if (name == "catalog.list_factory_effects")
+                result = gateway.tools()->invoke("cy_tools_call", {{"name", name}, {"arguments", input}});
             else
                 throw cymcp::Error("InstanceRequired", "Use --port=PORT to call live operations");
         } else {
@@ -124,9 +162,11 @@ int main(int argc, char** argv)
             if (command == "list")
                 result = client.list_tools(deadline);
             else if (command == "describe")
-                result = client.get_tool(name, deadline);
+                result = call(client, "cy_tools_describe", {{"name", name}}, deadline);
+            else if (command == "gateway")
+                result = call(client, params[1], input, deadline);
             else
-                result = call(client, name, input, deadline);
+                result = call(client, "cy_tools_call", {{"name", name}, {"arguments", input}}, deadline);
         }
         std::cout << result.dump() << '\n';
         return 0;

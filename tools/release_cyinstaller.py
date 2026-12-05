@@ -49,8 +49,7 @@ def release(engine, build, output, engine_archive, previous=None, engine_source=
         notices.mkdir(parents=True)
         shutil.copy2(engine_source / "LICENSE", notices / "LICENSE")
         shutil.copytree(engine_source / "licenses", notices / "dependencies")
-        revision = subprocess.check_output(["git", "-c", f"safe.directory={engine_source.as_posix()}",
-            "-C", engine_source, "rev-parse", "HEAD"], text=True).strip()
+        revision = json.loads((ROOT / '.cyinstaller/engine.json').read_text(encoding='utf-8'))['revision']
         engine_version = subprocess.check_output([engine, "--version"], text=True).strip()
         (notices / "SOURCE.json").write_text(json.dumps({"version": engine_version, "revision": revision,
             "source": "https://github.com/MrMybal/CyInstaller"}, indent=2) + "\n", encoding="utf-8")

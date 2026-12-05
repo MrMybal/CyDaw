@@ -1,0 +1,16 @@
+{
+  "enabled": true,
+  "entries": [
+    {
+      "id": "ai-guide", "title": "CyDaw agent guide", "kind": "ai",
+      "uri": "cydaw://documentation/ai", "format": "markdown",
+      "mime_type": "text/markdown", "language": "en",
+      "path": "../../docs/AssistantGuide.md"
+    },
+    {
+      "id": "manual", "title": "Manuel complet CyDaw", "kind": "app",
+      "uri": "https://mrmybal.github.io/CyDaw/manual/Documentation.html#/fr/overview",
+      "format": "cydoc", "mime_type": "text/html", "language": "fr"
+    }
+  ]
+}

@@ -7,7 +7,7 @@ kind: guide
 previous: sync
 next:
 section: Manual / Connections and assistance
-revision: 25a331a57a124715
+revision: 132f0efd3e419871
 ---
 
 ## Open the assistant {#overview}
@@ -49,7 +49,11 @@ Without `--port`, the CLI can show schemas and query the factory effect catalogu
 
 Pass inline JSON, `-` for standard input, or `@PATH` for a UTF-8 JSON file. Results go to stdout. Errors go to stderr with a nonzero exit code. `--version` shows the SDK version and source revision.
 
-The chat, CLI and MCP server use the same catalogue. Use `list` to discover all the tools and `describe NAME` to inspect the arguments. Under a controlled profile, a pure read such as `{"action":"status"}` remains available with session edits disabled. Opening a workspace or selecting a tab counts as an edit.
+The chat, CLI and MCP server use the same catalogue. MCP exposes five gateway tools: search, describe, call, resource read and native grep. Search first with `cy_tools_search`, then load the required schema with `cy_tools_describe` and invoke it with `cy_tools_call`. Use `{"view":"categories"}` for function counts or `{"category":"tracks"}` to search one category. Functions have prefixes such as `tracks.list_tracks`, `session.set_tempo` and `workshop.control`. The console still accepts earlier names with `call` and `describe`. Under a controlled profile, a pure read such as `{"action":"status"}` remains available with session edits disabled. Opening a workspace or selecting a tab counts as an edit.
+
+For large command results, pass `grep:{text,limit:2,context_lines:1}` in `cy_tools_call`. Continue reading with `cy_resources_grep`, the returned `resource.uri` and `nextCursor`, preserving the search options. The application retains the result; do not execute the command again for another page.
+
+Code Mode and the documentation index are enabled by default in the supplied builds. Set `CYDAW_MCP_CODE_MODE=0` before launch to use the standard gateway. With embedded Code Mode, `cy_tools_execute` can chain `await tools.call(...)` calls and return only useful data. Scripts run inside CyDaw without Node.js or a shell. The default documentation index can be disabled with `CYDAW_MCP_DOCUMENTATION=0`; `cy_tools_search({view:"documentation"})` discovers the shipped agent guide and complete CyDoc manual. Only entries marked `readable:true` can be read with `cy_resources_read`. A custom `CYDAW_MCP_DOCUMENTATION_INDEX` JSON file can provide Markdown, CyDoc, HTML, PDF, OpenAPI or custom links and explicitly registered local text resources. Links do not download documents automatically. These options leave the selected access profile in force.
 
 | Workspace | Commands |
 | --- | --- |
@@ -64,7 +68,7 @@ For graph tools, use `"track":"track-id:<trackId>"` with the ID from `list_track
 
 For file commands, choose **Media and export folder** under **Connection**. An automated instance can set `CYDAW_MCP_FILE_ROOT` to an absolute folder before launching CyDaw. Pass absolute file paths inside that folder. Use a fresh destination for file exports and an empty or new directory for plugin exports. To overwrite an existing file, use the application’s save or export controls. Plugin builds use CyDaw’s own source configuration.
 
-**Discover tools on demand** is enabled by default in the assistant. The server’s catalogue cache uses a 30-second TTL by default. Set `--mcp-cache-seconds=0` to disable it, or reconnect to refresh discovery. Live reads and edits always run against the current session. `--mcp-metrics` writes timing, byte counts, status and cache metadata to `%APPDATA%/CyDAW/Assistant/metrics.jsonl`. The log excludes tool arguments, results, messages and credentials.
+Tools are discovered on demand in the assistant and native MCP server. The server’s catalogue cache uses a 30-second TTL by default. Set `--mcp-cache-seconds=0` to disable it, or reconnect to refresh discovery. Live reads and edits always run against the current session. `--mcp-metrics` writes timing, byte counts, status and cache metadata to `%APPDATA%/CyDAW/Assistant/metrics.jsonl`. The log excludes tool arguments, results, messages and credentials.
 
 ## Python bridge compatibility {#python-bridge}
 
