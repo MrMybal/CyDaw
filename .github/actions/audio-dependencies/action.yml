@@ -10,14 +10,14 @@ runs:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       with:
         repository: MrMybal/CyAudioCore
-        ref: 8716ce67b0c3467017369cdc7745e8ff8ef147f2
+        ref: 42dfba10a04b1d597c1d3cfd3c6190e79e576f10
         path: .dependencies/CyAudioCore
         token: ${{ inputs.token }}
         persist-credentials: false
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       with:
         repository: MrMybal/CyDSP
-        ref: c1d9a52fce7ac90515b0e264545903fdad2901b4
+        ref: 0ff7a8693103724153b02c79985dc7b4b2fbd51b
         path: .dependencies/CyDSP
         token: ${{ inputs.token }}
         persist-credentials: false

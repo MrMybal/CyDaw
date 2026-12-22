@@ -10,6 +10,9 @@ function(cydaw_fix_linux_midi_records)
     if(NOT content MATCHES "struct MidiConnection::State \\{[\r\n]+[ ]*// Outgoing records")
         return() # A newer upstream implementation does not need this workaround.
     endif()
+    if(content MATCHES "Short\\(\\) noexcept")
+        return() # Since CyAudioCore a78e5df the records declare their constructors.
+    endif()
     string(REPLACE "struct MidiConnection::State {" "" content "${content}")
     string(REPLACE "    struct Short {" "struct CyDawMidiShort {" content "${content}")
     string(REPLACE "    struct Long {" "struct CyDawMidiLong {" content "${content}")

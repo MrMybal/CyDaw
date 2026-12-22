@@ -2900,12 +2900,12 @@ void samplerStreamsLongRecordings()
         map.zones = { zone };
         auto played = values;
         played[static_cast<std::size_t>(SamplerSetting::reverse)] = reversed ? 1.0f : 0.0f;
-        SamplerVoice voice;
-        voice.start(map, played, 57.0, 1.0, 48'000.0);
-        std::vector<double> left;
         // Offline, faster than real time: it waits for the streamer.
         const auto waited = samplerMayWait;
         samplerMayWait = true;
+        SamplerVoice voice;
+        voice.start(map, played, 57.0, 1.0, 48'000.0);
+        std::vector<double> left;
         for (auto sample = 0; sample < 288'000; ++sample) {
             auto l = 0.0;
             auto r = 0.0;
@@ -2933,6 +2933,24 @@ void samplerStreamsLongRecordings()
     const auto backwards = play(head, true);
     expect(std::abs(rms(backwards, 2'400, 280'000) - 0.5 / std::sqrt(2.0)) < 0.01,
            "and backwards, its end streamed first");
+    // Not decoded yet as its note starts (a project just opened, exported at
+    // once): the note waits for it, and starts where it should.
+    auto late = std::make_shared<SampleData>();
+    late->channels = whole->channels;
+    late->sampleRate = whole->sampleRate;
+    late->frames = whole->frames;
+    late->scale = whole->scale;
+    late->pcm = whole->pcm;
+    late->deferred.store(true);
+    std::thread loader([&late] {
+        for (auto tries = 0; tries < 5'000 && !late->wanted.load(); ++tries)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        late->ready.store(true);
+    });
+    const auto decoded = play(late, false);
+    loader.join();
+    expect(decoded == reference, "a sample decoded after its note was asked for plays from the note's first frame");
     // The voices are gone: the streamer frees their rings.
     for (auto tries = 0; tries < 1'000 && SampleStreams::instance().busy() > 0; ++tries)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));

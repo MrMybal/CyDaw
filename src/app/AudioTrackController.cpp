@@ -15600,6 +15600,9 @@ cydaw::base::Result AudioTrackController::renderOfflineWaves(const std::vector<O
 
     // As the live callback does: numbers too small to hear are zero.
     const cydaw::audio::ScopedNoDenormals noDenormals;
+    // The song goes faster than the disk may follow: a sampler waits for its
+    // samples, here and on the crew's threads.
+    const cydaw::base::ScopedValueSetter<bool> mayWait(cydaw::engine::samplerMayWait, true);
     constexpr int blockSize = 512;
     const double rate = job.rate;
     struct Span { std::int64_t first, end; };

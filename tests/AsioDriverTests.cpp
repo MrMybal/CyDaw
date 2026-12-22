@@ -264,7 +264,7 @@ void exercise(bool interleaved) {
     require(f.panels == 1, "panel routed");
     c.activeOutputChannels = {1, 1};
     require(manager.openWithContext(c, render, &received, options) ==
-                Status::channel_mismatch,
+                Status::invalid_argument,
             "duplicate output selectors rejected");
     manager.close();
     c.activeOutputChannels = {1, 3};

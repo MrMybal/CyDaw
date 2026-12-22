@@ -513,6 +513,13 @@ void SamplerVoice::addLanes(const SamplerMap& map, const SamplerZoneChoice& choi
         lane.moves = movesWhilePlaying(zone);
         lane.rulesTarget = lane.moves ? samplerRulesGain(map, zone, cues) : 1.0;
         lane.rulesGain = lane.rulesTarget;
+        // Faster than real time, the note waits for its sample: it would
+        // otherwise come in late, by as much as the decoding takes.
+        if (samplerMayWait && !sample.playable()) {
+            zone.sample->request();
+            for (auto tries = 0; tries < 10'000 && !sample.playable() && !sample.failed.load(std::memory_order_acquire); ++tries)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         if (sample.playable()) {
             place(lane, zone, sample, 0.0);
             follow(lane, zone);

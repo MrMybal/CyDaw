@@ -5,10 +5,12 @@ build without JUCE. CyAudioCore owns the CyDSP numerical dependency. The DAW
 uses `cyaudio` service APIs and `cydsp` processors, including internal/exported
 instruments and effects. Neither sibling repository is modified by this port.
 
-Release dependency revisions: CyAudioCore `8716ce67b0c3467017369cdc7745e8ff8ef147f2`,
-CyDSP `c1d9a52fce7ac90515b0e264545903fdad2901b4` (0.4.0), and
+Release dependency revisions: CyAudioCore `42dfba10a04b1d597c1d3cfd3c6190e79e576f10`
+(0.2.1 and later corrections), CyDSP `0ff7a8693103724153b02c79985dc7b4b2fbd51b`
+(0.4.7 and later corrections), and
 CyUI `7a793e9281e78572818d85e9cf856d779a7792a1`. CI uses exact commits.
-See the [0.4 update acceptance](CyAudioCore040Update.fr.md),
+See the [current update acceptance](CyAudioCore047Update.fr.md), the
+[0.4 update acceptance](CyAudioCore040Update.fr.md),
 [DJ/Cinema cross-mode fix](CinemaDcFix.fr.md) and [native release report](NativeRelease.fr.md).
 Earlier [plugin sleep acceptance](CyAudioCorePluginSleep.fr.md),
 [15 November SDK update](CyAudioCore032Update.fr.md) and
