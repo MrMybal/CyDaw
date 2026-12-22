@@ -37,7 +37,8 @@ void authorizeFileArguments(const std::string& tool, Json& args, const std::file
     const auto exportPlugin = tool == "workshop" && pluginExport(action);
     const auto writeFile = tool == "workshop" && action == "device_export";
     const auto record = tool == "dj" && action == "record" && args.value("on", true);
-    const auto writePath = record || ((tool == "foundry" || tool == "cinema")
+    const auto writePath = record || tool == "save_project_copy" || (tool == "render_arrangement" && !args.value("stems", false))
+        || ((tool == "foundry" || tool == "cinema")
         && (action == "save" || action == "save_session" || action == "export"));
 
     const auto require = [&](const char* key) {
@@ -46,12 +47,11 @@ void authorizeFileArguments(const std::string& tool, Json& args, const std::file
     };
     if (exportPlugin) require("folder");
     if (writeFile) require("file");
-    if (writePath) require("path");
+    if (writePath || tool == "render_arrangement") require("path");
 
     // These are the path-bearing arguments of the existing mode commands.
-    const auto authorize = [&](const char* key) {
-        const auto arg = args.find(key);
-        if (arg == args.end() || !arg->is_string() || arg->get_ref<const std::string&>().empty())
+    const auto authorize = [&](const char* key, Json& arg) {
+        if (!arg.is_string() || arg.get_ref<const std::string&>().empty())
             return;
         if (folder.empty())
             throw cymcp::Error("FileAccessDenied", "Choose an allowed media/export folder in the assistant");
@@ -59,7 +59,7 @@ void authorizeFileArguments(const std::string& tool, Json& args, const std::file
         const auto root = std::filesystem::canonical(folder, error);
         if (!folder.is_absolute() || error || !std::filesystem::is_directory(root, error) || error)
             throw cymcp::Error("FileAccessDenied", "The assistant's allowed folder is unavailable");
-        auto selected = pathFromUtf8(arg->get_ref<const std::string&>());
+        auto selected = pathFromUtf8(arg.get_ref<const std::string&>());
         if (!selected.is_absolute())
             throw cymcp::Error("FileAccessDenied", "An absolute path in the allowed folder is required");
         for (const auto& part : selected.relative_path())
@@ -86,13 +86,26 @@ void authorizeFileArguments(const std::string& tool, Json& args, const std::file
         if (keyName == "folder" && exportPlugin && (relative == "." ||
             (std::filesystem::exists(path, error) && !std::filesystem::is_empty(path, error)) || error))
             throw cymcp::Error("DestinationExists", "Choose an empty or new subfolder for the plugin export");
-        *arg = cymcp::path_utf8(path);
+        arg = cymcp::path_utf8(path);
     };
     for (const auto* key : {"file", "path", "folder", "sample", "testFile"})
-        authorize(key);
+        if (args.contains(key))
+            authorize(key, args.at(key));
+    if (tool == "new_sampler") {
+        auto& files = args.at("files");
+        if (files.empty() || files.size() > 64)
+            throw cymcp::Error("InvalidArguments", "Supply 1 to 64 audio files for the sampler");
+        for (auto& item : files) {
+            authorize("file", item);
+            const base::File file(base::Text(item.get<std::string>()));
+            if (!file.existsAsFile() || !file.hasFileExtension("wav;wave;aif;aiff;flac"))
+                throw cymcp::Error("InvalidArguments", "Choose an existing WAV, AIFF or FLAC file for each sample");
+        }
+    }
     if (tool == "dj" && action == "folders") {
-        authorize("add");
-        authorize("remove");
+        for (const auto* key : {"add", "remove"})
+            if (args.contains(key))
+                authorize(key, args.at(key));
     }
 }
 
@@ -131,8 +144,11 @@ struct SessionDispatch {
             return {{"project", studio.projectName().toStdString()}, {"dirty", studio.isDirty()},
                     {"opening", studio.projectOpening().active}, {"tempo", engine.tempo()},
                     {"playing", engine.isPlaying()}, {"position", engine.position()},
-                    {"tracks", studio.tracks().size()}, {"loopEnabled", studio.loopEnabled()}};
-        if (studio.projectOpening().active)
+                    {"tracks", studio.tracks().size()}, {"loopEnabled", studio.loopEnabled()},
+                    {"lengthSeconds", engine.length()}, {"masterGainDb", engine.masterGainDb()},
+                    {"masterMuted", engine.isMasterMuted()}};
+        const auto followRender = tool == "render_status" || tool == "cancel_render";
+        if (studio.projectOpening().active && !followRender)
             throw cymcp::Error("Busy", "A project is opening");
         if (tool == "list_tracks") {
             const auto tracks = studio.tracks();
@@ -152,7 +168,7 @@ struct SessionDispatch {
         const auto readOnly = assistantReadOnly(tool, args);
         if (!readOnly && controlOperations && !edits->load())
             throw cymcp::Error("PermissionDenied", "Session edits are disabled in CyDaw");
-        if (!readOnly && (studio.isRecording() || engine.isMidiRecording() || engine.isMasterExporting()))
+        if (!readOnly && !followRender && (studio.isRecording() || engine.isMidiRecording() || engine.isMasterExporting()))
             throw cymcp::Error("Busy", "Finish recording or exporting first");
         if (tool == "set_track_mix" || tool == "add_midi_clip") {
             const auto tracks = studio.tracks();
@@ -212,6 +228,18 @@ struct SessionDispatch {
 
         const auto action = args.value("action", std::string{});
         authorizeFileArguments(tool, args, fileRoot);
+        if (tool == "render_arrangement") {
+            if (!args.value("stems", false) && !base::File(base::Text(args.at("path").get<std::string>())).hasFileExtension("wav"))
+                throw cymcp::Error("InvalidArguments", "Use a new .wav file, or an existing folder for stems");
+            args["async"] = true;
+        }
+        if ((followRender && args.contains("jobId")) || (tool == "render_arrangement" && args.contains("sourceJobId"))) {
+            const auto job = studio.renderJob(base::Text(args.at(followRender ? "jobId" : "sourceJobId").get<std::string>()).trim());
+            if (!job)
+                throw cymcp::Error("UnknownRender", "Use the jobId returned by this CyDaw instance");
+            Json destination = {{"path", job->destination.getFullPathName().toStdString()}};
+            authorizeFileArguments("render_status", destination, fileRoot);
+        }
         if (tool == "workshop" && action == "save" && !args.value("asNew", false)
             && studio.workshop().file != cydaw::base::File{})
             throw cymcp::Error("DestinationExists", "Use device_export for a new file, or save the current file from CyDaw");

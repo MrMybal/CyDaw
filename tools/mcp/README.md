@@ -73,6 +73,105 @@ Dans `claude_desktop_config.json` :
 }
 ```
 
+## Composer et suivre un rendu
+
+Consultez le [guide livré aux agents](../../docs/AssistantGuide.md) et vérifiez
+les fonctions présentes dans la version active. En MCP natif, cherchez
+`{"query":"render"}` avec `cy_tools_search`, puis lisez le schéma avec
+`cy_tools_describe`. Le serveur Python utilise les noms sans préfixe.
+
+| Étape | MCP natif | Port de contrôle ou passerelle Python |
+|---|---|---|
+| Vérifier le projet et les pistes | `session.session_status`, `tracks.list_tracks` | `status` |
+| Ajouter une partition par piste | `clips.add_midi_clips` | `add_midi_clips` |
+| Contrôler ou compléter un clip | `clips.list_notes`, `clips.add_notes` | `list_notes`, `add_notes` |
+| Enregistrer une copie | `session.save_project_copy` | `save_project_copy` |
+| Préécouter ou exporter | `render.render_arrangement` | `render_arrangement` |
+| Reprendre le suivi ou annuler | `render.render_status`, `render.cancel_render` | `render_status`, `cancel_render` |
+
+Utilisez le champ `trackId` tel quel si le schéma le demande. Pour un champ
+`track`, envoyez `"track-id:123"` en remplaçant 123 par l’identifiant obtenu
+avec `tracks.list_tracks`. Sur le port historique, un nom de piste unique convient
+aussi. L’identifiant MIDI de `status` et la clé de routage de `list_tracks`
+ont des rôles différents.
+
+`add_midi_clips` valide jusqu’à 512 clips et 16 384 notes sur une piste par
+appel. Une erreur de validation laisse le lot entier en attente de correction.
+Les lots précédents restent appliqués. Les indices d’erreur commencent à zéro.
+Les clips sont placés en noires depuis le début du morceau, les notes en noires
+depuis le début du clip. Une courbe par note va de 0 à 1 sur sa durée.
+Vérifiez `clipIds` et `notesAdded`, puis relisez avec `list_notes`. Utilisez
+`clipId` pour distinguer deux clips de même nom. Les automations utilisent
+des secondes. Enregistrez une nouvelle copie `.cydaw` avec `save_project_copy`
+et conservez les médias et banques associés.
+
+### Exemple MCP natif
+
+Envoyez cet objet à `cy_tools_call` avec un nouveau chemin dans le dossier
+autorisé. Conservez le `jobId` renvoyé.
+
+```json
+{"name":"render.render_arrangement","arguments":{"path":"D:/Audio/master-01.wav","from":0,"to":228,"analyze":true}}
+```
+
+Interrogez la même instance toutes les une à deux secondes. Si la connexion a
+été coupée avant réception de l’identifiant, utilisez le chemin exact à la
+place de `jobId`. Vérifiez les plages du dernier rendu associé à ce chemin.
+
+```json
+{"name":"render.render_status","arguments":{"path":"D:/Audio/master-01.wav"}}
+```
+
+### Exemple sur le port historique
+
+Envoyez une ligne à la fois avec le jeton configuré ajouté par le client.
+L’option `async:true` rend la main dès l’acceptation. Sans cette option,
+l’ancien appel attend la fin, y compris au-delà de 30 secondes. Le client
+doit prévoir son propre délai de lecture. Les deux passerelles MCP activent
+automatiquement le suivi asynchrone.
+
+```jsonl
+{"cmd":"render_arrangement","path":"D:/Audio/master-02.wav","from":0,"to":228,"async":true}
+{"cmd":"render_status","jobId":"IDENTIFIANT_REÇU"}
+```
+
+Une instance conserve les 32 derniers rendus asynchrones jusqu’à sa fermeture.
+Un seul rendu hors ligne peut être actif. Pendant `queued`, `running`,
+`cancelling` ou `publishing`, continuez le suivi. L’annulation prend un
+`jobId` et reste possible avant `publishing`. Attendez `cancelled`, `failed`
+avec son erreur ou `completed` avec le format, la durée et les fichiers vérifiés.
+Une déconnexion ne justifie pas un second export.
+
+### Comparer deux passages
+
+Pour entendre une modification, utilisez `from` et `to` en secondes ou
+`ranges` avec 1 à 64 plages ordonnées sans chevauchement. Le moteur traite
+en une passe le morceau depuis zéro jusqu’à la fin du dernier passage, effets
+compris. Pour réécouter exactement une prise existante, précisez en plus
+`sourceJobId` avec l’identifiant d’un master stéréo continu commençant à zéro.
+Les nouvelles modifications du projet seront alors ignorées.
+
+```json
+{"name":"render.render_arrangement","arguments":{"path":"D:/Audio/comparaison.wav","sourceJobId":"IDENTIFIANT_DU_MASTER","ranges":[{"from":0,"to":12},{"from":90,"to":102}]}}
+```
+
+Avec `analyze:true`, un master stéréo ou un montage de 600 secondes maximum
+renvoie le niveau intégré en LUFS, une estimation de crête vraie en dBTP
+par suréchantillonnage ×4 et la corrélation gauche/droite si les deux canaux
+ont de l’énergie. Les mesures portent sur le WAV produit dans son ensemble.
+
+### Réutiliser une phrase dans un sampler
+
+Une fois le WAV terminé, passez son chemin absolu dans le tableau `files`
+de `devices.new_sampler`. Conservez ce média avec le projet. Un nom comme
+`C4.wav` indique la note de base. Avec l’identifiant de la nouvelle piste,
+vérifiez `ready`, `failed` et `missingFiles` via `devices.sampler_status`.
+Lisez ensuite `devices.list_parameters` pour obtenir les clés complètes.
+Réglez celle qui finit par `.sampler.grains` à 1 avec `devices.set_parameter`.
+Une automation sur `.sampler.grainPosition` déplace la lecture dans la source
+entre 0 et 1. Ajoutez les notes, enregistrez une copie et vérifiez le média
+et la courbe après réouverture.
+
 ## Outils
 
 | Outil | Rôle |

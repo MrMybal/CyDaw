@@ -7,6 +7,7 @@
 
 #include "AiModels.h"
 #include "AudioTrackController.h"
+#include "OfflineRender.h"
 #include "Companion.h"
 #include "Locations.h"
 #include "GraphDocument.h"
@@ -657,6 +658,9 @@ public:
     cydaw::base::Result addInstrumentReturns(const TrackRef& track);
     cydaw::base::Result renderArrangement(const cydaw::base::File& destination, double from, double to,
                                           bool stems, std::optional<TrackRef> onlyTrack = {});
+    cydaw::base::Result renderArrangement(const std::shared_ptr<app::ArrangementRender>& render,
+                                          std::optional<TrackRef> onlyTrack, bool asynchronous);
+    std::shared_ptr<app::ArrangementRender> renderJob(const base::Text& jobId, const base::File& path = {}) const;
     cydaw::base::Result collectSessionMedia(const cydaw::base::File& destinationFolder);
     // A project's routing, as read (no checks), then published.
     void restoreTrackRouting(const TrackRef& track, std::vector<TrackOutput> outputs, bool bus);
@@ -1270,6 +1274,9 @@ public:
     cydaw::base::Value interfaceState;
 
 private:
+    struct RenderWorker;
+    std::unique_ptr<RenderWorker> renderWorker_;
+    std::vector<std::shared_ptr<app::ArrangementRender>> renderJobs_;
     // The tracks' order on screen, by routing key (kept up to date by
     // tracks(): one gone is dropped, one new comes at the end).
     mutable std::vector<std::uint64_t> trackOrder_;

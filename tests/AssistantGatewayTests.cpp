@@ -53,6 +53,19 @@ void discovery(bool code) {
         query["cursor"] = page.at("nextCursor");
     } while (true);
     check(found.size() == f.registry->size(), "All functions discoverable");
+    for (const auto* tool : {"render.render_arrangement", "render.render_status", "render.cancel_render",
+                             "clips.add_midi_clips", "clips.add_notes", "clips.list_notes",
+                             "automation.add_automation", "automation.list_automation", "session.save_project_copy",
+                             "devices.new_sampler", "devices.sampler_status", "session.set_master_gain"})
+        check(found.contains(tool), "Production tools are discoverable");
+    check(assistantReadOnly("render_status", Json::object()) && assistantReadOnly("list_notes", Json::object())
+        && assistantReadOnly("sampler_status", Json::object()) && !assistantReadOnly("new_sampler", Json::object())
+        && !assistantReadOnly("cancel_render", Json::object()) && !assistantReadOnly("render_arrangement", Json::object())
+        && !assistantReadOnly("add_midi_clips", Json::object()) && !assistantReadOnly("save_project_copy", Json::object()),
+        "Production edit policy");
+    const auto render = invoke(g, "cy_tools_describe", {{"name", "render.render_arrangement"}});
+    check(render.at("inputSchema").at("properties").contains("ranges")
+        && !render.at("inputSchema").at("properties").contains("async"), "Native exports always return a job");
     auto tracks = invoke(g, "cy_tools_search", {{"category", "tracks"}, {"query", "mixer"}});
     check(!tracks.at("tools").empty(), "Category plus full description search");
     for (const auto& tool : tracks.at("tools")) check(tool.at("category") == "tracks", "Exact category filter");

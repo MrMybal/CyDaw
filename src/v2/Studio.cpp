@@ -123,6 +123,40 @@ struct Studio::SynthSearch {
     cydaw::base::Text name;
 };
 
+// Construct and retire the detached Studio on the UI thread, including all
+// plug-in setup/teardown. Only the worker drives its prepared audio engine.
+struct Studio::RenderWorker {
+    using State = app::ArrangementRender::State;
+    std::shared_ptr<app::ArrangementRender> job;
+    std::unique_ptr<Studio> copy;
+    std::vector<app::AudioTrackController::OfflineTarget> targets;
+    std::thread thread;
+
+    ~RenderWorker()
+    {
+        job->cancel();
+        if (thread.joinable())
+            thread.join();
+    }
+
+    base::Result prepare(const base::Value& document, const std::vector<TrackRef>& visible,
+                         const std::optional<TrackRef> onlyTrack);
+
+    base::Result finish(base::Result result)
+    {
+        job->error = result.getErrorMessage();
+        if (result.wasOk()) {
+            job->progress = 1.0;
+            job->state = State::completed;
+        } else {
+            auto previous = job->state.load();
+            while (!job->state.compare_exchange_weak(previous, previous == State::cancelling
+                ? State::cancelled : State::failed)) {}
+        }
+        return result;
+    }
+};
+
 Studio::Studio(const bool auxiliary) : auxiliary_(auxiliary)
 {
     // The same settings file as CyDAW 1, so the audio device carries over.
@@ -240,6 +274,7 @@ struct Studio::Opening {
 
 Studio::~Studio()
 {
+    renderWorker_.reset();
     if (synthSearch_ != nullptr) {
         synthSearch_->cancel = true;
         if (synthSearch_->thread.joinable())
@@ -879,33 +914,144 @@ cydaw::base::Result Studio::addInstrumentReturns(const TrackRef& track)
 cydaw::base::Result Studio::renderArrangement(const cydaw::base::File& destination, const double from,
                                                 const double to, const bool stems, const std::optional<TrackRef> onlyTrack)
 {
+    auto job = std::make_shared<app::ArrangementRender>();
+    job->destination = destination;
+    job->stems = stems;
+    job->ranges.push_back({ from, to });
+    return renderArrangement(job, onlyTrack, false);
+}
+
+std::shared_ptr<app::ArrangementRender> Studio::renderJob(const base::Text& jobId, const base::File& path) const
+{
+    for (auto it = renderJobs_.rbegin(); it != renderJobs_.rend(); ++it)
+        if (jobId.isNotEmpty() ? (*it)->jobId == jobId : (*it)->destination == path)
+            return *it;
+    return {};
+}
+
+base::Result Studio::renderArrangement(const std::shared_ptr<app::ArrangementRender>& job,
+                                     const std::optional<TrackRef> onlyTrack, const bool asynchronous)
+{
     using Result = cydaw::base::Result;
-    using Engine = app::AudioTrackController;
-    if (engine_.isRecording() || engine_.isMidiRecording() || engine_.isMasterExporting())
+    using State = app::ArrangementRender::State;
+    if (renderWorker_) {
+        const auto state = renderWorker_->job->state.load();
+        if (state == State::completed || state == State::failed || state == State::cancelled)
+            renderWorker_.reset();
+    }
+    if (renderWorker_ || engine_.isRecording() || engine_.isMidiRecording() || engine_.isMasterExporting())
         return Result::fail(ui::Ls("Un enregistrement ou un rendu est en cours", "Recording or rendering is in progress"));
-    if (to <= from || destination == cydaw::base::File {})
+    if (job->ranges.empty() || job->ranges.size() > 64 || job->destination == base::File {})
         return Result::fail(ui::Ls("Sélectionnez une plage à rendre", "Select a range to render"));
+    double previousEnd = 0;
+    for (const auto& range : job->ranges) {
+        if (!std::isfinite(range.from) || !std::isfinite(range.to) || range.from < previousEnd
+            || range.to <= range.from || range.to > 86400.0)
+            return Result::fail("Use ordered, non-overlapping ranges in seconds within 0..86400");
+        const auto frames = std::llround(range.to * job->rate) - std::llround(range.from * job->rate);
+        if (frames <= 0)
+            return Result::fail("Each range must contain at least one audio frame");
+        job->frames += frames;
+        previousEnd = range.to;
+    }
+    job->isolatedTrack = onlyTrack.has_value();
+    if (job->sourceJobId.isNotEmpty()) {
+        const auto source = renderJob(job->sourceJobId);
+        if (!asynchronous || onlyTrack || job->stems || !source || source->state != State::completed
+            || source->isolatedTrack || source->stems || source->sourceJobId.isNotEmpty()
+            || source->ranges.size() != 1 || source->ranges.front().from != 0
+            || job->ranges.back().to > source->ranges.front().to)
+            return Result::fail("Use async ranges inside a completed master starting at 0, without track or stems");
+        job->source = source->destination;
+        job->sourceFrames = source->frames;
+        job->modified = source->modified;
+    }
+    if (job->analyze && (job->stems || onlyTrack || job->frames > 600 * job->rate))
+        return Result::fail("Analysis requires one stereo master of at most 600 seconds");
+    if (job->exclusive && !job->stems && job->destination.exists())
+        return Result::fail("Choose a new WAV destination");
     const auto visible = tracks();
     const auto selected = onlyTrack ? std::find(visible.begin(), visible.end(), *onlyTrack) : visible.end();
     if (onlyTrack && selected == visible.end())
         return Result::fail(ui::Ls("Piste de rendu introuvable", "Render track not found"));
-    if (stems && !destination.isDirectory())
+    if (job->stems && !job->destination.isDirectory())
         return Result::fail(ui::Ls("Choisissez un dossier de destination", "Choose a destination folder"));
 
     const cydaw::base::ScopedEventDispatchPause pause;
-    const auto document = project_io::buildDocument(*this, {}, true);
-    app::OfflineRender offline;
-    Studio copy(true);
-    copy.engine().prepareOfflineSession();
+    const auto document = job->sourceJobId.isEmpty() ? project_io::buildDocument(*this, {}, true) : base::Value{};
+    auto worker = std::make_unique<RenderWorker>();
+    worker->job = job;
+    if (!asynchronous) {
+        app::OfflineRender offline;
+        job->state = State::running;
+        const auto prepared = worker->prepare(document, visible, onlyTrack);
+        return worker->finish(prepared.failed() ? prepared
+            : worker->copy->engine().renderOfflineWaves(worker->targets, *job));
+    }
+    job->jobId = base::Uuid().toString();
+    renderWorker_ = std::move(worker);
+    if (renderJobs_.size() == 32)
+        renderJobs_.erase(renderJobs_.begin());
+    renderJobs_.push_back(job);
+    const auto alive = std::weak_ptr<int>(alive_);
+    base::EventLoop::post([this, alive, job, document, visible, onlyTrack] {
+        if (alive.expired())
+            return;
+        auto* work = renderWorker_.get();
+        auto expected = State::queued;
+        if (!job->state.compare_exchange_strong(expected, State::running)) {
+            job->state = State::cancelled;
+            renderWorker_.reset();
+            return;
+        }
+        const base::ScopedEventDispatchPause pause;
+        app::OfflineRender offline;
+        try {
+            if (job->sourceJobId.isEmpty()) {
+                if (const auto ready = work->prepare(document, visible, onlyTrack); ready.failed()) {
+                    work->finish(ready);
+                    renderWorker_.reset();
+                    return;
+                }
+            }
+            work->thread = std::thread([this, alive, work, job] {
+                app::OfflineRender context;
+                try {
+                    work->finish(work->copy ? work->copy->engine().renderOfflineWaves(work->targets, *job)
+                                            : app::extractPreview(*job));
+                } catch (...) {
+                    work->finish(Result::fail("Unexpected error processing the offline render"));
+                }
+                base::EventLoop::post([this, alive, job] {
+                    if (!alive.expired() && renderWorker_ && renderWorker_->job == job)
+                        renderWorker_.reset();
+                });
+            });
+        } catch (...) {
+            work->finish(Result::fail("Could not prepare the offline render"));
+            renderWorker_.reset();
+        }
+    });
+    return Result::ok();
+}
+
+base::Result Studio::RenderWorker::prepare(const base::Value& document, const std::vector<TrackRef>& visible,
+                                           const std::optional<TrackRef> onlyTrack)
+{
+    using Result = base::Result;
+    using Engine = app::AudioTrackController;
+    const auto& destination = job->destination;
+    const auto stems = job->stems;
+    copy = std::make_unique<Studio>(true);
+    copy->engine().prepareOfflineSession();
     cydaw::base::TextList warnings;
-    if (const auto loaded = project_io::applyDocument(copy, document, {}, warnings); loaded.failed())
+    if (const auto loaded = project_io::applyDocument(*copy, document, {}, warnings); loaded.failed())
         return loaded;
     if (!warnings.isEmpty())
         return Result::fail(warnings.joinIntoString("\n"));
-    const auto copied = copy.tracks();
+    const auto copied = copy->tracks();
     if (copied.size() != visible.size())
         return Result::fail("The offline workspace has a different track layout");
-    std::vector<Engine::OfflineTarget> targets;
     if (stems || onlyTrack) {
         for (std::size_t i = 0; i < copied.size(); ++i) {
             if (onlyTrack && visible[i] != *onlyTrack)
@@ -914,7 +1060,7 @@ cydaw::base::Result Studio::renderArrangement(const cydaw::base::File& destinati
             auto file = destination;
             if (stems) {
                 const auto name = cydaw::base::Text(static_cast<int>(i + 1)).paddedLeft('0', 2)
-                                    + " - " + cydaw::base::File::createLegalFileName(copy.trackName(track));
+                                    + " - " + cydaw::base::File::createLegalFileName(copy->trackName(track));
                 file = destination.getNonexistentChildFile(name, ".wav", false);
             }
             targets.push_back({ Engine::TrackRoute { track.midi, track.audioIndex, track.midiId }, file });
@@ -922,7 +1068,7 @@ cydaw::base::Result Studio::renderArrangement(const cydaw::base::File& destinati
     } else {
         targets.push_back({ std::nullopt, destination });
     }
-    return copy.engine().renderOfflineWaves(targets, from, to);
+    return Result::ok();
 }
 
 namespace {

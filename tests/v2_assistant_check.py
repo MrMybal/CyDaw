@@ -321,9 +321,11 @@ def instance(exe, environment, *arguments):
     process = subprocess.Popen([exe, "--silent", f"--control-port={legacy_port}", *arguments],
                                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
-    def legacy(command):
+    def legacy(command, **fields):
         with socket.create_connection(("127.0.0.1", legacy_port), timeout=3) as client:
-            request = json.dumps({"cmd": command, "token": legacy_token}) + "\n"
+            if command != "quit":
+                client.settimeout(900 if command == "render_arrangement" else 60)
+            request = json.dumps({"cmd": command, "token": legacy_token, **fields}) + "\n"
             client.sendall(request.encode("utf-8"))
             with client.makefile("rb") as reply:
                 return json.loads(reply.readline())

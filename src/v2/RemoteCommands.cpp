@@ -31,6 +31,7 @@
 #include "Localization.h"
 #include "Widgets.h"
 #include "ProjectImport.h"
+#include "ProjectRecovery.h"
 #include "VirtualAudioBus.h"
 
 #include <cydaw/engine/ChannelLayout.h>
@@ -1066,6 +1067,60 @@ private:
     std::unique_ptr<app::GraphDocument> scratchGraph_;
 };
 
+base::Value describeRender(const app::ArrangementRender& job)
+{
+    using State = app::ArrangementRender::State;
+    const auto state = job.state.load();
+    auto result = object();
+    if (job.jobId.isNotEmpty())
+        set(result, "jobId", job.jobId);
+    set(result, "state", state == State::completed ? "completed" : state == State::failed ? "failed"
+        : state == State::cancelled ? "cancelled" : state == State::cancelling ? "cancelling"
+        : state == State::publishing ? "publishing" : state == State::queued ? "queued" : "running");
+    set(result, "progress", job.progress.load());
+    set(result, "path", job.destination.getFullPathName());
+    set(result, "stems", job.stems);
+    if (job.sourceJobId.isNotEmpty())
+        set(result, "sourceJobId", job.sourceJobId);
+    base::Array<base::Value> ranges;
+    for (const auto& span : job.ranges) {
+        auto range = object();
+        set(range, "from", span.from);
+        set(range, "to", span.to);
+        ranges.add(range);
+    }
+    set(result, "ranges", ranges);
+    if (state == State::failed)
+        set(result, "error", job.error);
+    if (state == State::completed) {
+        set(result, "format", "WAV");
+        set(result, "sampleRate", job.rate);
+        set(result, "bitsPerSample", 24);
+        set(result, "frames", job.frames);
+        set(result, "durationSeconds", static_cast<double>(job.frames) / job.rate);
+        base::Array<base::Value> files;
+        for (const auto& output : job.outputs) {
+            auto file = object();
+            set(file, "path", output.file.getFullPathName());
+            set(file, "channels", output.channels);
+            files.add(file);
+        }
+        set(result, "files", files);
+        if (job.analyze) {
+            set(result, "integratedLufs", job.integratedLufs);
+            set(result, "truePeakDbtp", job.truePeakDbtp);
+            if (job.hasCorrelation)
+                set(result, "stereoCorrelation", job.correlation);
+        }
+    }
+    return result;
+}
+
+bool numeric(const base::Value& value)
+{
+    return (value.isDouble() || value.isInt() || value.isInt64()) && std::isfinite(static_cast<double>(value));
+}
+
 cydaw::base::Value Commands::run()
 {
     const auto& command = command_;
@@ -1073,6 +1128,17 @@ cydaw::base::Value Commands::run()
         return onPing();
     if (command == "status")
         return ok(status());
+    if (command == "render_status" || command == "cancel_render") {
+        const auto id = text("jobId").trim();
+        if (id.isEmpty() && (command == "cancel_render" || text("path").trim().isEmpty()))
+            return fail("Provide jobId, or the exact destination path for render_status");
+        const auto job = studio_.renderJob(id, id.isEmpty() ? fileFor(text("path")) : base::File {});
+        if (!job)
+            return fail("Unknown render. Check the instance, jobId or destination and verify the file before retrying");
+        if (command == "cancel_render")
+            job->cancel();
+        return ok(describeRender(*job));
+    }
     if (command == "key_latency") {
         namespace probe = app::key_latency;
         if (!probe::enabled) return fail("Start the isolated diagnostic session with CYDAW_KEY_LATENCY_PROBE=1");
@@ -1098,7 +1164,7 @@ cydaw::base::Value Commands::run()
         return fail("a project is opening; try again once it is open (status: opening)");
     if (command == "open_project")
         return onOpenProject();
-    if (command == "save_project")
+    if (command == "save_project" || command == "save_project_copy")
         return onSaveProject();
     if (command == "list_templates" || command == "load_template")
         return onTemplates();
@@ -1136,6 +1202,10 @@ cydaw::base::Value Commands::run()
         if (!has("path") || text("path").trim().isEmpty())
             return fail("A destination path is required");
         const auto path = fileFor(text("path"));
+        if (command == "collect_media") {
+            const auto result = studio_.collectSessionMedia(path);
+            return result.failed() ? fail(result.getErrorMessage()) : ok(object());
+        }
         std::optional<TrackRef> only;
         if (has("track")) {
             const auto track = resolveTrack(request_.getProperty("track"));
@@ -1143,9 +1213,32 @@ cydaw::base::Value Commands::run()
                 return fail("The render track was not found");
             only = track->ref();
         }
-        const auto result = command == "collect_media" ? studio_.collectSessionMedia(path)
-            : studio_.renderArrangement(path, number("from", 0), number("to", engine_.length()), flag("stems", false), only);
-        return result.failed() ? fail(result.getErrorMessage()) : ok(object());
+        auto job = std::make_shared<app::ArrangementRender>();
+        job->destination = path;
+        job->stems = flag("stems", false);
+        job->analyze = flag("analyze", false);
+        job->exclusive = flag("async", false);
+        if (has("sourceJobId")) {
+            job->sourceJobId = text("sourceJobId").trim();
+            if (job->sourceJobId.isEmpty() || !has("ranges"))
+                return fail("To extract an existing master, supply sourceJobId and ranges");
+        }
+        if (has("ranges")) {
+            const auto* ranges = request_["ranges"].getArray();
+            if (has("from") || has("to") || !ranges || ranges->isEmpty() || ranges->size() > 64)
+                return fail("Use either from/to or ranges with 1 to 64 ordered {from,to} pairs in seconds");
+            for (const auto& span : *ranges) {
+                if (!numeric(span["from"]) || !numeric(span["to"]))
+                    return fail("Each range requires numeric from and to in seconds");
+                job->ranges.push_back({ numberOf(span, "from", 0), numberOf(span, "to", 0) });
+            }
+        } else {
+            if ((has("from") && !numeric(request_["from"])) || (has("to") && !numeric(request_["to"])))
+                return fail("from and to must be numbers in seconds");
+            job->ranges.push_back({ number("from", 0), number("to", engine_.length()) });
+        }
+        const auto result = studio_.renderArrangement(job, only, flag("async", false));
+        return result.failed() ? fail(result.getErrorMessage()) : ok(describeRender(*job));
     }
     if (command == "play_midi_note") {
         const auto note = static_cast<int>(number("note", -1));
@@ -1844,7 +1937,7 @@ cydaw::base::Value Commands::run()
     }
     if (command == "set_track")
         return onSetTrack();
-    if (command == "add_notes" || command == "list_notes" || command == "clear_notes")
+    if (command == "add_notes" || command == "list_notes" || command == "clear_notes" || command == "add_midi_clips")
         return onNotes();
     if (command == "list_devices")
         return onListDevices();
@@ -2143,6 +2236,20 @@ cydaw::base::Value Commands::onOpenProject()
 
 cydaw::base::Value Commands::onSaveProject()
 {
+    if (command_ == "save_project_copy") {
+        const auto file = fileFor(text("path"));
+        if (!file.hasFileExtension("cydaw") || file.exists() || !file.getParentDirectory().isDirectory())
+            return fail("Choose a new .cydaw file in an existing folder");
+        const auto document = app::withFactoryModelReferences(project_io::buildDocument(studio_, file, true));
+        base::TemporaryFile staged(file);
+        if (const auto saved = app::ProjectRecovery::writeDocumentAtomically(staged.getFile(), document); saved.failed())
+            return fail(saved.getErrorMessage());
+        if (!staged.getFile().moveToNewFile(file))
+            return fail("Could not publish a new project copy");
+        auto result = object();
+        set(result, "path", file.getFullPathName());
+        return ok(result);
+    }
     auto file = has("path") ? fileFor(text("path")) : studio_.projectFile();
     if (file == cydaw::base::File {})
         return fail("the project has no file yet; give a path");
@@ -2686,6 +2793,80 @@ cydaw::base::Value expressionVar(const std::vector<Engine::NoteExpressionPoint>&
 
 } // namespace
 
+// Validate the full batch before allocating engine IDs or changing the track.
+base::Value appendScore(Studio& studio, std::uint64_t trackId, const base::Value& input)
+{
+    const auto* list = input.getArray();
+    if (!list || list->isEmpty() || list->size() > 512)
+        return fail("Provide 1 to 512 clips per track");
+    const auto between = [](const base::Value& v, double low, double high) {
+        return numeric(v) && static_cast<double>(v) >= low && static_cast<double>(v) <= high;
+    };
+    std::vector<Engine::MidiClip> clips;
+    int total = 0;
+    for (const auto& item : *list) {
+        const auto location = "clips[" + base::Text(static_cast<int>(clips.size())) + "]";
+        auto& clip = clips.emplace_back();
+        clip.name = item["name"].toString().trim();
+        if (!item["name"].isString() || clip.name.isEmpty() || clip.name.length() > 120
+            || !between(item["startBeats"], 0, 100000) || !between(item["lengthBeats"], 0.25, 10000))
+            return fail(location + " requires a name, startBeats and lengthBeats");
+        clip.startBeats = static_cast<double>(item["startBeats"]);
+        clip.lengthBeats = static_cast<double>(item["lengthBeats"]);
+        const auto* notes = item["notes"].getArray();
+        if (!notes || notes->size() > 16384 - total)
+            return fail(location + ".notes must be an array, up to 16384 notes per batch");
+        total += notes->size();
+        for (const auto& spec : *notes) {
+            const auto where = location + ".notes[" + base::Text(static_cast<int>(clip.notes.size())) + "]";
+            auto& note = clip.notes.emplace_back();
+            if (!between(spec["note"], 0, 127) || std::floor(double(spec["note"])) != double(spec["note"])
+                || !between(spec["start"], 0, clip.lengthBeats)
+                || !between(spec["length"], 0.03125, clip.lengthBeats)
+                || !between(spec["velocity"], 0.01, 1) || !between(spec.getProperty("chance", 1.0), 0, 1))
+                return fail(where + " requires note 0..127, start, length >= 1/32 beat and velocity 0.01..1");
+            note.noteNumber = static_cast<int>(spec["note"]);
+            note.startBeats = static_cast<double>(spec["start"]);
+            note.durationBeats = static_cast<double>(spec["length"]);
+            if (note.startBeats + note.durationBeats > clip.lengthBeats + 1.e-9)
+                return fail(where + " ends outside its clip");
+            note.velocity = static_cast<float>(double(spec["velocity"]));
+            note.chance = static_cast<float>(numberOf(spec, "chance", 1));
+            using Curve = Engine::NoteCurve;
+            for (const auto& [key, curve] : { std::pair{"pitch", Curve::pitch}, std::pair{"gain", Curve::gain},
+                    std::pair{"timbre", Curve::timbre}, std::pair{"pressure", Curve::pressure}, std::pair{"pan", Curve::pan} }) {
+                if (!spec.hasProperty(key))
+                    continue;
+                const auto* points = spec[key].getArray();
+                if (!points)
+                    return fail(where + "." + key + " requires an array of points");
+                const auto [low, high] = Engine::noteCurveRange(curve);
+                double previous = 0;
+                for (const auto& point : *points) {
+                    const auto* values = point.getArray();
+                    if (!values || (values->size() != 2 && values->size() != 3)
+                        || !between((*values)[0], previous, 1) || !between((*values)[1], low, high)
+                        || (values->size() == 3 && !between((*values)[2], -1, 1)))
+                        return fail(where + "." + key + " requires ordered [position, value, optional bend] within range");
+                    previous = static_cast<double>((*values)[0]);
+                }
+                Engine::noteCurveOf(note, curve) = expressionFrom(spec[key]);
+            }
+        }
+    }
+    const auto ids = studio.engine().appendMidiClips(trackId, std::move(clips));
+    if (ids.empty())
+        return fail("Cannot add clips to this track while recording or after removal");
+    studio.markDirty();
+    base::Array<base::Value> added;
+    for (const auto id : ids)
+        added.add(idOf(id));
+    auto result = object();
+    set(result, "clipIds", added);
+    set(result, "notesAdded", total);
+    return ok(result);
+}
+
 cydaw::base::Value Commands::onNotes()
 {
     std::optional<RemoteTrack> track;
@@ -2693,14 +2874,23 @@ cydaw::base::Value Commands::onNotes()
         return error;
     if (!track->midi)
         return fail("\"" + text("track") + "\" is an audio track; notes go on MIDI tracks");
+    if (command_ == "add_midi_clips")
+        return appendScore(studio_, track->id, request_["clips"]);
     const auto clipName = text("clip").trim();
+    const auto clipIdText = text("clipId").trim();
+    if (request_.hasProperty("clipId") && (clipIdText.isEmpty() || clipName.isNotEmpty()))
+        return fail("Use either a nonempty clipId or a clip name");
+    const auto matchesClip = [&](const auto& clip) {
+        return (clipIdText.isEmpty() || idOf(clip.id).toString() == clipIdText)
+            && (clipName.isEmpty() || clip.name.equalsIgnoreCase(clipName));
+    };
     if (command_ == "list_notes") {
         const auto info = midiInfo(track->id);
         if (!info)
             return fail("the track is gone");
         cydaw::base::Array<cydaw::base::Value> clips;
         for (const auto& clip : info->clips) {
-            if (clipName.isNotEmpty() && !clip.name.equalsIgnoreCase(clipName))
+            if (!matchesClip(clip))
                 continue;
             cydaw::base::Array<cydaw::base::Value> entries;
             for (const auto& note : clip.notes) {
@@ -2749,11 +2939,15 @@ cydaw::base::Value Commands::onNotes()
         if (!info)
             return fail("the track is gone");
         auto cleared = 0;
+        bool matched = false;
         for (const auto& clip : info->clips)
-            if (clipName.isEmpty() || clip.name.equalsIgnoreCase(clipName)) {
+            if (matchesClip(clip)) {
+                matched = true;
                 cleared += static_cast<int>(clip.notes.size());
                 engine_.clearMidiNotes(track->id, clip.id);
             }
+        if (!matched && clipIdText.isNotEmpty())
+            return fail("Unknown clipId on this track. Use list_notes to find the current clip");
         studio_.markDirty();
         auto result = object();
         set(result, "cleared", cleared);
@@ -2767,6 +2961,12 @@ cydaw::base::Value Commands::onNotes()
     if (!info)
         return fail("the track is gone");
     auto clip = midiClipNamed(*info, clipName);
+    if (clipIdText.isNotEmpty()) {
+        const auto found = std::find_if(info->clips.begin(), info->clips.end(), matchesClip);
+        if (found == info->clips.end())
+            return fail("Unknown clipId on this track. Use list_notes to find the current clip");
+        clip = *found;
+    }
     if (!clip) {
         auto lastEnd = 0.0;
         for (const auto& note : *list)
@@ -3174,6 +3374,7 @@ cydaw::base::Value Commands::onSampler()
         ui_.selectTrack(track);
         auto result = object();
         set(result, "track", studio_.trackName(track));
+        set(result, "trackId", std::to_string(studio_.routingKey(track)));
         const auto card = studio_.samplerCardOf(track);
         set(result, "nodeId", static_cast<std::int64_t>(card));
         if (const auto* slot = studio_.graphFor(track))
@@ -6146,6 +6347,17 @@ cydaw::base::Value Commands::onAutomation()
     std::optional<RemoteTrack> track;
     if (auto error = trackOrFail(track, true); !error.isVoid())
         return error;
+    if (command_ == "add_automation") {
+        const auto* points = request_["points"].getArray();
+        if (!points || points->isEmpty())
+            return fail("Supply at least one automation point before replacing a lane");
+        if (has("plugin") && (track->midi || has("key") || !has("parameter")))
+            return fail("Use plugin and parameter on an audio track, or key for a device");
+        const auto* field = has("key") || has("plugin") ? "value" : "valueDb";
+        for (const auto& point : *points)
+            if (!numeric(point["time"]) || double(point["time"]) < 0 || !numeric(point[field]))
+                return fail(base::Text("Each automation point requires time in seconds and ") + field);
+    }
     // A plugin parameter as the target, on an audio track: "plugin" (its
     // index) and "parameter" (index or name).
     std::optional<std::pair<std::size_t, std::uint32_t>> pluginTarget;

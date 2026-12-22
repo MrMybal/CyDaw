@@ -67,7 +67,82 @@ EXPRESSION_GAIN = {"type": "array",
                                    "[[0,-9],[0.6,0],[1,-3]]."),
                    "items": {"type": "array", "items": {"type": "number"}}}
 
+RENDER_TIME = {"type": "number", "minimum": 0, "maximum": 86400,
+               "description": "Absolute seconds from the start of the arrangement."}
+RENDER_RANGE = {"type": "object", "additionalProperties": False,
+                "properties": {"from": RENDER_TIME, "to": RENDER_TIME}, "required": ["from", "to"]}
+JOB_ID = {"type": "string", "minLength": 1, "maxLength": 64,
+          "description": "Opaque jobId returned by render_arrangement on this running instance."}
+SCORE_NOTE = {
+    "type": "object", "additionalProperties": False,
+    "properties": {
+        "note": {"type": "integer", "minimum": 0, "maximum": 127},
+        "start": {"type": "number", "minimum": 0, "description": "Beat offset inside this clip."},
+        "length": {"type": "number", "minimum": 0.03125, "description": "Duration in beats. End inside the clip."},
+        "velocity": {"type": "number", "minimum": 0.01, "maximum": 1},
+        "pitch": EXPRESSION_PITCH, "gain": EXPRESSION_GAIN, "timbre": EXPRESSION_UNIT,
+        "pressure": EXPRESSION_UNIT, "pan": EXPRESSION_UNIT,
+        "chance": dict(NOTE_CHANCE, minimum=0, maximum=1)},
+    "required": ["note", "start", "length", "velocity"]}
+SCORE_CLIP = {
+    "type": "object", "additionalProperties": False,
+    "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 120},
+        "startBeats": {"type": "number", "minimum": 0, "maximum": 100000,
+                       "description": "Absolute beat in the arrangement, counting from zero."},
+        "lengthBeats": {"type": "number", "minimum": 0.25, "maximum": 10000},
+        "notes": {"type": "array", "maxItems": 16384, "items": SCORE_NOTE}},
+    "required": ["name", "startBeats", "lengthBeats", "notes"]}
+
 TOOLS = [
+    {
+        "name": "save_project_copy",
+        "description": ("Save the current arrangement to a new .cydaw project without switching the active project "
+                        "or clearing unsaved edits. Media remain references. Keep the referenced files and banks available."),
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string", "minLength": 1, "description": "New absolute .cydaw path inside an existing allowed folder."}},
+            "required": ["path"]},
+    },
+    {
+        "name": "render_arrangement",
+        "description": ("Export or preview the current arrangement offline as 48 kHz 24-bit WAV. "
+                        "Submit once, keep jobId and poll render_status until completed, failed or cancelled. "
+                        "Default is the stereo master. Use track for a single stem. "
+                        "Use from/to OR ranges in seconds. Earlier audio is processed to preserve effect tails."),
+        "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string", "minLength": 1, "description": "New absolute .wav path in the allowed folder. For stems use an existing directory."},
+            "from": dict(RENDER_TIME, description="Inclusive start in seconds, default 0."),
+            "to": dict(RENDER_TIME, description="Exclusive end in seconds, default arrangement length. Include any desired tail."),
+            "ranges": {"type": "array", "minItems": 1, "maxItems": 64, "items": RENDER_RANGE,
+                       "description": "Join ordered non-overlapping excerpts into one WAV per output, without gaps. Omit from/to at the top level."},
+            "sourceJobId": dict(JOB_ID, description="Fast preview with ranges only. Extract the exact audio from an unchanged completed stereo master rendered from 0. Ignores subsequent edits. Omit to render the current session."),
+            "stems": {"type": "boolean", "description": "Write separate track WAVs into path, default false."},
+            "track": dict(TRACK, description="Optional MIDI or audio track for an isolated output. Omit for the master mix."),
+            "analyze": {"type": "boolean", "description": "Measure the resulting stereo master (up to 600 s) in integrated LUFS, estimated 4x true peak dBTP and L/R correlation."}}},
+    },
+    {
+        "name": "render_status",
+        "description": ("Check an offline WAV export by jobId, or recover the latest job by exact path after a lost reply. "
+                        "Progress is 0..1. Only completed confirms verified files. On failed read error. "
+                        "The same instance keeps 32 jobs across reconnects. Never resubmit just because a client timed out."),
+        "inputSchema": {"type": "object", "properties": {"jobId": JOB_ID, "path": {"type": "string", "minLength": 1}}},
+    },
+    {
+        "name": "cancel_render",
+        "description": ("Request cancellation of a queued or running offline render. Poll render_status for cancelled. "
+                        "Publication has already started in publishing and cannot be cancelled."),
+        "inputSchema": {"type": "object", "properties": {"jobId": JOB_ID}, "required": ["jobId"]},
+    },
+    {
+        "name": "add_midi_clips",
+        "description": ("Append a batch of 1..512 MIDI clips and up to 16384 notes to one MIDI track. "
+                        "One beat is a quarter note. Clip starts are absolute, note starts are clip-relative. "
+                        "Invalid input rejects the whole batch. Returns clipIds in order and notesAdded. "
+                        "Use list_notes to verify before retrying. Previous calls remain applied."),
+        "inputSchema": {"type": "object", "properties": {"track": TRACK,
+            "clips": {"type": "array", "minItems": 1, "maxItems": 512, "items": SCORE_CLIP}},
+            "required": ["track", "clips"]},
+    },
     {
         "name": "status",
         "description": ("L'etat du DAW : projet, tempo, transport, boucle, vue, "
@@ -969,13 +1044,13 @@ TOOLS = [
     },
     {
         "name": "add_notes",
-        "description": ("Ajoute des notes MIDI a une piste (dans son premier "
-                        "clip, ou un nouveau clip). start et length en temps "
-                        "(noire = 1), velocity 0..1. pitch et gain : la courbe "
-                        "dessinee sur la note (expression par note, comme Bitwig)."),
+        "description": ("Append MIDI notes. Prefer clipId to target one existing clip. A missing clip name creates a clip at beat 0. "
+                        "Without either selector the first clip is used or created. start is clip-relative, length in beats, "
+                        "velocity 0.01..1. Check added and notesInClip. Use add_midi_clips for validated bulk creation."),
         "inputSchema": {"type": "object",
                         "properties": {
                             "track": TRACK,
+                            "clipId": {"type": "string", "minLength": 1, "description": "Exact clip ID, mutually exclusive with clip."},
                             "clip": {"type": "string",
                                      "description": "Nom du clip vise ou a creer."},
                             "lengthBeats": {"type": "number",
@@ -998,16 +1073,16 @@ TOOLS = [
     },
     {
         "name": "list_notes",
-        "description": "Les notes d'une piste MIDI, clip par clip.",
+        "description": "Read MIDI clips, their IDs, absolute startBeats and lengthBeats, local note start/length, velocities and expression curves. Filter by clipId or clip name.",
         "inputSchema": {"type": "object",
-                        "properties": {"track": TRACK},
+                        "properties": {"track": TRACK, "clipId": {"type": "string", "minLength": 1}, "clip": {"type": "string"}},
                         "required": ["track"]},
     },
     {
         "name": "clear_notes",
-        "description": "Retire toutes les notes d'une piste MIDI (ou d'un clip).",
+        "description": "Clear notes from one clipId or all clips matching a name. Omitting both selectors clears the entire MIDI track.",
         "inputSchema": {"type": "object",
-                        "properties": {"track": TRACK, "clip": {"type": "string"}},
+                        "properties": {"track": TRACK, "clip": {"type": "string"}, "clipId": {"type": "string", "minLength": 1}},
                         "required": ["track"]},
     },
     {
@@ -1038,7 +1113,7 @@ TOOLS = [
     },
     {
         "name": "set_parameter",
-        "description": "Regle un parametre publie d'une piste par sa cle.",
+        "description": "Set a published device parameter. Read list_parameters first for the exact key, minimum, maximum and unit. Use add_automation for changes over time.",
         "inputSchema": {"type": "object",
                         "properties": {"track": TRACK,
                                        "key": {"type": "string"},
@@ -2306,10 +2381,14 @@ def launch_daw(wait_seconds=20.0):
 def call_tool(name, arguments):
     if name == "launch":
         return launch_daw()
-    if not daw_alive():
+    # Only the original instance can look up a job. Avoid an extra ping and
+    # never start an empty session when a client reconnects to check a render.
+    if name not in ("render_status", "cancel_render") and not daw_alive():
         launch_daw()
     command = dict(arguments or {})
     command["cmd"] = name
+    if name == "render_arrangement":
+        command["async"] = True
     wait_for_export = name == "export_mix" and command.pop("wait", True)
     # A command that waits (a download, samples decoding) answers after it.
     timeout = 60.0
@@ -2409,15 +2488,16 @@ def handle(message):
         if params.get("name") != "compose":
             raise KeyError("prompt inconnu : " + str(params.get("name")))
         brief = (params.get("arguments") or {}).get("brief", "")
-        text = ("Tu pilotes CyDAW par ses outils MCP. Objectif : " + brief +
-                "\n\nDemarche : 1) status, ou new_project / load_template ; "
-                "2) list_devices pour choisir les instruments (prereglages "
-                "instrument sur des pistes MIDI) ; 3) add_midi_track puis "
-                "insert_device et add_notes, en temps (noire = 1) ; 4) "
-                "list_parameters et set_parameter pour le son, modulate pour "
-                "le mouvement ; 5) set_track pour le mixage, set_loop et "
-                "set_tempo ; 6) snapshot pour verifier, save_project, puis "
-                "export_mix. Verifie chaque etape avec status ou list_notes.")
+        text = ("Tu pilotes CyDaw par ses outils MCP. " + brief +
+                "\n\nLis status et préserve le travail ouvert. Vérifie les outils disponibles. "
+                "Choisis le tempo et les instruments avant de créer les pistes. "
+                "Utilise add_midi_clips par piste, en temps depuis le début pour les clips "
+                "et depuis le début du clip pour les notes (une noire vaut 1). Vérifie avec list_notes. "
+                "Lis list_parameters avant de régler le son ou son automation en secondes. "
+                "Sauvegarde avec save_project_copy vers un nouveau fichier. "
+                "Préécoute les passages avec ranges, puis rends le master avec render_arrangement. "
+                "Pour chaque rendu, garde le jobId et interroge render_status jusqu’à completed, "
+                "failed ou cancelled. Après une coupure, retrouve le rendu par son chemin avant toute relance.")
         return {"description": "Session de composition CyDAW",
                 "messages": [{"role": "user",
                               "content": {"type": "text", "text": text}}]}

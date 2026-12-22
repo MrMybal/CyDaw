@@ -194,6 +194,19 @@ bool File::moveFileTo(const File &to) const {
   return !e;
 #endif
 }
+bool File::moveToNewFile(const File &to) const {
+#if defined(_WIN32)
+  return MoveFileExW(path_.c_str(), to.path_.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+#else
+  // Atomic no-replace publication on the same filesystem.
+  std::error_code error;
+  std::filesystem::create_hard_link(path_, to.path_, error);
+  if (error)
+    return false;
+  std::filesystem::remove(path_, error);
+  return true;
+#endif
+}
 bool File::copyFileTo(const File &to) const {
   std::error_code e;
   std::filesystem::copy_file(

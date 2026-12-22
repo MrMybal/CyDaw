@@ -120,11 +120,13 @@ cydaw::base::Text RemoteControlServer::respond(const cydaw::base::Text& line) co
         cydaw::base::WaitableEvent done;
         // Given up on (too late, or CyDAW closing): not run when its turn
         // comes, so a client trying again does not have it done twice.
-        std::atomic<bool> abandoned { false };
+        enum State { queued, running, abandoned };
+        std::atomic<State> state { queued };
     };
     auto pending = std::make_shared<Pending>();
     cydaw::base::EventLoop::post([pending, request, handler = handler_] {
-        if (pending->abandoned.load())
+        auto expected = Pending::queued;
+        if (!pending->state.compare_exchange_strong(expected, Pending::running))
             return;
         pending->response = handler(request);
         pending->done.signal();
@@ -134,7 +136,15 @@ cydaw::base::Text RemoteControlServer::respond(const cydaw::base::Text& line) co
     for (auto waited = 0; waited < 30'000 && !answered && !threadShouldExit(); waited += 100)
         answered = pending->done.wait(100);
     if (!answered) {
-        pending->abandoned.store(true);
+        auto expected = Pending::queued;
+        // A legacy synchronous export may legitimately take minutes. Keep
+        // the queue timeout, but never declare a started export abandoned.
+        if (!pending->state.compare_exchange_strong(expected, Pending::abandoned)
+            && request["cmd"].toString() == "render_arrangement")
+            while (!answered && !threadShouldExit())
+                answered = pending->done.wait(100);
+    }
+    if (!answered) {
         return failure(threadShouldExit() ? "the application is closing" : "the application did not answer within 30 s");
     }
     if (auto* object = pending->response.getDynamicObject();

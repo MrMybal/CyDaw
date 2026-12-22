@@ -6,11 +6,14 @@ import runpy
 
 
 READ = ("get_track_graph", "describe_node", "describe_node_type", "list_devices",
-        "list_parameters", "list_my_devices", "voice_live", "instrument_choices")
+        "list_parameters", "list_my_devices", "voice_live", "instrument_choices",
+        "render_status", "list_notes", "list_automation", "sampler_status")
 EDIT = ("add_node", "connect", "disconnect", "set_node", "set_node_parameter",
         "expose_parameter", "add_comment", "remove_comment", "insert_device",
         "remove_device", "move_device", "create_device", "insert_my_device",
-        "modulate", "remove_modulation", "device_window", "value_list", "sidechain", "cab_impulse")
+        "modulate", "remove_modulation", "device_window", "value_list", "sidechain", "cab_impulse",
+        "render_arrangement", "cancel_render", "add_midi_clips", "add_notes", "add_automation", "set_parameter",
+        "save_project_copy", "new_sampler")
 
 FOUNDRY = ("status open new close import add_track remove_track track clip select cursor edit process "
            "undo redo save save_session export play stop marker stats send_to_studio midi_clip notes "
@@ -54,6 +57,13 @@ def fields(kind, names):
 
 
 def extend(name, props):
+    if name == "new_sampler":
+        props["files"] = {"type": "array", "minItems": 1, "maxItems": 64,
+                          "items": {"type": "string", "minLength": 1},
+                          "description": "Absolute WAV, AIFF or FLAC paths inside the allowed media folder."}
+    if name == "sampler_status":
+        props["wait"] = {"type": "number", "minimum": 0, "maximum": 2,
+                         "description": "Optional maximum seconds to wait for decoding. Prefer polling."}
     if name in ("foundry", "cinema"):
         props.update(fields("number", "pan fadeIn fadeOut length offset"))
         props.update(fields("boolean", "delete mute solo"))
@@ -97,7 +107,26 @@ def extend(name, props):
 
 def output_schema(name):
     props = {}
-    if name in ("cinema", "foundry"):
+    if name in ("render_arrangement", "render_status", "cancel_render"):
+        props = {**fields("string", "jobId sourceJobId path format error"), **fields("boolean", "stems"),
+                 **fields("number", "progress durationSeconds integratedLufs truePeakDbtp stereoCorrelation"),
+                 **fields("integer", "frames sampleRate bitsPerSample"),
+                 "state": {"type": "string", "enum": ["queued", "running", "cancelling", "publishing", "completed", "cancelled", "failed"]},
+                 "ranges": {"type": "array", "items": {"type": "object", "properties": fields("number", "from to")}},
+                 "files": {"type": "array", "items": {"type": "object", "properties": {**fields("string", "path"), **fields("integer", "channels")}}}}
+    elif name == "save_project_copy":
+        props = fields("string", "path")
+    elif name == "new_sampler":
+        props = {**fields("string", "track trackId description"), **fields("integer", "nodeId")}
+    elif name == "sampler_status":
+        props = {**fields("integer", "zones ready failed deferred missingFiles"), **fields("boolean", "playable")}
+    elif name == "add_midi_clips":
+        props = {"clipIds": {"type": "array", "items": {"type": "string"}}, **fields("integer", "notesAdded")}
+    elif name == "add_notes":
+        props = {**fields("string", "clip clipId"), **fields("integer", "added notesInClip")}
+    elif name == "list_notes":
+        props = {"track": {"type": "string"}, "clips": {"type": "array", "items": {"type": "object"}}}
+    elif name in ("cinema", "foundry"):
         props = {**fields("integer", "current"), **fields("number", "position"),
                  **fields("boolean", "playing"), "tabs": {"type": "array", "items": {"type": "object"}}}
     elif name in ("dj", "workshop", "get_track_graph"):
@@ -134,6 +163,29 @@ def catalogue(legacy):
             "readOnly": name in READ, "reads": READ_ARGS.get(name, {}),
             "defaultAction": DEFAULT_ACTION.get(name, ""),
         }
+        if name == "new_sampler":
+            result[name]["description"] = (
+                "Resample a completed WAV or map local audio to a new MIDI sampler track. "
+                "Use pitch names like C4.wav for root keys. Keep source files available. "
+                "Check sampler_status and list_parameters before enabling granular playback with sampler.grains.")
+        if name == "sampler_status":
+            result[name]["description"] = (
+                "Check decoded sampler zones before rendering. Inspect ready, failed and missingFiles. "
+                "Deferred zones load on demand. Check failures even when playable is true.")
+        if name == "list_parameters":
+            result[name]["description"] = (
+                "Read published keys, values, units and bounds from this track before set_parameter or add_automation. "
+                "Use the full returned key including the node ID. Sampler grainPosition uses 0..1, grainSize uses ms.")
+        if name == "add_automation":
+            result[name]["description"] = (
+                "Add automation to one lane. Use absolute time in seconds. Track gain points require valueDb. "
+                "Device points require the published key from list_parameters and value in its units. "
+                "For a hosted audio plug-in use plugin, parameter and normalized value. "
+                "Read list_automation before using clear=true to replace the entire lane.")
+        if name == "list_automation":
+            result[name]["description"] = (
+                "Read the gain lane or pass a published parameter key for device automation. "
+                "The list contains points with absolute time in seconds and valueDb or value.")
         if name == "workshop":
             result[name]["description"] += (
                 " Programs: action programs with op list, add, load, remove or rename. "

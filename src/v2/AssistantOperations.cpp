@@ -83,9 +83,12 @@ std::string assistantToolName(const std::string& name)
         return name + ".control";
     const auto category = [&]() -> const char* {
         if (name == "list_factory_effects") return "catalog";
+        if (name == "save_project_copy" || name == "set_master_gain") return "session";
         if (name == "session_status" || name == "set_tempo" || name == "transport" || name == "set_loop" || name == "app_mode") return "session";
         if (name == "undo" || name == "redo") return "history";
-        if (name == "add_midi_clip") return "clips";
+        if (name == "render_arrangement" || name == "render_status" || name == "cancel_render") return "render";
+        if (name == "add_midi_clip" || name == "add_midi_clips" || name == "add_notes" || name == "list_notes") return "clips";
+        if (name == "list_automation" || name == "add_automation") return "automation";
         if (name == "list_tracks" || name == "add_midi_track" || name == "add_bus_track" || name == "set_track_mix") return "tracks";
         if (name == "routing" || name == "sidechain") return "routing";
         if (name == "modulator" || name == "modulate" || name == "remove_modulation" || name == "track_modulation") return "modulation";
@@ -158,21 +161,25 @@ std::shared_ptr<cymcp::Registry> makeAssistantRegistry(AssistantDispatch dispatc
         object(effects), pageOf("effects", object({{"key", type("string")}, {"name", type("string")},
             {"category", type("string")}, {"midi", type("boolean")}, {"modulator", type("boolean")}},
             {"key", "name", "category", "midi", "modulator"})), true, true);
-    add("session_status", "Read the active project name, transport, tempo, loop and unsaved state. Use list_tracks to browse its tracks.",
+    add("session_status", "Read the active project, tempo in BPM, position and lengthSeconds, loop and unsaved state. Wait for opening=false before editing. Then use tracks.list_tracks.",
         object(), object({{"project", type("string")}, {"dirty", type("boolean")}, {"opening", type("boolean")},
             {"tempo", type("number")}, {"playing", type("boolean")}, {"position", type("number")},
-            {"tracks", type("integer")}, {"loopEnabled", type("boolean")}},
+            {"tracks", type("integer")}, {"loopEnabled", type("boolean")}, {"lengthSeconds", type("number")},
+            {"masterGainDb", type("number")}, {"masterMuted", type("boolean")}},
             {"project", "dirty", "opening", "tempo", "playing", "position", "tracks", "loopEnabled"}));
-    add("list_tracks", "List arrangement tracks in their current order and read their mixer settings. Use the returned trackId with editing tools.",
+    add("list_tracks", "List tracks and mixer settings. Page via nextOffset. Pass trackId as a string to trackId fields, or use track='track-id:<trackId>' in graph, note, automation and render tools. Legacy track indices can differ.",
         object(pageProperties), pageOf("tracks", object({{"index", type("integer")}, {"trackId", trackIdField}, {"name", type("string")},
             {"kind", choices({"audio", "midi", "bus"})}, {"gainDb", type("number")}, {"pan", type("number")},
             {"muted", type("boolean")}, {"solo", type("boolean")}},
             {"index", "trackId", "name", "kind", "gainDb", "pan", "muted", "solo"})));
-    add("set_tempo", "Set the session tempo and optionally its meter. This changes the unsaved project.",
+    add("set_tempo", "Set the session tempo in BPM and optionally its meter. MIDI clips use quarter-note beats, while automation, transport and renders use seconds.",
         object({{"bpm", number("number", 20, 300)}, {"numerator", number("integer", 1, 32)},
                 {"denominator", {{"type", "integer"}, {"enum", {1, 2, 4, 8, 16, 32}}}}}, {"bpm"}),
         object({{"tempo", type("number")}, {"numerator", type("integer")}, {"denominator", type("integer")}},
                {"tempo", "numerator", "denominator"}), false);
+    add("set_master_gain", "Set the project master fader in dB and optionally mute it. Affects playback and offline masters. Check session_status first. This does not control the computer volume.",
+        object({{"gainDb", number("number", -60, 12)}, {"muted", type("boolean")}}, {"gainDb"}),
+        object({{"masterGainDb", type("number")}, {"masterMuted", type("boolean")}}, {"masterGainDb", "masterMuted"}), false);
     add("transport", "Play, stop, rewind or seek in the active session. Position is in seconds. Transport control is unavailable during recording.",
         object({{"action", choices({"play", "stop", "rewind", "seek"})}, {"position", timeField}}, {"action"}),
         object({{"playing", type("boolean")}, {"position", type("number")}}, {"playing", "position"}), false);
@@ -180,8 +187,9 @@ std::shared_ptr<cymcp::Registry> makeAssistantRegistry(AssistantDispatch dispatc
         object({{"start", timeField}, {"end", timeField}, {"enabled", type("boolean")}}, {"start", "end", "enabled"}),
         object({{"start", type("number")}, {"end", type("number")}, {"enabled", type("boolean")}},
                {"start", "end", "enabled"}), false);
-    add("add_midi_track", "Add an empty MIDI track or a track with the specified factory instrument. Changes stay in the open project until the user saves.",
-        object({{"name", nameField}, {"instrument", choices({"prism-instrument", "ambre-instrument", "kick-instrument"})}}, {"name"}),
+    add("add_midi_track", "Create a MIDI track. Supply an instrument for audible notes. Use the returned trackId with clips.add_midi_clip or track='track-id:<trackId>' with clips.add_midi_clips. Save separately.",
+        object({{"name", nameField}, {"instrument", choices({"prism-instrument", "ambre-instrument", "kick-instrument",
+            "quartz-instrument", "nebuleuse-instrument", "jade-instrument", "batterie-instrument"})}}, {"name"}),
         object({{"trackId", trackIdField}, {"name", type("string")}}, {"trackId", "name"}), false);
     add("add_bus_track", "Create a named bus in the open project for effects and routing.", object({{"name", nameField}}, {"name"}),
         object({{"trackId", trackIdField}, {"name", type("string")}}, {"trackId", "name"}), false);
@@ -190,7 +198,7 @@ std::shared_ptr<cymcp::Registry> makeAssistantRegistry(AssistantDispatch dispatc
                 {"muted", type("boolean")}, {"solo", type("boolean")}}, {"trackId"}),
         object({{"gainDb", type("number")}, {"pan", type("number")}, {"muted", type("boolean")}, {"solo", type("boolean")}},
                {"gainDb", "pan", "muted", "solo"}), false);
-    add("add_midi_clip", "Create an empty MIDI clip on an existing MIDI track in the arrangement. Coordinates are in beats.",
+    add("add_midi_clip", "Create one empty MIDI clip. startBeats is absolute in the arrangement (quarter note = 1). Pass the returned clipId to clips.add_notes. Use clips.add_midi_clips for a score with notes.",
         object({{"trackId", trackIdField}, {"name", nameField}, {"startBeats", number("number", 0, 100000)},
                 {"lengthBeats", number("number", 0.25, 10000)}}, {"trackId", "name", "startBeats", "lengthBeats"}),
         object({{"clipId", type("string")}}, {"clipId"}), false);

@@ -47,6 +47,8 @@
 
 namespace cydaw::app {
 
+struct ArrangementRender;
+
 // The points the audio thread reads: their shape (engine::CurveShape), its
 // bend and its handles (engine/AutomationCurve.h).
 struct GainAutomationPoint {
@@ -1629,6 +1631,8 @@ public:
     [[nodiscard]] bool removeMidiTrack(std::uint64_t trackId);
     void clearMidiTracks();
     [[nodiscard]] std::vector<MidiTrackInfo> midiTracks() const;
+    // Append a validated score in one publication. IDs follow input order.
+    [[nodiscard]] std::vector<std::uint64_t> appendMidiClips(std::uint64_t trackId, std::vector<MidiClip> clips);
     // `launcherScene`: the launcher's slot it goes in, -1 for the
     // arrangement (then at `startBeats`).
     [[nodiscard]] std::uint64_t addMidiClip(std::uint64_t trackId,
@@ -2205,7 +2209,7 @@ public:
         cydaw::base::File file;
     };
     void prepareOfflineSession();
-    [[nodiscard]] cydaw::base::Result renderOfflineWaves(const std::vector<OfflineTarget>& targets, double from, double to);
+    [[nodiscard]] cydaw::base::Result renderOfflineWaves(const std::vector<OfflineTarget>& targets, ArrangementRender& render);
     // Every track's outputs at once: into the master, or into other tracks
     // (their sound joins the destination's own, before its devices). Fails,
     // changing nothing, on a loop.

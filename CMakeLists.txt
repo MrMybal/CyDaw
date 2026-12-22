@@ -644,6 +644,9 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                         --probe "$<TARGET_FILE:cydaw_assistant_mcp_probe>")
                     set_tests_properties(cydaw2_assistant PROPERTIES TIMEOUT 150)
                     set_tests_properties(cydaw2_assistant PROPERTIES ENVIRONMENT "CYDAW_MCP_CODE_MODE=0")
+                    add_test(NAME cydaw2_agent_production COMMAND "${Python3_EXECUTABLE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_agent_production.py" --exe "$<TARGET_FILE:CyDAW2>")
+                    set_tests_properties(cydaw2_agent_production PROPERTIES TIMEOUT 100)
                     if(CYMCP_BUILD_CODE_MODE)
                         add_test(NAME cydaw2_assistant_code_mode COMMAND "${Python3_EXECUTABLE}"
                             "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_assistant_check.py"

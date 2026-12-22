@@ -413,6 +413,7 @@ public:
   bool deleteFile() const;
   bool deleteRecursively(bool followSymlinks = false) const;
   bool moveFileTo(const File &) const;
+  bool moveToNewFile(const File &) const;
   bool copyFileTo(const File &) const;
   bool copyDirectoryTo(const File &) const;
   bool replaceWithText(const Text &, bool unicode = false, bool header = false,

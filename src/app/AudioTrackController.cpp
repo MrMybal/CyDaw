@@ -24,12 +24,14 @@
 #include <cydaw/engine/PolyVoice.h>
 #include <cydaw/engine/BuiltinProcessors.h>
 #include <cydaw/engine/ChannelLayout.h>
+#include <cydaw/engine/Loudness.h>
 #include <cydaw/engine/NativeDspCompiler.h>
 
 #include <algorithm>
 #include <bitset>
 #include <cmath>
 #include <limits>
+#include <numbers>
 #include <thread>
 #include <unordered_set>
 
@@ -13185,6 +13187,26 @@ std::vector<AudioTrackController::MidiTrackInfo> AudioTrackController::midiTrack
     return result;
 }
 
+std::vector<std::uint64_t> AudioTrackController::appendMidiClips(const std::uint64_t trackId,
+                                                               std::vector<MidiClip> clips)
+{
+    auto* track = findMidiTrack(trackId);
+    if (!track || clips.empty() || isMidiRecording())
+        return {};
+    std::vector<std::uint64_t> ids;
+    ids.reserve(clips.size());
+    track->clips.reserve(track->clips.size() + clips.size());
+    for (auto& clip : clips) {
+        clip.id = nextMidiClipId_++;
+        ids.push_back(clip.id);
+        for (auto& note : clip.notes)
+            note.id = nextMidiNoteId_++;
+        track->clips.push_back(std::move(clip));
+    }
+    publishMidiSequence(*track);
+    return ids;
+}
+
 std::uint64_t AudioTrackController::addMidiClip(
     const std::uint64_t trackId,
     cydaw::base::Text name,
@@ -16822,25 +16844,162 @@ void AudioTrackController::prepareOfflineSession()
         masterOutput_.prepareToPlay(512, 48000.0);
 }
 
+namespace {
+// Measure the quantized stereo file, including the joins of a preview.
+// Peak is a 4x estimate using three fractional phases of a windowed sinc.
+bool analyzeMaster(audio::AudioFormatReader& reader, ArrangementRender& job)
+{
+    const auto count = static_cast<int>(reader.lengthInSamples);
+    constexpr int radius = 12;
+    audio::SampleBuffer<float> data(2, count + 2 * radius);
+    data.clear();
+    if (!reader.read(&data, radius, count, 0, true, true))
+        return false;
+    const float* channels[] = { data.getReadPointer(0) + radius, data.getReadPointer(1) + radius };
+    job.integratedLufs = engine::integratedLoudness(channels, 2, count, reader.sampleRate);
+    double kernel[3][2 * radius] {};
+    for (int phase = 0; phase < 3; ++phase) {
+        double sum = 0;
+        for (int tap = 0; tap < 2 * radius; ++tap) {
+            const auto x = std::numbers::pi * (tap - radius + 1 - (phase + 1) * 0.25);
+            sum += kernel[phase][tap] = std::sin(x) / x * (0.5 + 0.5 * std::cos(x / radius));
+        }
+        for (auto& coefficient : kernel[phase])
+            coefficient /= sum;
+    }
+    double peak = 0, ll = 0, rr = 0, lr = 0;
+    for (int i = 0; i < count; ++i) {
+        if ((i % 4096) == 0 && job.state == ArrangementRender::State::cancelling)
+            return false;
+        const double left = channels[0][i], right = channels[1][i];
+        ll += left * left;
+        rr += right * right;
+        lr += left * right;
+        for (const auto* channel : channels) {
+            peak = std::max(peak, std::abs(double(channel[i])));
+            for (const auto& phase : kernel) {
+                double interpolated = 0;
+                for (int tap = 0; tap < 2 * radius; ++tap)
+                    interpolated += phase[tap] * channel[i + tap - radius + 1];
+                peak = std::max(peak, std::abs(interpolated));
+            }
+        }
+    }
+    job.truePeakDbtp = 20 * std::log10(std::max(peak, 1.e-9));
+    job.hasCorrelation = ll > 0 && rr > 0;
+    if (job.hasCorrelation)
+        job.correlation = std::clamp(lr / std::sqrt(ll * rr), -1.0, 1.0);
+    return true;
+}
+
+struct OfflineDestination {
+    const cydaw::audio::AudioSource* source {};
+    std::unique_ptr<cydaw::base::TemporaryFile> temp;
+    std::unique_ptr<cydaw::audio::AudioFormatWriter> writer;
+    std::int64_t frames {};
+    std::size_t span {};
+
+    bool open(const base::File& destination, int channels)
+    {
+        temp = std::make_unique<cydaw::base::TemporaryFile>(destination);
+        auto stream = temp->getFile().createOutputStream();
+        std::unique_ptr<cydaw::base::OutputStream> bytes { std::move(stream) };
+        cydaw::integration::WaveFormat wav;
+        writer = wav.createWriterFor(bytes, cydaw::audio::AudioFormatWriterOptions()
+            .withNumChannels(channels).withSampleRate(ArrangementRender::rate).withBitsPerSample(24));
+        return writer != nullptr;
+    }
+};
+
+base::Result publishWaves(std::vector<OfflineDestination>& files, ArrangementRender& job)
+{
+    using Result = base::Result;
+    using State = ArrangementRender::State;
+    // Close and check every staged WAV before publishing any destination.
+    for (std::size_t i = 0; i < files.size(); ++i) {
+        if (!files[i].writer->finish())
+            return Result::fail("Could not finalize the rendered WAV");
+        files[i].writer.reset();
+        auto stream = files[i].temp->getFile().createInputStream();
+        integration::WaveFormat wav;
+        std::unique_ptr<audio::AudioFormatReader> reader(wav.createReaderFor(stream.release(), true));
+        audio::SampleBuffer<float> tail(job.outputs[i].channels, 1);
+        if (!reader || reader->lengthInSamples != job.frames || reader->sampleRate != job.rate
+            || reader->bitsPerSample != 24 || static_cast<int>(reader->numChannels) != job.outputs[i].channels
+            || !reader->read(&tail, 0, 1, job.frames - 1))
+            return Result::fail("The rendered WAV failed verification");
+        if (job.analyze && !analyzeMaster(*reader, job))
+            return Result::fail("Could not analyze the rendered WAV");
+    }
+    auto expected = State::running;
+    if (!job.state.compare_exchange_strong(expected, State::publishing))
+        return Result::fail("Render cancelled");
+    for (std::size_t i = 0; i < files.size(); ++i) {
+        const auto installed = job.exclusive
+            ? files[i].temp->getFile().moveToNewFile(job.outputs[i].file)
+            : files[i].temp->overwriteTargetFileWithTemporary();
+        if (!installed)
+            return Result::fail("Cannot install rendered WAV at " + job.outputs[i].file.getFullPathName());
+    }
+    job.modified = job.outputs.front().file.getLastModificationTime();
+    return Result::ok();
+}
+} // namespace
+
+base::Result extractPreview(ArrangementRender& job)
+{
+    using Result = base::Result;
+    if (job.source.getLastModificationTime() != job.modified)
+        return Result::fail("The source master changed or is no longer available");
+    auto stream = job.source.createInputStream();
+    integration::WaveFormat wav;
+    std::unique_ptr<audio::AudioFormatReader> reader(wav.createReaderFor(stream.release(), true));
+    if (!reader || reader->numChannels != 2 || reader->sampleRate != job.rate
+        || reader->bitsPerSample != 24 || reader->lengthInSamples != job.sourceFrames)
+        return Result::fail("The original stereo master is no longer available");
+    std::vector<OfflineDestination> files(1);
+    auto& output = files.front();
+    if (!output.open(job.destination, 2))
+        return Result::fail("Cannot create " + job.destination.getFullPathName());
+    job.outputs.push_back({ job.destination, 2 });
+    constexpr int block = 8192;
+    audio::SampleBuffer<float> samples(2, block);
+    for (const auto& range : job.ranges) {
+        const auto end = std::llround(range.to * job.rate);
+        for (auto at = std::llround(range.from * job.rate); at < end; at += block) {
+            if (job.state == ArrangementRender::State::cancelling)
+                return Result::fail("Preview cancelled");
+            const auto count = static_cast<int>(std::min<long long>(block, end - at));
+            if (!reader->read(&samples, 0, count, at)
+                || !output.writer->writeFromAudioSampleBuffer(samples, 0, count))
+                return Result::fail("Could not extract the requested audio");
+            output.frames += count;
+            job.progress = 0.99 * static_cast<double>(output.frames) / static_cast<double>(job.frames);
+        }
+    }
+    if (job.source.getLastModificationTime() != job.modified)
+        return Result::fail("The source master changed while extracting the preview");
+    return publishWaves(files, job);
+}
+
 cydaw::base::Result AudioTrackController::renderOfflineWaves(const std::vector<OfflineTarget>& targets,
-                                                            const double from, const double to)
+                                                            ArrangementRender& job)
 {
     using cydaw::base::File;
     using cydaw::base::Result;
+    using State = ArrangementRender::State;
     auto* context = OfflineRender::current;
     if (!context || deviceManager_.getCurrentAudioDevice() || targets.empty()
-        || !std::isfinite(from) || !std::isfinite(to) || from < 0 || to <= from || to > 86400.0)
+        || job.ranges.empty() || job.frames <= 0)
         return Result::fail("Invalid offline render request");
 
     constexpr int blockSize = 512;
-    constexpr double rate = 48000.0;
-    struct Destination {
-        const cydaw::audio::AudioSource* source {};
-        std::unique_ptr<cydaw::base::TemporaryFile> temp;
-        std::unique_ptr<cydaw::audio::AudioFormatWriter> writer;
-        std::int64_t frames {};
-    };
-    std::vector<Destination> files;
+    constexpr double rate = ArrangementRender::rate;
+    struct Span { std::int64_t first, end; };
+    std::vector<Span> spans;
+    for (const auto& range : job.ranges)
+        spans.push_back({ std::llround(range.from * rate), std::llround(range.to * rate) });
+    std::vector<OfflineDestination> files;
     files.reserve(targets.size());
     for (const auto& target : targets) {
         const auto isMediaSource = [&](const auto& item) { return item.sourceFile == target.file; };
@@ -16851,7 +17010,7 @@ cydaw::base::Result AudioTrackController::renderOfflineWaves(const std::vector<O
                         || std::ranges::any_of(clip.versions, [&](const auto& version) { return version.file == target.file; });
                 }))
                 return Result::fail("The WAV destination is a source file of the current project");
-        Destination output;
+        OfflineDestination output;
         auto channels = 2;
         if (target.track) {
             if (target.track->midi) {
@@ -16867,29 +17026,30 @@ cydaw::base::Result AudioTrackController::renderOfflineWaves(const std::vector<O
                 channels = track->channelCount;
             }
         }
-        output.temp = std::make_unique<cydaw::base::TemporaryFile>(target.file);
-        auto stream = output.temp->getFile().createOutputStream();
-        std::unique_ptr<cydaw::base::OutputStream> bytes { std::move(stream) };
-        cydaw::integration::WaveFormat wav;
-        output.writer = wav.createWriterFor(bytes, cydaw::audio::AudioFormatWriterOptions()
-            .withNumChannels(channels).withSampleRate(rate).withBitsPerSample(24));
-        if (!output.writer)
+        if (!output.open(target.file, channels))
             return Result::fail("Cannot create " + target.file.getFullPathName());
+        job.outputs.push_back({ target.file, channels });
         files.push_back(std::move(output));
     }
-    const auto first = static_cast<std::int64_t>(std::llround(from * rate));
-    const auto last = static_cast<std::int64_t>(std::llround(to * rate));
+    const auto last = spans.back().end;
     const auto masterLatency = mixLatencySamples() + masterOutput_.chainLatencySamples();
     constexpr auto maximumLatency = 2 * LatencyCompensatingAudioSource::maximumDelaySamples;
     std::int64_t position = 0;
     auto writeFailed = false;
-    const auto write = [&](Destination& target, const cydaw::audio::SampleBuffer<float>& audio, const int latency) {
-        const auto begin = std::max(position, first + latency);
-        const auto end = std::min(position + audio.getNumSamples(), last + latency);
-        if (end > begin) {
-            writeFailed |= !target.writer->writeFromAudioSampleBuffer(audio, static_cast<int>(begin - position),
-                                                                      static_cast<int>(end - begin));
-            target.frames += end - begin;
+    const auto write = [&](OfflineDestination& target, const cydaw::audio::SampleBuffer<float>& audio, const int latency) {
+        const auto blockEnd = position + audio.getNumSamples();
+        while (target.span < spans.size()) {
+            const auto& span = spans[target.span];
+            const auto begin = std::max(position, span.first + latency);
+            const auto end = std::min(blockEnd, span.end + latency);
+            if (end > begin) {
+                writeFailed |= !target.writer->writeFromAudioSampleBuffer(audio, static_cast<int>(begin - position),
+                                                                          static_cast<int>(end - begin));
+                target.frames += end - begin;
+            }
+            if (blockEnd < span.end + latency)
+                break;
+            ++target.span;
         }
     };
     mixerSource_.setOfflineTap([&](const auto* source, const auto& audio, const int latency) {
@@ -16903,25 +17063,25 @@ cydaw::base::Result AudioTrackController::renderOfflineWaves(const std::vector<O
     play();
     cydaw::audio::SampleBuffer<float> audio(2, blockSize);
     for (; position < last + maximumLatency && !writeFailed && !context->pluginFailed; position += blockSize) {
+        if (job.state == State::cancelling)
+            break;
+        job.progress = std::min(0.99, static_cast<double>(position) / static_cast<double>(last));
         masterOutput_.getNextAudioBlock({ &audio, 0, blockSize });
         for (auto& target : files)
             if (target.source == nullptr)
                 write(target, audio, masterLatency);
-        if (std::ranges::all_of(files, [&](const auto& target) { return target.frames == last - first; }))
+        if (std::ranges::all_of(files, [&](const auto& target) { return target.frames == job.frames; }))
             break;
     }
     mixerSource_.setOfflineTap({});
     stop();
+    if (job.state == State::cancelling)
+        return Result::fail("Render cancelled");
     if (context->pluginFailed)
         return Result::fail("A hosted plug-in could not process the offline render");
-    if (writeFailed || std::ranges::any_of(files, [&](const auto& target) { return target.frames != last - first; }))
+    if (writeFailed || std::ranges::any_of(files, [&](const auto& target) { return target.frames != job.frames; }))
         return Result::fail("The offline render could not write all audio frames");
-    for (auto& target : files) {
-        target.writer.reset();
-        if (!target.temp->overwriteTargetFileWithTemporary())
-            return Result::fail("Cannot install one of the rendered WAV files");
-    }
-    return Result::ok();
+    return publishWaves(files, job);
 }
 
 cydaw::base::Result AudioTrackController::startMidiBounce(const std::uint64_t trackId,
