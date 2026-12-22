@@ -104,6 +104,7 @@ struct OnePole {
 
 // Shared SDK-backed host adapters preserve the amp's original 16-frame
 // latency, polyphase tuning and feedback topology.
+using dsp::followAt48k;
 using Oversampler = dsp::Oversampler;
 using Delay = dsp::Delay;
 
@@ -126,12 +127,14 @@ struct Room {
     // are now, gliding there: a size turned does not click.
     double scale { 1.0 };
     double spread { 1.0 };
+    double glide { 0.0005 };
     // Just reset: the first size set is where it starts, without a glide.
     bool fresh { true };
     void prepare(const double rate)
     {
         // Up to the largest size, the right side's later taps.
         line.prepare(static_cast<std::size_t>(0.12 * rate));
+        glide = followAt48k(0.0005, rate);
         tone.design(5'000.0, rate);
         toneHz = 5'000.0;
     }
@@ -154,7 +157,7 @@ struct Room {
     }
     double process(const double x, const double rate, const bool right) noexcept
     {
-        spread += (scale - spread) * 0.0005;
+        spread += (scale - spread) * glide;
         line.push(tone.lowPass(x));
         auto sum = 0.0;
         for (const auto& [ms, gain] : kRoomTaps)
@@ -504,6 +507,7 @@ public:
             channel.micA.reset();
             channel.micB.reset();
             channel.cuts.reset();
+            channel.cutsRight.reset();
             channel.delayA.reset();
             channel.delayB.reset();
             channel.room.reset();

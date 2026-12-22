@@ -1,10 +1,12 @@
 #pragma once
 #include <cydaw/engine/NativeDspGraph.h>
 #include <cydaw/engine/PolySynthGraph.h>
-#include "CustomInterfaceABI.h"
 #include <string>
 #include <vector>
 #include <cstdint>
+// A custom component's interface (CustomInterfaceABI.h): only what draws it
+// needs more than its name.
+struct CyInterfaceContext;
 namespace cydaw::native
 {
 struct ParameterDefinition

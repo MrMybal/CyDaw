@@ -81,6 +81,21 @@ void modulatorsMoveAsTheyAreSet()
         const auto values = run(runtime, 4, 1, 0.0f, 0.125);
         const auto later = run(runtime, 4, 1, 0.0f, 0.375);
         expect(near(values[0], 1.0f) && near(later[0], -1.0f), "modulators: a synced LFO follows the song's beat");
+        // The song at 60 BPM for its first ten seconds and a half, at 120
+        // since. At 10.875 s it is at beat 11.25, the top of the sine; the
+        // seconds times the tempo of now would say 21.75, its bottom.
+        const auto clock = SessionClock::snapshot();
+        SessionClock::setBeatMapper([](const void*, const double seconds) noexcept {
+            return seconds < 10.5 ? seconds : 10.5 + (seconds - 10.5) * 2.0;
+        }, nullptr);
+        SessionClock::setMetre(6, 8);
+        NativeDspRuntime mapped;
+        mapped.prepare(rate, block, 2);
+        (void) mapped.setGraph(base({ modulatorNode(4, NativeDspNodeKind::modLfo, { { "sync", 5.0f } }) }));
+        const auto after = run(mapped, 4, 1, 0.0f, 10.875);
+        expect(near(after[0], 1.0f), "modulators: a synced LFO follows the song's tempo changes");
+        expect(SessionClock::numerator() == 6 && SessionClock::denominator() == 8, "the session clock tells the metre");
+        SessionClock::restore(clock);
         NativeDspRuntime::setSessionTempo(tempo);
         NativeDspRuntime::setSessionPlaying(playing);
     }

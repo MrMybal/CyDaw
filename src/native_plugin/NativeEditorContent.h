@@ -1,4 +1,5 @@
 #pragma once
+#include "CustomInterfaceABI.h"
 #include "InstrumentPanels.h"
 #include "NativeProcessor.h"
 #include "DeviceVisuals.h"

@@ -1,7 +1,11 @@
 #include "NativeProcessor.h"
 #include "NativeResources.h"
 #include "ParameterBindings.h"
+#include "../app/PlanSynthVoice.h"
+#include <cydaw/audio/Denormals.h>
+#include <cydaw/engine/SessionClock.h>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -29,53 +33,95 @@ std::shared_ptr<const engine::VoiceAssets> sharedVoiceAssets(const std::filesyst
     read[file] = shared;
     return shared;
 }
-// As PlanSynthesiser::voicingOf inside CyDAW: Prisme and the synths of the
-// family carry their own mono/legato, voice count and glide; the others the
-// plan's voice allocator.
-struct OwnVoicing
+// The song around a block, for whatever asks where a time falls in it
+// (engine::SessionClock): the host's own quarter note, not the seconds times
+// the tempo of the moment, which part as soon as the song changes tempo.
+struct HostSong
 {
-    bool own{};
-    int mode{};
-    int voices{64};
-    float glide{};
-    bool glideAlways{};
+    double seconds{}, quarterNotes{}, beatsPerMinute{120};
+    // Where its bar starts and how long one is, in quarter notes: they go on
+    // from there, on either side, for as long as the block lasts.
+    double barStart{}, barLength{4};
+    static double beatAt(const void *context, const double at) noexcept
+    {
+        const auto &song = *static_cast<const HostSong *>(context);
+        return song.quarterNotes + (at - song.seconds) * song.beatsPerMinute / 60.0;
+    }
+    static engine::SessionClock::Bar barAt(const void *context, const double beat) noexcept
+    {
+        const auto &song = *static_cast<const HostSong *>(context);
+        const auto start = song.barStart + std::floor((beat - song.barStart) / song.barLength) * song.barLength;
+        // No host says its number the same way: as if the metre never changed.
+        return {start, static_cast<int>(std::clamp(std::round(start / song.barLength), 0.0, 1.0e6))};
+    }
 };
-OwnVoicing voicingOf(const engine::PolySynthGraphPlan &plan) noexcept
+// Publishes it for one block; another instance's comes back after.
+class SongOfBlock
 {
-    OwnVoicing result;
-    if (plan.waveform == engine::PolyOscillatorWaveform::family && plan.synthModel != engine::synth::Model::none)
+  public:
+    SongOfBlock(HostSong &song, const NativeBlock &block) noexcept : before_(engine::SessionClock::snapshot())
     {
-        namespace s = engine::synth;
-        const auto value = [&plan](const int index) { return plan.synthValues[static_cast<std::size_t>(index)]; };
-        result.own = true;
-        result.mode = std::clamp(static_cast<int>(std::lround(value(s::voicingMode))), 0, 2);
-        result.voices = std::clamp(static_cast<int>(std::lround(value(s::voicingCount))), 1, 32);
-        result.glide = std::max(0.0f, value(s::voicingGlide));
-        result.glideAlways = value(s::voicingGlideAlways) >= 0.5f;
+        using engine::SessionClock;
+        SessionClock::setMetre(block.numerator, block.denominator);
+        song.barLength = 4.0 * SessionClock::numerator() / SessionClock::denominator();
+        song.barStart = std::isfinite(block.barStart) ? block.barStart : 0.0;
+        SessionClock::setBeatMapper(&HostSong::beatAt, &song, &HostSong::barAt);
+        SessionClock::setLoop({block.looping && block.loopEnd > block.loopStart, block.loopStart, block.loopEnd});
     }
-    else if (plan.waveform == engine::PolyOscillatorWaveform::prism)
+    ~SongOfBlock() { engine::SessionClock::restore(before_); }
+    SongOfBlock(const SongOfBlock &) = delete;
+    SongOfBlock &operator=(const SongOfBlock &) = delete;
+
+  private:
+    engine::SessionClock::Snapshot before_;
+};
+// A block's events as the voice allocator reads them.
+struct VoiceEvents
+{
+    struct Event
     {
-        namespace p = engine::prism;
-        const auto value = [&plan](const int index) { return plan.prismValues[static_cast<std::size_t>(index)]; };
-        result.own = true;
-        result.mode = std::clamp(static_cast<int>(std::lround(value(p::voiceBase + p::voiceMode))), 0, 2);
-        result.voices = std::clamp(static_cast<int>(std::lround(value(p::voiceBase + p::voiceCount))), 1, 32);
-        result.glide = std::max(0.0f, value(p::voiceBase + p::voiceGlide));
-        result.glideAlways = value(p::voiceBase + p::voiceGlideAlways) >= 0.5f;
-    }
-    else
+        const std::uint8_t *data{};
+        int numBytes{}, samplePosition{};
+    };
+    struct Iterator
     {
-        result.mode = std::clamp(plan.voiceMode, 0, 2);
-        result.glide = std::max(0.0f, plan.glideSeconds);
-    }
-    return result;
-}
+        const engine::MidiEffectEvent *at{};
+        int last{};
+        Event operator*() const noexcept
+        {
+            static_assert(offsetof(engine::MidiEffectEvent, data2) == offsetof(engine::MidiEffectEvent, status) + 2);
+            const auto type = at->status & 0xf0;
+            return {&at->status, type == 0xc0 || type == 0xd0 ? 2 : 3, std::min(static_cast<int>(at->offset), last)};
+        }
+        Iterator &operator++() noexcept
+        {
+            ++at;
+            return *this;
+        }
+        bool operator!=(const Iterator &other) const noexcept { return at != other.at; }
+    };
+    std::span<const engine::MidiEffectEvent> events;
+    int last{};
+    [[nodiscard]] Iterator begin() const noexcept { return {events.data(), last}; }
+    [[nodiscard]] Iterator end() const noexcept { return {events.data() + events.size(), last}; }
+};
+// The frames played at a time when something modulates the sound: as fine
+// whatever block the host asks for.
+constexpr int modulationStep = 128;
 } // namespace
 struct NativeProcessor::Target
 {
     int node{-1};
     std::optional<NativeParameterField> field;
     InstrumentParameterField instrument{InstrumentParameterField::none};
+};
+struct NativeProcessor::Voices
+{
+    // The plan of the frames being played.
+    const engine::PolySynthGraphPlan *heard{};
+    app::PlanSynthesiser synth;
+    // The instrument as the graph's controls move it.
+    engine::PolySynthGraphPlan modulated;
 };
 NativeProcessor::NativeProcessor()
     : definition_(makeDefinition()), graph_(makeAudioGraph()), instrument_(makeInstrumentPlan())
@@ -85,6 +131,7 @@ NativeProcessor::NativeProcessor()
     {
         const auto &p = definition_.parameters[i];
         values_[i].store(p.initial);
+        indices_.emplace(p.id, static_cast<int>(i));
         Target t;
         t.field = fieldForBinding(p.key);
         if (!t.field)
@@ -118,13 +165,12 @@ void NativeProcessor::applyProgram(int index)
                              std::memory_order_relaxed);
         ++n;
     }
+    valuesChanged_.store(true, std::memory_order_release);
 }
 int NativeProcessor::parameterIndex(uint32_t id) const
 {
-    for (std::size_t i = 0; i < definition_.parameters.size(); ++i)
-        if (definition_.parameters[i].id == id)
-            return static_cast<int>(i);
-    return -1;
+    const auto found = indices_.find(id);
+    return found != indices_.end() ? found->second : -1;
 }
 double NativeProcessor::value(const char *key) const
 {
@@ -142,6 +188,7 @@ void NativeProcessor::setParameter(uint32_t id, double v)
         return;
     const auto &p = definition_.parameters[i];
     values_[i].store(std::clamp(v, p.minimum, p.maximum), std::memory_order_relaxed);
+    valuesChanged_.store(true, std::memory_order_release);
 }
 double NativeProcessor::parameterValue(uint32_t id) const
 {
@@ -173,6 +220,21 @@ void NativeProcessor::applyValues()
     for (const auto &node : graph_.nodes)
         (void)runtime_.updateNodeParametersRealtime(node);
 }
+bool NativeProcessor::movesLatency(uint32_t id) const
+{
+    if (id == programId)
+        return !delaying_.empty();
+    const auto index = parameterIndex(id);
+    return index >= 0 && static_cast<std::size_t>(index) < delayingOf_.size() && delayingOf_[index] >= 0;
+}
+int NativeProcessor::latency()
+{
+    for (std::size_t i = 0; i < delayingOf_.size(); ++i)
+        if (delayingOf_[i] >= 0)
+            applyParameter(delaying_[delayingOf_[i]].parameters, *targets_[i].field,
+                           static_cast<float>(values_[i].load(std::memory_order_relaxed)));
+    return std::max(0, runtime_.latencyWith(delaying_));
+}
 bool NativeProcessor::prepare(double rate, int maximumBlock)
 {
     if (!std::isfinite(rate) || rate < 1 || maximumBlock < 1 || maximumBlock > 1048576)
@@ -190,25 +252,25 @@ bool NativeProcessor::prepare(double rate, int maximumBlock)
     for (int c = 0; c < channels; ++c)
         pointers_[c] = scratch_.data() + c * maximumBlock_;
     loadVoice();
-    runtime_.prepare(rate_, maximumBlock_, channels);
-    const auto result = runtime_.setGraph(graph_);
+    runtime_.configure(rate_, maximumBlock_, channels);
+    // Activated again, it starts from silence.
+    const auto result = runtime_.setGraph(graph_, true);
     if (result.failed())
         return false;
-    voices_.clear();
-    notes_.clear();
-    channels_.clear();
-    ages_.clear();
-    const auto count = instrument_.enabled ? std::clamp(instrument_.voiceCount, 1, 64) : 0;
-    for (int i = 0; i < count; ++i)
+    delaying_.clear();
+    delayingOf_.assign(targets_.size(), -1);
+    for (std::size_t i = 0; i < targets_.size(); ++i)
     {
-        auto voice = std::make_unique<engine::PolyVoice>();
-        voice->prepare(rate_);
-        voice->setPrismContext(&prismContext_);
-        voices_.push_back(std::move(voice));
-        notes_.push_back(-1);
-        channels_.push_back(0);
-        ages_.push_back(0);
+        const auto &t = targets_[i];
+        if (t.node < 0 || !t.field || !runtime_.mayDelay(graph_.nodes[t.node].id))
+            continue;
+        const auto id = graph_.nodes[t.node].id;
+        auto at = std::find_if(delaying_.begin(), delaying_.end(), [id](const auto &node) { return node.id == id; });
+        if (at == delaying_.end())
+            at = delaying_.insert(at, graph_.nodes[t.node]);
+        delayingOf_[i] = static_cast<int>(at - delaying_.begin());
     }
+    prepareVoices();
     std::vector<NativeDspRuntime::TapRequest> taps{{graph_.outputNodeId, false}};
     for (const auto &c : definition_.controls)
         if (c.kind == "native-panel" && !c.extra.empty())
@@ -233,6 +295,37 @@ bool NativeProcessor::prepare(double rate, int maximumBlock)
     applyValues();
     reset();
     return true;
+}
+void NativeProcessor::prepareVoices()
+{
+    // What the controllers said before goes on with the new voices.
+    const auto context = voices_ != nullptr ? voices_->synth.context : engine::prism::Context{};
+    voices_.reset();
+    if (!instrument_.enabled)
+        return;
+    voices_ = std::make_unique<Voices>();
+    auto &voices = *voices_;
+    voices.synth.context = context;
+    voices.synth.everyChannelBends = true;
+    voices.synth.setCurrentPlaybackSampleRate(rate_);
+    // Prisme and the synth family limit their voices themselves; the others
+    // have the plan's count, and a few more than one to play a line: the
+    // last note fades under the next.
+    const auto own = app::PlanSynthesiser::voicingOf(instrument_).prism;
+    const auto count = own ? 32 : std::clamp(instrument_.voiceCount, instrument_.voiceMode != 0 ? 4 : 1, 64);
+    for (int i = 0; i < count; ++i)
+        voices.synth.addVoice(
+            new app::PlanSynthVoice(voices.heard, voices.synth.context, app::PlanSynthVoice::Channels::keyboards,
+                                    instrument_.synthModel));
+    voices.synth.addSound(new app::PlanSynthSound);
+    voices.synth.voicing = [&voices] {
+        return voices.heard != nullptr ? app::PlanSynthesiser::voicingOf(*voices.heard) : app::PlanSynthesiser::Voicing{};
+    };
+    voices.synth.noteInfo = [&voices](const int note, const float velocity) {
+        return voices.heard != nullptr
+                   ? app::PlanSynthesiser::noteInfoOf(*voices.heard, note, velocity, voices.synth.context.sampler)
+                   : app::PlanSynthesiser::NoteInfo{};
+    };
 }
 void NativeProcessor::loadVoice()
 {
@@ -271,211 +364,69 @@ void NativeProcessor::loadVoice()
 void NativeProcessor::reset()
 {
     runtime_.resetRealtime();
-    for (auto &v : voices_)
-        v->clear();
-    std::fill(notes_.begin(), notes_.end(), -1);
+    if (voices_ != nullptr)
+    {
+        auto &synth = voices_->synth;
+        synth.allNotesOff(0, false);
+        for (int channel = 1; channel <= 16; ++channel)
+            synth.handlePitchWheel(channel, 8192);
+        synth.context.clockSeconds = 0;
+        synth.context.beats = -1;
+    }
     midiEffects_.reset();
-    std::fill(std::begin(bends_), std::end(bends_), 0.0f);
-    std::memset(sustain_, 0, sizeof(sustain_));
-    std::memset(deferred_, 0, sizeof(deferred_));
     down_.fill(false);
     downCount_ = 0;
-    lastNote_ = -1;
+    controlNotes_.pitchBend = 0;
     controlNotes_.held = 0;
 }
-void NativeProcessor::midi(const engine::MidiEffectEvent &e)
+// What the graph's modulators read of the notes; the voices hear them from
+// their allocator.
+void NativeProcessor::hear(const engine::MidiEffectEvent &e)
 {
-    const auto channel = e.channel(), note = static_cast<int>(e.data1);
     const auto type = e.status & 0xf0;
+    const auto key = static_cast<std::size_t>(e.data1 & 127);
     if (e.isNoteOn())
     {
-        noteOn(channel, note, e.data2 / 127.0f);
+        if (!down_[key])
+        {
+            down_[key] = true;
+            ++downCount_;
+        }
         ++controlNotes_.noteOns;
-        controlNotes_.note = static_cast<float>(note);
+        controlNotes_.note = static_cast<float>(key);
         controlNotes_.velocity = e.data2 / 127.0f;
     }
     else if (e.isNoteOff())
     {
-        if (note >= 0 && note < 128 && down_[note])
+        if (down_[key])
         {
-            down_[note] = false;
+            down_[key] = false;
             --downCount_;
         }
-        if (sustain_[channel])
-        {
-            if (note >= 0 && note < 128)
-                deferred_[note][channel] = true;
-        }
-        else
-            for (std::size_t i = 0; i < voices_.size(); ++i)
-                if (notes_[i] == note && channels_[i] == channel)
-                    voices_[i]->stopNote(true);
     }
     else if (e.isAllNotesOff())
     {
         down_.fill(false);
         downCount_ = 0;
-        for (std::size_t i = 0; i < voices_.size(); ++i)
-            if (channels_[i] == channel)
-                voices_[i]->stopNote(e.data1 != 120);
     }
     else if (type == 0xb0)
     {
-        // A sampler's SFZ reads every controller, but a note's own
-        // expression (11 and 43 on the channels after the first).
-        if (channel == 0 || (e.data1 != 11 && e.data1 != 43))
-            prismContext_.sampler.controllerMoved(e.data1, e.data2);
-        controlNotes_.controllers[e.data1 & 127] = e.data2 / 127.0f;
-        if (e.data1 == 1)
+        controlNotes_.controllers[key] = e.data2 / 127.0f;
+        if (key == 1)
             controlNotes_.modWheel = e.data2 / 127.0f;
-        if (e.data1 == 64)
-        {
-            sustain_[channel] = e.data2 >= 64;
-            // Every voice of a key released under the pedal stops (a key
-            // struck twice holds two); the keys are cleared after.
-            if (!sustain_[channel])
-            {
-                for (std::size_t i = 0; i < voices_.size(); ++i)
-                    if (channels_[i] == channel && notes_[i] >= 0 && notes_[i] < 128 && deferred_[notes_[i]][channel])
-                        voices_[i]->stopNote(true);
-                for (auto &key : deferred_)
-                    key[channel] = false;
-            }
-        }
-        else if (e.data1 == 1)
-            prismContext_.modWheel = e.data2 / 127.0f;
     }
     else if (type == 0xe0)
-    {
-        bends_[channel] = ((e.data1 | (e.data2 << 7)) - 8192) / 8192.0f * 2;
-        controlNotes_.pitchBend = bends_[channel] * 0.5f;
-        for (std::size_t i = 0; i < voices_.size(); ++i)
-            if (channels_[i] == channel)
-                voices_[i]->setExpression(bends_[channel], 0);
-    }
+        controlNotes_.pitchBend = static_cast<float>((e.data1 | (e.data2 << 7)) - 8192) / 8192.0f;
     else if (type == 0xd0)
-    {
-        prismContext_.aftertouch = e.data1 / 127.0f;
         controlNotes_.aftertouch = e.data1 / 127.0f;
-    }
     controlNotes_.held = downCount_;
 }
-void NativeProcessor::noteOn(const int channel, const int note, const float velocity)
+const engine::PolySynthGraphPlan &NativeProcessor::modulatedPlan()
 {
-    const auto transposed = std::clamp(note + instrument_.transposeSemitones, 0, 127);
-    const auto *sampler =
-        instrument_.waveform == engine::PolyOscillatorWaveform::sampler ? instrument_.sampler.get() : nullptr;
-    // A keyswitch: it plays nothing, the next notes play its articulation.
-    if (sampler != nullptr && engine::samplerKeyswitch(*sampler, transposed))
-    {
-        prismContext_.sampler.keyswitch = transposed;
-        return;
-    }
-    // The keys held as it starts (a sampler's first and legato zones).
-    prismContext_.sampler.heldKeys = downCount_;
-    const auto overlapping = downCount_ > 0;
-    if (note >= 0 && note < 128 && !down_[note])
-    {
-        down_[note] = true;
-        ++downCount_;
-    }
-    // A note the plan refuses (outside its range) takes no voice: one stolen
-    // for it would only be cut.
-    if (!instrument_.enabled || note < instrument_.minimumMidiNote || note > instrument_.maximumMidiNote ||
-        instrument_.waveform == engine::PolyOscillatorWaveform::rack)
-        return;
-    // A closed hat cuts the open one: the voices its group chokes go first.
-    auto group = 0;
-    if (sampler != nullptr)
-    {
-        const auto crossfade =
-            engine::samplerValue(instrument_.samplerValues, engine::SamplerSetting::velocityCrossfade) >= 0.5f;
-        const engine::SamplerCues cues{&instrument_.samplerControllers, &prismContext_.sampler,
-                                       engine::samplerValue(instrument_.samplerValues, engine::SamplerSetting::articulation)};
-        group = engine::samplerGroupOf(*sampler, transposed,
-                                       std::clamp(static_cast<double>(velocity) * instrument_.velocityScale, 0.0, 1.0),
-                                       crossfade, cues);
-    }
-    else if (instrument_.waveform == engine::PolyOscillatorWaveform::family &&
-             instrument_.synthModel == engine::synth::Model::silex && transposed != engine::synth::silexOpenHat)
-        group = engine::synth::silexChokeGroupOf(transposed);
-    if (group != 0)
-        for (auto &voice : voices_)
-            if (voice->isActive() && voice->chokedBy(instrument_) == group)
-                voice->fadeOut(0.006);
-    {
-        const auto voicing = voicingOf(instrument_);
-        std::size_t chosen = 0;
-        bool found = false;
-        if (voicing.mode != 0)
-        {
-            chosen = 0;
-            found = true;
-            // Leftover tails go, so one voice plays.
-            for (std::size_t i = 1; i < voices_.size(); ++i)
-                if (voices_[i]->isActive())
-                    voices_[i]->fadeOut(0.006);
-        }
-        else if (voicing.own)
-        {
-            // Prisme's voice limit: the oldest goes when it is reached.
-            auto active = 0;
-            for (const auto &voice : voices_)
-                active += voice->isActive() ? 1 : 0;
-            if (active >= voicing.voices)
-            {
-                for (std::size_t i = 0; i < voices_.size(); ++i)
-                    if (voices_[i]->isActive() && (!found || ages_[i] < ages_[chosen]))
-                    {
-                        chosen = i;
-                        found = true;
-                    }
-            }
-        }
-        for (std::size_t i = 0; !found && i < voices_.size(); ++i)
-            if (!voices_[i]->isActive())
-            {
-                chosen = i;
-                found = true;
-            }
-        if (!found)
-            for (std::size_t i = 1; i < voices_.size(); ++i)
-                if (ages_[i] < ages_[chosen])
-                    chosen = i;
-        if (voices_.empty())
-            return;
-        const auto previous = notes_[chosen];
-        const auto sounding = voices_[chosen]->isActive();
-        if (voicing.own)
-        {
-            // Mono and legato as inside CyDAW: a legato note played over the
-            // last slides the sounding voice without a new attack.
-            const auto from = voicing.mode != 0 && sounding ? previous : lastNote_;
-            const auto slide = voicing.glide > 0.0f && (voicing.glideAlways || (voicing.mode != 0 && overlapping));
-            if (voicing.mode == 2 && sounding && overlapping)
-                (void)voices_[chosen]->retarget(instrument_, note, velocity, rate_);
-            else
-                (void)voices_[chosen]->startNote(instrument_, note, velocity, rate_, slide && from >= 0 ? from : -1);
-        }
-        else
-        {
-            const auto legato = voicing.mode == 2 && sounding;
-            (void)voices_[chosen]->startNote(instrument_, note, velocity, rate_,
-                                             instrument_.glideSeconds > 0 ? previous : -1, legato);
-        }
-        lastNote_ = note;
-        voices_[chosen]->setExpression(bends_[channel], 0);
-        notes_[chosen] = note;
-        channels_[chosen] = channel;
-        ages_[chosen] = ++age_;
-        deferred_[note][channel] = false;
-    }
-}
-void NativeProcessor::renderVoices(float *const *channels, int count, int start, int frames)
-{
-    if (frames <= 0)
-        return;
-    auto plan = instrument_;
+    if (definition_.voiceModulations.empty())
+        return instrument_;
+    auto &plan = voices_->modulated;
+    plan = instrument_;
     for (const auto &route : definition_.voiceModulations)
     {
         float value{};
@@ -488,13 +439,15 @@ void NativeProcessor::renderVoices(float *const *channels, int count, int start,
         else
             engine::applyPolyVoiceModulation(plan, route.target, value, route.index);
     }
-    for (auto &v : voices_)
-        if (v->isActive())
-            v->render(plan, channels, count, start, frames, rate_);
+    return plan;
 }
 bool NativeProcessor::process(NativeBlock &data)
 {
-    applyValues();
+    // The host's thread may not flush them: a tail dying away would cost
+    // many times what the sound did.
+    const cydaw::audio::ScopedNoDenormals noDenormals;
+    if (valuesChanged_.exchange(false, std::memory_order_acquire))
+        applyValues();
     const int nc = data.channels, frames = data.frames;
     if (frames == 0)
         return true;
@@ -511,64 +464,75 @@ bool NativeProcessor::process(NativeBlock &data)
     }
     auto incoming = std::min(data.midi.size(), midiIn_.size());
     std::copy_n(data.midi.begin(), incoming, midiIn_.begin());
-    // Stable: a note-off and a note-on of one key at one sample stay in order.
-    std::stable_sort(midiIn_.begin(), midiIn_.begin() + incoming,
-                     [](const auto &a, const auto &b) { return a.offset < b.offset; });
+    // In the order of their time, those of one sample as they came (a
+    // note-off and a note-on of one key). By insertion: they come sorted
+    // almost always, and the library's stable sort allocates.
+    for (std::size_t i = 1; i < incoming; ++i)
+        for (auto at = i; at > 0 && midiIn_[at].offset < midiIn_[at - 1].offset; --at)
+            std::swap(midiIn_[at], midiIn_[at - 1]);
     auto clock = data.clock;
     clock.sampleRate = rate_;
-    prismContext_.clockSeconds = data.seconds;
-    prismContext_.tempo = clock.beatsPerMinute;
+    HostSong song{data.seconds, clock.quarterNotes, clock.beatsPerMinute};
+    const SongOfBlock published(song, data);
     NativeDspRuntime::setSessionTempo(clock.beatsPerMinute);
     NativeDspRuntime::setSessionPlaying(clock.playing);
-    // A sampler's controllers and articulation follow its card, once a block.
-    if (instrument_.enabled && instrument_.waveform == engine::PolyOscillatorWaveform::sampler)
-        prismContext_.sampler.follow(instrument_.sampler.get(), instrument_.samplerControllers,
-                                     engine::samplerValue(instrument_.samplerValues, engine::SamplerSetting::articulation));
     const auto count = midiEffects_.process(midiIn_.data(), incoming, midiOut_.data(), midiOut_.size(),
                                             frames, clock, instrument_.midiEffects.get());
-    int position = 0;
+    const std::span<const engine::MidiEffectEvent> events{midiOut_.data(), count};
     data.midiCount = 0;
-    for (size_t i = 0; i < count; ++i)
+    if (definition_.producesMidi && data.midiOutput)
     {
-        const auto &e = midiOut_[i];
-        int at = std::clamp<int>(e.offset, position, frames);
-        if (instrument_.enabled)
-        {
-            renderVoices(output, nc, position, at - position);
-            midi(e);
-        }
-        position = at;
-        if (definition_.producesMidi && data.midiOutput && data.midiCount < data.midiCapacity)
-            data.midiOutput[data.midiCount++] = e;
+        data.midiCount = std::min(count, data.midiCapacity);
+        std::copy_n(events.begin(), data.midiCount, data.midiOutput);
     }
-    if (instrument_.enabled)
-        renderVoices(output, nc, position, frames - position);
-    std::array<PlanarBuffer, NativeDspRuntime::maximumExtraInputs> extra;
-    std::array<const PlanarBuffer *, NativeDspRuntime::maximumExtraInputs> ptrs{};
     // A sidechain the host leaves inactive may come with null channels.
     const auto usable = [](const auto &bus) {
-        if (bus.channels == nullptr || bus.count <= 0)
+        if (bus.channels == nullptr || bus.count <= 0 || bus.count > 8)
             return false;
         for (int c = 0; c < bus.count; ++c)
             if (bus.channels[c] == nullptr)
                 return false;
         return true;
     };
-    for (size_t i = 1; i < data.inputs.size() && i <= extra.size(); ++i)
-        if (usable(data.inputs[i]))
+    const auto step = graph_.modulations.empty() && definition_.voiceModulations.empty() ? frames : modulationStep;
+    std::size_t heard = 0;
+    for (int done = 0; done < frames;)
+    {
+        const auto length = std::min(step, frames - done);
+        const auto seconds = data.seconds + done / rate_;
+        if (voices_ != nullptr)
         {
-            extra[i - 1] = {data.inputs[i].channels, data.inputs[i].count, frames};
-            ptrs[i - 1] = &extra[i - 1];
+            auto &voices = *voices_;
+            voices.heard = &modulatedPlan();
+            // A sampler's controllers and articulation follow its card.
+            voices.synth.advance(length / rate_, clock.beatsPerMinute, &instrument_, clock.playing ? seconds : -1.0);
+            cydaw::audio::SampleBuffer<float> buffer(output, nc, frames);
+            voices.synth.renderNextBlock(buffer, VoiceEvents{events, frames - 1}, done, length);
+            voices.heard = nullptr;
         }
-    runtime_.setExtraInputs(ptrs.data(), ptrs.size());
-    runtime_.setControlNotes(controlNotes_);
-    PlanarBuffer buffer{output, nc, frames};
-    if (!runtime_.process(buffer, 0, frames, data.seconds))
-        for (int c = 0; c < nc; ++c)
-            std::fill_n(output[c], frames, 0.f);
+        for (; heard < count && (static_cast<int>(events[heard].offset) < done + length || done + length >= frames); ++heard)
+            hear(events[heard]);
+        std::array<std::array<float *, 8>, NativeDspRuntime::maximumExtraInputs> channels{};
+        std::array<PlanarBuffer, NativeDspRuntime::maximumExtraInputs> extra;
+        std::array<const PlanarBuffer *, NativeDspRuntime::maximumExtraInputs> ptrs{};
+        for (size_t i = 1; i < data.inputs.size() && i <= extra.size(); ++i)
+            if (usable(data.inputs[i]))
+            {
+                for (int c = 0; c < data.inputs[i].count; ++c)
+                    channels[i - 1][c] = data.inputs[i].channels[c] + done;
+                extra[i - 1] = {channels[i - 1].data(), data.inputs[i].count, length};
+                ptrs[i - 1] = &extra[i - 1];
+            }
+        runtime_.setExtraInputs(ptrs.data(), ptrs.size());
+        runtime_.setControlNotes(controlNotes_);
+        PlanarBuffer buffer{output, nc, frames};
+        if (!runtime_.process(buffer, done, length, seconds))
+            for (int c = 0; c < nc; ++c)
+                std::fill_n(output[c] + done, length, 0.f);
+        done += length;
+    }
     for (int c = 0; c < nc; ++c)
         std::copy_n(output[c], frames, data.output[c]);
-    prismContext_.clockSeconds += frames / rate_;
     return true;
 }
 std::vector<uint8_t> NativeProcessor::save() const

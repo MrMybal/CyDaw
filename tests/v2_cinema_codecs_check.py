@@ -3,8 +3,9 @@ Uses imageio_ffmpeg only to produce fixtures, never for the DAW's decoding.
 """
 import argparse,json,math,os,socket,struct,subprocess,time,uuid,wave
 from pathlib import Path
-import imageio_ffmpeg
-p=argparse.ArgumentParser();p.add_argument('--exe',required=True,type=Path);p.add_argument('--output',required=True,type=Path);p.add_argument('--port',type=int,default=48078);a=p.parse_args()
+from control_port import free_port, needs, read_answer
+imageio_ffmpeg = needs('imageio_ffmpeg')
+p=argparse.ArgumentParser();p.add_argument('--exe',required=True,type=Path);p.add_argument('--output',required=True,type=Path);p.add_argument('--port',type=int,default=48078);a=p.parse_args();a.port=free_port(a.port)
 folder=a.output.resolve()/uuid.uuid4().hex;folder.mkdir(parents=True)
 locations=folder/'locations.json';locations.write_text(json.dumps(dict(format='CyDAW Locations',version=1,folders={k:str(folder/k) for k in ('cache','devices','pluginExports','presets','mixes','foundry','banks')})),encoding='utf8')
 env=dict(os.environ,CYDAW_NO_RECOVERY='1',CYDAW_SINGLE_VIEWPORT='1',CYDAW_LOCATIONS_FILE=str(locations),CYDAW_DJ_COLLECTION_FILE=str(folder/'dj.json'),CYDAW_DJ_PROCESSING_FILE=str(folder/'dj-processing.json'))
@@ -12,7 +13,7 @@ info=subprocess.STARTUPINFO();info.dwFlags|=subprocess.STARTF_USESHOWWINDOW;info
 app=subprocess.Popen([str(a.exe.resolve()),'--silent',f'--control-port={a.port}','--window-size=1800x1100'],env=env,startupinfo=info,stdout=open(folder/'app.log','w'),stderr=subprocess.STDOUT)
 def q(**data):
     with socket.create_connection(('127.0.0.1',a.port),timeout=5) as s:
-        s.settimeout(120);s.sendall((json.dumps(data)+'\n').encode());v=json.loads(s.makefile('rb').readline())
+        s.settimeout(120);s.sendall((json.dumps(data)+'\n').encode());v=read_answer(s, a.port)
     assert v.get('ok'),v
     return v['result']
 def c(**data):return q(cmd='cinema',**data)
@@ -68,10 +69,10 @@ try:
         assert rms>.005,(name,rms)
         report[name]=dict(codec=codec,backend='FFmpeg',audioFrames=clip['length'],rms=rms,seekForwardBackward=True,filmstrip=True)
         print('Codec passed:',name,flush=True)
-        c(action='close')
+        c(action='close',discard=True)
     broken=folder/'broken.mkv';broken.write_bytes(b'This is not a media stream')
     c(action='new',name='Invalid reference');c(action='video',file=str(broken));wait(lambda:tab().get('decoder',{}).get('error'))
-    assert 'FFmpeg' in tab()['decoder']['error'];c(action='close');report['invalidReferenceRecoverable']=True
+    assert 'FFmpeg' in tab()['decoder']['error'];c(action='close',discard=True);report['invalidReferenceRecoverable']=True
     # Real double-click on an empty MIDI subtrack, then its context menu.
     c(action='new',name='Subtrack creation');state=tab();bus=state['activeGroup']
     c(action='add_subtrack',groupId=bus,type='midi',name='Instrument',at=3,length=3,seconds=True)

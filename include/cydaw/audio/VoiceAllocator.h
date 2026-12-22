@@ -1,8 +1,11 @@
 #pragma once
+#include "FiniteGuard.h"
 #include "SampleBuffer.h"
 #include <cyaudio/midi/Midi.h>
 #include <cydaw/base/Thread.h>
+#include <array>
 #include <memory>
+#include <span>
 #include <vector>
 namespace cydaw::audio {
 class VoiceSound {
@@ -66,10 +69,12 @@ class VoiceAllocator {
                              8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192};
   std::array<bool, 16> sustain_{}, sostenuto_{};
   void renderVoices(SampleBuffer<float> &output, int first, int count) {
-    if (count > 0)
-      for (auto *voice : voices)
-        if (voice->isVoiceActive())
-          voice->renderNextBlock(output, first, count);
+    if (count <= 0)
+      return;
+    for (auto *voice : voices)
+      if (voice->isVoiceActive())
+        voice->renderNextBlock(output, first, count);
+    voicesRendered(count);
   }
   void pedal(int channel, bool down, bool sostenuto) {
     if (channel < 1 || channel > 16)
@@ -119,12 +124,20 @@ protected:
     if (!tail)
       voice->clearCurrentNote();
   }
+  // Before a voice starts a note: one still sounding is silenced, unless the
+  // host's voices know how to take over from themselves.
+  virtual void voiceStarts(AllocatedVoice *voice) {
+    if (voice->isVoiceActive())
+      voice->stopNote(0, false);
+  }
+  // The voices have just played `count` more frames, up to the next event
+  // or to the block's end.
+  virtual void voicesRendered(int) noexcept {}
   void startVoice(AllocatedVoice *voice, VoiceSound *sound, int channel,
                   int note, float velocity) {
     if (!voice || !sound || channel < 1 || channel > 16)
       return;
-    if (voice->isVoiceActive())
-      voice->stopNote(0, false);
+    voiceStarts(voice);
     voice->note_ = note;
     voice->channel_ = channel;
     voice->sound_ = sound;
@@ -301,6 +314,13 @@ public:
       handleMidi({event.data, std::size_t(event.numBytes)});
     }
     renderVoices(output, cursor, end - cursor);
+    // A voice that lost its numbers would play them until its note ends, and
+    // everything after it would keep them: they all start again.
+    if (count > 0 && output.getNumSamples() >= end &&
+        !sanitise(output.getArrayOfWritePointers(),
+                  std::size_t(output.getNumChannels()), std::size_t(first),
+                  std::size_t(count)))
+      allNotesOff(0, false);
   }
 };
 } // namespace cydaw::audio

@@ -17,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <algorithm>
+#include <initializer_list>
 #include <vector>
 
 // What the panels share: the selection, the views' zoom and scroll, the
@@ -274,6 +275,49 @@ struct UiState {
     bool launcherShowSends {};
     bool launcherShowIo {};
     bool followPlayhead { true };
+
+    // The question on screen (a popup that waits for an answer): said again
+    // at each frame by whoever asks it, so that the control port reads it and
+    // answers as a click on one of its buttons would.
+    struct Question {
+        cydaw::base::Text text;
+        cydaw::base::TextList answers;
+        int frame { -1 };
+        cydaw::base::Text answer;
+    };
+    Question question;
+    // A mode's effects have a state of their own: their questions are said in
+    // the window's.
+    UiState* asksThrough {};
+    void ask(const cydaw::base::Text& text, std::initializer_list<const char*> answers, const int frame)
+    {
+        if (asksThrough != nullptr) {
+            asksThrough->ask(text, answers, frame);
+            return;
+        }
+        question.text = text;
+        question.answers.clear();
+        for (const auto* answer : answers)
+            question.answers.add(answer);
+        question.frame = frame;
+    }
+    [[nodiscard]] bool answered(const char* answer)
+    {
+        if (asksThrough != nullptr)
+            return asksThrough->answered(answer);
+        if (question.answer != answer)
+            return false;
+        question.answer.clear();
+        return true;
+    }
+    // A track asked to be deleted (its menu, the Track menu): asked about
+    // first, once for all the ways to ask it.
+    std::optional<TrackRef> deleteTrackRequest;
+    // A panel's undo (false) or redo (true) button: what Ctrl+Z does, and
+    // whether there is something to do.
+    std::optional<bool> undoRequest;
+    bool canUndo {};
+    bool canRedo {};
 
     // Status line: the last thing the interface has to say.
     cydaw::base::Text status;

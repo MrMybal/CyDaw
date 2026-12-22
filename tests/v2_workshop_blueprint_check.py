@@ -1,11 +1,12 @@
 """Blueprint promotion and per-surface settings in an isolated CyDAW QA instance."""
 import argparse, json, socket
 from pathlib import Path
+from control_port import read_answer
 p=argparse.ArgumentParser();p.add_argument('--port',type=int,required=True);p.add_argument('--output',type=Path,required=True);args=p.parse_args()
 args.output.mkdir(parents=True,exist_ok=True)
 def request(**cmd):
     with socket.create_connection(('127.0.0.1',args.port),timeout=10) as s:
-        s.settimeout(120);s.sendall((json.dumps(cmd)+'\n').encode('utf8'));return json.loads(s.makefile('rb').readline())
+        s.settimeout(120);s.sendall((json.dumps(cmd)+'\n').encode('utf8'));return read_answer(s, args.port)
 def need(**cmd):
     r=request(**cmd);assert r.get('ok'),r;return r['result']
 def workshop(action,**kw):return need(cmd='workshop',action=action,**kw)

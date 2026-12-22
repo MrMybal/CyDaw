@@ -1,6 +1,7 @@
 #include <cydaw/base/TextMap.h>
 #include <cydaw/base/Text.h>
 #include <cydaw/integration/CyAudioCoreAudioFormats.h>
+#include "FlacReader.h"
 #include <cyaudio/io/AudioFile.h>
 #include <cyaudio/io/AudioMetadata.h>
 #include <cyaudio/core/DspTypes.h>
@@ -236,7 +237,13 @@ public:
         readTypedMetadata(info, metadataValues);
         metadataValues.set("cydsp.format", cydaw::base::Text::fromUTF8(info.formatName.c_str()));
         usesFloatingPointData = true; // All sample reads cross the bridge as normalized float.
-        return scratch_.resize(info.channels, chunkFrames) == cyaudio::Status::ok;
+        if (info.formatName == "FLAC") {
+            const auto frames = info.frames;
+            reader_.close();
+            flac_ = FlacReader::open(bridge_, frames);
+            if (flac_ == nullptr) return false;
+        }
+        return scratch_.resize(numChannels, chunkFrames) == cyaudio::Status::ok;
     }
 
     bool readSamples(int* const* dest, int destChannels, int offset, cydaw::base::int64 first, int count) override {
@@ -252,9 +259,16 @@ public:
             const auto n = std::min(chunkFrames, static_cast<std::size_t>(count - done));
             auto block = scratch_.block(n);
             for(std::size_t ch=0;ch<block.channels();++ch)std::fill_n(block.channel(ch).data(),n,0.f);
-            std::size_t read = 0;
-            const auto status = reader_.read(static_cast<std::uint64_t>(first) + (done ? done : 0), block, read);
-            if (status != cyaudio::Status::ok && status != cyaudio::Status::end_of_stream) return false;
+            const auto from = static_cast<std::uint64_t>(first) + static_cast<std::uint64_t>(done);
+            if (flac_ != nullptr) {
+                lanes_.resize(block.channels());
+                for (std::size_t ch = 0; ch < block.channels(); ++ch) lanes_[ch] = block.channel(ch).data();
+                if (!flac_->read(from, lanes_.data(), lanes_.size(), n)) return false;
+            } else {
+                std::size_t read = 0;
+                const auto status = reader_.read(from, block, read);
+                if (status != cyaudio::Status::ok && status != cyaudio::Status::end_of_stream) return false;
+            }
             for (int ch = 0; ch < destChannels; ++ch) {
                 if (!dest[ch]) continue;
                 auto* out = reinterpret_cast<float*>(dest[ch]) + offset + done;
@@ -279,6 +293,8 @@ private:
     InputBuffer bridge_;
     std::shared_ptr<std::istream> stream_;
     cyaudio::AudioFileReader reader_;
+    std::unique_ptr<FlacReader> flac_;
+    std::vector<float*> lanes_;
     cyaudio::AudioBuffer<float> scratch_;
 };
 

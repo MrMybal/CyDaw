@@ -7,14 +7,14 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       with:
         repository: MrMybal/CyAudioCore
         ref: 8716ce67b0c3467017369cdc7745e8ff8ef147f2
         path: .dependencies/CyAudioCore
         token: ${{ inputs.token }}
         persist-credentials: false
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       with:
         repository: MrMybal/CyDSP
         ref: c1d9a52fce7ac90515b0e264545903fdad2901b4

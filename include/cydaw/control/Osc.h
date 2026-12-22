@@ -23,7 +23,9 @@ public:
   explicit Receiver(std::function<void(const Message &)> callback)
       : Thread("CyDaw OSC input"), callback_(std::move(callback)) {}
   ~Receiver() override { disconnect(); }
-  bool connect(int port);
+  // network: heard from the other machines too (a tablet, a phone); without
+  // it, from this one's programs only (127.0.0.1).
+  bool connect(int port, bool network = true);
   void disconnect();
   int port() const { return socket_.getBoundPort(); }
 };

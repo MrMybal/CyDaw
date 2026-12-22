@@ -57,6 +57,8 @@ public:
         cydaw::base::Text identifier;
         // OSC: where it listens (0: nowhere), where it answers.
         int listenPort {};
+        // Heard from the other machines too (a tablet, a phone).
+        bool network {};
         cydaw::base::Text sendHost { "127.0.0.1" };
         int sendPort {};
         // OSC: /cydaw/<target> moves the target itself.
@@ -83,7 +85,7 @@ public:
     void scanMidi();
     void applyRaw(RawDevice& device);
     void closeRaw(RawDevice& device);
-    RawDevice& addOsc(const cydaw::base::Text& name, int listenPort, const cydaw::base::Text& sendHost, int sendPort);
+    RawDevice& addOsc(const cydaw::base::Text& name, int listenPort, const cydaw::base::Text& sendHost, int sendPort, bool network);
     void removeRaw(std::string_view id);
     // The output that answers an input (the MIDI port of the same name, an
     // OSC socket itself, a plug-in's device itself).

@@ -12,7 +12,9 @@ Variables d'environnement :
   CYDAW_EXE           chemin de CyDAW 2.exe, lance a la demande s'il ne
                       repond pas (defaut : le build agent-graph du projet)
   CYDAW_CONTROL_TOKEN jeton partage avec le DAW (facultatif) : le DAW lance
-                      par ce serveur l'exige dans chaque requete
+                      par ce serveur l'exige dans chaque requete. Sans lui,
+                      CyDAW en tire un par session et ce serveur le lit dans
+                      <reglages>/CyDAW/control-<port>.token : rien a regler
   CYDAW_LAUNCH_ARGS   arguments de plus pour le DAW lance par ce serveur
                       (les tests : --silent, session cachee et muette)
 """
@@ -105,25 +107,30 @@ TOOLS = [
     },
     {
         "name": "render_arrangement",
-        "description": ("Export or preview the current arrangement offline as 48 kHz 24-bit WAV. "
+        "description": ("Export or preview the current arrangement offline, by default as 48 kHz 24-bit WAV. "
+                        "The extension of path (.wav, .flac, .aiff, .ogg) chooses the format of a single file, format that of stems. "
                         "Submit once, keep jobId and poll render_status until completed, failed or cancelled. "
                         "Default is the stereo master. Use track for a single stem. "
                         "Use from/to OR ranges in seconds. Earlier audio is processed to preserve effect tails."),
         "inputSchema": {"type": "object", "required": ["path"], "properties": {
-            "path": {"type": "string", "minLength": 1, "description": "New absolute .wav path in the allowed folder. For stems use an existing directory."},
+            "path": {"type": "string", "minLength": 1, "description": "New absolute .wav, .flac, .aiff or .ogg path in the allowed folder. For stems use an existing directory."},
+            "sampleRate": {"type": "integer", "enum": [44100, 48000, 88200, 96000, 176400, 192000], "description": "Default 48000. An excerpt taken with sourceJobId keeps its master's rate."},
+            "bitsPerSample": {"type": "integer", "enum": [16, 24, 32], "description": "Default 24. 32 is floating point, in a WAV only."},
+            "format": {"type": "string", "enum": ["wav", "flac", "aiff", "ogg"], "description": "Of the stems, default wav. For a single file, the extension of path decides."},
             "from": dict(RENDER_TIME, description="Inclusive start in seconds, default 0."),
             "to": dict(RENDER_TIME, description="Exclusive end in seconds, default arrangement length. Include any desired tail."),
             "ranges": {"type": "array", "minItems": 1, "maxItems": 64, "items": RENDER_RANGE,
-                       "description": "Join ordered non-overlapping excerpts into one WAV per output, without gaps. Omit from/to at the top level."},
+                       "description": "Join ordered non-overlapping excerpts into one file per output, without gaps. Omit from/to at the top level."},
             "sourceJobId": dict(JOB_ID, description="Fast preview with ranges only. Extract the exact audio from an unchanged completed stereo master rendered from 0. Ignores subsequent edits. Omit to render the current session."),
-            "stems": {"type": "boolean", "description": "Write separate track WAVs into path, default false."},
+            "stems": {"type": "boolean", "description": "Write one file per track into path, default false."},
             "track": dict(TRACK, description="Optional MIDI or audio track for an isolated output. Omit for the master mix."),
             "analyze": {"type": "boolean", "description": "Measure the resulting stereo master (up to 600 s) in integrated LUFS, estimated 4x true peak dBTP and L/R correlation."}}},
     },
     {
         "name": "render_status",
-        "description": ("Check an offline WAV export by jobId, or recover the latest job by exact path after a lost reply. "
-                        "Progress is 0..1. Only completed confirms verified files. On failed read error. "
+        "description": ("Check an offline export by jobId, or recover the latest job by exact path after a lost reply. "
+                        "Progress is 0..1. Only completed confirms verified files, with their format, sampleRate and bitsPerSample. "
+                        "On failed read error. "
                         "The same instance keeps 32 jobs across reconnects. Never resubmit just because a client timed out."),
         "inputSchema": {"type": "object", "properties": {"jobId": JOB_ID, "path": {"type": "string", "minLength": 1}}},
     },
@@ -540,7 +547,7 @@ TOOLS = [
                         "track/<cle>/volume|pan|mute|solo|arm, track/selected/..., master/volume, "
                         "param/<cle>/<binding>, dj/A..D/play|cue|sync|gain|high|mid|low|filter|"
                         "fader|killHigh|killMid|killLow|pfl, dj/crossfader, dj/master). action : "
-                        "status (defaut), scan, add_osc {name, port, host, sendPort}, set_raw "
+                        "status (defaut), scan, add_osc {name, port, host, sendPort, network}, set_raw "
                         "{device, enabled, notes, port, host, sendPort, cydawAddresses}, remove_raw, "
                         "inject {device, address, value} (comme recu), add_virtual {name, input, "
                         "output} (sans nom : celui du materiel), set_virtual {device, name, input, "
@@ -577,7 +584,8 @@ TOOLS = [
         "description": ("La Fonderie, editeur de sons multipiste (comme un Sound Forge) : des "
                         "sessions en onglets (tab : l'index), des pistes (track : l'index) avec des "
                         "clips (id). action : status (defaut), open {file : un son ou une session "
-                        ".cyfoundry}, new {rate, name}, close, import {file, track (-1 : nouvelle "
+                        ".cyfoundry}, new {rate, name}, close {discard : vrai pour perdre ce qui "
+                        "n'est pas enregistre, refuse sinon}, import {file, track (-1 : nouvelle "
                         "piste), at}, add_track, remove_track {track}, track {track, gainDb, pan, "
                         "mute, solo, name}, clip {id, start, offset, length, fadeIn, fadeOut, "
                         "gainDb, toTrack, delete}, select {start, end, seconds: true pour des "
@@ -608,7 +616,9 @@ TOOLS = [
                                        "do": {"type": "string"}, "index": {"type": "integer"},
                                        "tracks": {"type": "array"}, "id": {"type": "integer"},
                                        "toTrack": {"type": "integer"}, "duration": {"type": "number"},
-                                       "eachTrack": {"type": "boolean"}, "show": {"type": "boolean"}}},
+                                       "eachTrack": {"type": "boolean"}, "show": {"type": "boolean"},
+                                       "discard": {"type": "boolean",
+                                                   "description": "close only: give up unsaved work. Only when the person asked for it."}}},
     },
     {
         "name": "processing",
@@ -644,6 +654,7 @@ TOOLS = [
                         "assign {trackId,groupId}, video {file,start,sourceIn,duration,fps,remove}, video_audio, "
                         "view {start,seconds:fenetre visible en secondes,snap,length:duree projet}. "
                         "Pour les actions de clips, seconds:true convertit les valeurs temporelles en secondes. "
+                        "close refuse une session non enregistree, sauf discard:true. "
                         "show:true ouvre le mode. Le statut fournit les IDs et le routage reste dans processing."),
         "inputSchema": {"type": "object", "properties": {
             "action": {"type": "string"}, "show": {"type": "boolean"}, "tab": {"type": "integer"},
@@ -1387,7 +1398,9 @@ TOOLS = [
         "name": "set_midi_clip",
         "description": ("Regle un clip MIDI : startBeats (sa place dans "
                         "l'arrangement), scene (le ranger dans cette case du lanceur, "
-                        "-1 pour le rendre a l'arrangement), longueur, bouclage, name, "
+                        "-1 pour le rendre a l'arrangement), longueur, bouclage (la boucle "
+                        "va de loopStartBeats a loopEndBeats, dans le clip ; plus long que sa "
+                        "boucle, un clip de l'arrangement la rejoue jusqu'a sa fin), name, "
                         "colour (#rrggbb)."),
         "inputSchema": {"type": "object",
                         "properties": {"track": TRACK,
@@ -1396,6 +1409,8 @@ TOOLS = [
                                        "scene": {"type": "integer"},
                                        "lengthBeats": {"type": "number"},
                                        "looping": {"type": "boolean"},
+                                       "loopStartBeats": {"type": "number"},
+                                       "loopEndBeats": {"type": "number"},
                                        "name": {"type": "string"},
                                        "colour": {"type": "string"}},
                         "required": ["track"]},
@@ -1553,9 +1568,11 @@ TOOLS = [
     },
     {
         "name": "launch_scene",
-        "description": "Lance une scene du lanceur (0 = premiere).",
+        "description": ("Lance une scene du lanceur (0 = premiere). La reponse dit par piste ce "
+                        "qui joue (scene) et ce qui attend de partir (pending, -1 : rien) ; "
+                        "query : true lit sans rien lancer (scene est alors ignoree)."),
         "inputSchema": {"type": "object",
-                        "properties": {"scene": {"type": "integer"}},
+                        "properties": {"scene": {"type": "integer"}, "query": {"type": "boolean"}},
                         "required": ["scene"]},
     },
     {
@@ -2027,7 +2044,11 @@ TOOLS = [
     {
         "name": "audio_settings",
         "description": ("Le periphérique audio courant (type, sorties, entrees, "
-                        "frequence, taille de bloc, latence) et ceux disponibles."),
+                        "frequence, taille de bloc, latence) et ceux disponibles. "
+                        "Aussi : overloads (blocs rendus trop tard depuis l'ouverture), cpuUsage, "
+                        "lostDevice (la carte son debranchee, si c'est le cas), parallelRendering et "
+                        "renderThreads, tracksRenderedTogether, chainsResting (chaines d'effets au "
+                        "repos, sans son a traiter), recordingLatencySamples et recordingOffsetMs."),
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -2041,13 +2062,74 @@ TOOLS = [
     },
     {
         "name": "set_audio_device",
-        "description": "Change le periphérique audio : type, output, input, sampleRate, bufferSize.",
+        "description": ("Change le periphérique audio : type, output, input, sampleRate, bufferSize. "
+                        "recordingOffsetMs deplace les prises a venir (-500..500 ms, en plus de la "
+                        "latence annoncee) ; parallelRendering calcule les pistes sur plusieurs "
+                        "coeurs. Ces deux-la seuls ne touchent pas a la carte son."),
         "inputSchema": {"type": "object",
                         "properties": {"type": {"type": "string"},
                                        "output": {"type": "string"},
                                        "input": {"type": "string"},
                                        "sampleRate": {"type": "number"},
-                                       "bufferSize": {"type": "integer"}}},
+                                       "bufferSize": {"type": "integer"},
+                                       "recordingOffsetMs": {"type": "number", "minimum": -500, "maximum": 500},
+                                       "parallelRendering": {"type": "boolean"}}},
+    },
+    {
+        "name": "missing_files",
+        "description": ("Ce que le projet ne trouve pas : sons (audio), plug-ins (plugins, avec la "
+                        "raison) et serveurs du reseau non contactes (servers). action : list "
+                        "(defaut), retry (regarder de nouveau), locate {file : le son manquant, "
+                        "found : ou il est ; ses voisins sont cherches au meme endroit}, search "
+                        "{folder : cherche en tache de fond, searching dit si c'est en cours, "
+                        "lastFound combien sont revenus}, stop, allow_server {server}, start {track, "
+                        "plugin : son rang, found : un autre fichier, keepSettings : vrai par "
+                        "defaut} : charger un plug-in reste arrete. N'utiliser allow_server que "
+                        "sur demande explicite de la personne : Windows presente ses identifiants "
+                        "au serveur contacte."),
+        "inputSchema": {"type": "object",
+                        "properties": {"action": {"type": "string",
+                                                  "enum": ["list", "retry", "locate", "search", "stop",
+                                                           "allow_server", "start"]},
+                                       "file": {"type": "string"}, "found": {"type": "string"},
+                                       "folder": {"type": "string"}, "server": {"type": "string"},
+                                       "track": TRACK, "plugin": {"type": "integer", "minimum": 0},
+                                       "keepSettings": {"type": "boolean"}}},
+    },
+    {
+        "name": "arrangement_edit",
+        "description": ("Les gestes de l'arrangement sur plusieurs clips, audio et MIDI ensemble : "
+                        "select, copy, cut, paste, duplicate, split, delete, trim (action, defaut "
+                        "status). clips choisit la selection, [{track, clip : son id, midi}] ; sans "
+                        "lui, la selection courante sert. track (rang parmi les pistes montrees, ou "
+                        "nom) : la piste choisie, ou coller. at, en secondes : ou coller, couper, ou "
+                        "poser le bord edge (left ou right) de trim ; paste et split prennent sinon "
+                        "la tete de lecture. Repond la selection et le nombre de clips copies ; "
+                        "chaque geste s'annule avec undo."),
+        "inputSchema": {"type": "object",
+                        "properties": {"action": {"type": "string",
+                                                  "enum": ["status", "select", "copy", "cut", "paste",
+                                                           "duplicate", "split", "delete", "trim"]},
+                                       "clips": {"type": "array",
+                                                 "items": {"type": "object",
+                                                           "properties": {"track": {"type": ["integer", "string"]},
+                                                                          "clip": {"type": "string"},
+                                                                          "midi": {"type": "boolean"}},
+                                                           "required": ["track", "clip"]}},
+                                       "track": {"type": ["integer", "string"]},
+                                       "at": {"type": "number", "minimum": 0},
+                                       "edge": {"type": "string", "enum": ["left", "right"]}}},
+    },
+    {
+        "name": "question",
+        "description": ("La question que l'interface pose (travail non enregistre, par exemple) : open, "
+                        "text, answers, et unsaved : reste-t-il du travail non enregistre. ask : quit "
+                        "ou close_tab (Fonderie, Cinema) la fait poser comme en fermant. answer "
+                        "repond a sa place, par un des mots de answers : ne le faire que si la "
+                        "personne a dit quoi repondre, discard perd le travail."),
+        "inputSchema": {"type": "object",
+                        "properties": {"ask": {"type": "string", "enum": ["quit", "close_tab"]},
+                                       "answer": {"type": "string"}}},
     },
     {
         "name": "import_midi",
@@ -2312,10 +2394,53 @@ for _tool in TOOLS:
         _tool["inputSchema"]["properties"]["graph"] = {
             "type": "string", "description": "modulation : le graphe de modulation de la piste (LFO, macros, calculs)"}
 
+def token_files():
+    """Les fichiers ou une session de CyDAW depose le jeton de son port : la
+    copie portable designee par CYDAW_EXE d'abord, puis les reglages de
+    l'utilisateur."""
+    name = os.path.join("CyDAW", "control-%d.token" % PORT)
+    folder = os.path.dirname(os.path.abspath(EXE))
+    files = []
+    if os.path.isfile(os.path.join(folder, "_cyinstall", "portable.json")):
+        files.append(os.path.join(folder, "UserData", "config", name))
+    if os.name == "nt":
+        settings = os.environ.get("APPDATA")
+    elif sys.platform == "darwin":
+        settings = os.path.expanduser("~/Library/Application Support")
+    else:
+        settings = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    if settings:
+        files.append(os.path.join(settings, name))
+    return files
+
+
+def tokens():
+    """Les jetons a presenter, relus a chaque requete : CyDAW en change a
+    chaque session."""
+    found = [TOKEN] if TOKEN else []
+    for path in token_files():
+        try:
+            with open(path, encoding="utf-8") as stream:
+                token = stream.read(4096).strip()
+        except (OSError, ValueError):
+            continue
+        if token and token not in found:
+            found.append(token)
+    return found or [""]
+
+
 def daw_request(command, timeout=60.0):
     """Une requete au port de controle, une reponse."""
-    if TOKEN:
-        command = dict(command, token=TOKEN)
+    reply = None
+    for token in tokens():
+        reply = daw_exchange(dict(command, token=token) if token else command, timeout)
+        # Refusee avant d'etre lue : la suivante ne la fait pas deux fois.
+        if reply.get("ok", False) or "no valid token" not in str(reply.get("error", "")):
+            break
+    return reply
+
+
+def daw_exchange(command, timeout):
     with socket.create_connection((HOST, PORT), timeout=5.0) as connection:
         connection.settimeout(timeout)
         connection.sendall((json.dumps(command) + "\n").encode("utf-8"))
@@ -2329,15 +2454,26 @@ def daw_request(command, timeout=60.0):
                 break
     text = b"".join(chunks).decode("utf-8").strip()
     if not text:
-        raise DawUnavailable("CyDAW a ferme la connexion sans repondre")
-    return json.loads(text)
+        raise DawUnavailable("le programme qui ecoute sur le port %d a ferme la connexion sans "
+                             "repondre : est-ce bien CyDAW ? (CYDAW_CONTROL_PORT)" % PORT)
+    try:
+        reply = json.loads(text)
+    except ValueError:
+        reply = None
+    if not isinstance(reply, dict):
+        raise DawUnavailable("le port %d est celui d'un autre programme que CyDAW "
+                             "(CYDAW_CONTROL_PORT)" % PORT)
+    return reply
 
 
 def daw_alive():
     try:
-        return daw_request({"cmd": "ping"}, timeout=5.0).get("ok", False)
+        reply = daw_request({"cmd": "ping"}, timeout=5.0)
     except (OSError, ValueError, DawUnavailable):
         return False
+    if "no valid token" in str(reply.get("error", "")):
+        raise DawUnavailable("CyDAW repond sur le port %d mais refuse la requete : %s" % (PORT, reply["error"]))
+    return reply.get("ok", False)
 
 
 def port_open():
@@ -2415,9 +2551,9 @@ def call_tool(name, arguments):
         result["finished"] = False
     if name == "quit":
         deadline = time.time() + 15.0
-        while time.time() < deadline and daw_alive():
+        while time.time() < deadline and port_open():
             time.sleep(0.3)
-        result["closed"] = not daw_alive()
+        result["closed"] = not port_open()
     return result
 
 

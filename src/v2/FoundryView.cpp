@@ -138,9 +138,22 @@ cydaw::base::TextList FoundryView::unsaved() const
 {
     cydaw::base::TextList names;
     for (const auto& tab : tabs_)
-        if (tab.document->dirty() || (tab.processing && tab.processingRevision != tab.processing->revision()))
+        if (unsaved(tab))
             names.add(tab.document->name());
     return names;
+}
+
+bool FoundryView::unsaved(const Tab& tab) const
+{
+    return tab.document->dirty() || (tab.processing && tab.processingRevision != tab.processing->revision());
+}
+
+int FoundryView::tabOf(const FoundryDocument* document) const
+{
+    for (std::size_t i = 0; i < tabs_.size(); ++i)
+        if (tabs_[i].document.get() == document)
+            return static_cast<int>(i);
+    return -1;
 }
 
 // ---- Files -------------------------------------------------------------------------------------
@@ -273,7 +286,7 @@ void FoundryView::newDocument()
     current_ = static_cast<int>(tabs_.size()) - 1;barSelected_=-1;
 }
 
-void FoundryView::save(const bool as)
+void FoundryView::save(const bool as, std::function<void()> then)
 {
     auto* tab = this->tab();
     if (tab == nullptr)
@@ -286,49 +299,60 @@ void FoundryView::save(const bool as)
         if (!as && document.file() != cydaw::base::File()) {
             const auto result = document.save(document.file(), saveBits_);
             report(result.wasOk() ? ui::Ls("Enregistré : ", "Saved: ") + document.name() : result.getErrorMessage(), result.failed());
+            if (result.wasOk() && then)
+                then();
             return;
         }
         const auto folder = document.file() != cydaw::base::File() ? document.file().getParentDirectory() : locations::folder(Location::foundry);
         (void) folder.createDirectory();
         chooser_ = std::make_unique<cydaw::base::FileDialog>(ui::Ls("Enregistrer le son sous", "Save the sound as"),
-                                                       folder.getChildFile(document.name()).withFileExtension("wav"), "*.wav;*.flac;*.aiff;*.ogg");
-        const auto index = current_;
+                                                       document.file() != cydaw::base::File()
+                                                           ? document.file().withFileExtension("wav")
+                                                           : folder.getChildFile(document.name()).withAddedExtension("wav"),
+                                                       "*.wav;*.flac;*.aiff;*.ogg");
         chooser_->launchAsync(cydaw::base::FileDialogFlags::saveMode | cydaw::base::FileDialogFlags::warnAboutOverwriting,
-                              [this, index](const cydaw::base::FileDialog& chooser) {
+                              [this, asked = &document, then = std::move(then)](const cydaw::base::FileDialog& chooser) {
                                   auto file = chooser.getResult();
-                                  if (file == cydaw::base::File() || index < 0 || index >= static_cast<int>(tabs_.size()))
+                                  const auto index = tabOf(asked);
+                                  if (file == cydaw::base::File() || index < 0)
                                       return;
                                   if (!file.hasFileExtension("wav;flac;aif;aiff;ogg"))
-                                      file = file.withFileExtension("wav");
+                                      file = file.withAddedExtension("wav");
                                   commitProcessing(tabs_[static_cast<std::size_t>(index)], true);
                                   const auto result = tabs_[static_cast<std::size_t>(index)].document->save(file, saveBits_);
                                   report(result.wasOk() ? ui::Ls("Enregistré : ", "Saved: ") + file.getFileName() : result.getErrorMessage(),
                                          result.failed());
+                                  if (result.wasOk() && then)
+                                      then();
                               });
         return;
     }
     if (!as && document.sessionFile() != cydaw::base::File()) {
         const auto result = document.saveSession(document.sessionFile());
         report(result.wasOk() ? ui::Ls("Session enregistrée : ", "Session saved: ") + document.name() : result.getErrorMessage(), result.failed());
+        if (result.wasOk() && then)
+            then();
         return;
     }
     const auto folder = locations::folder(Location::foundry);
     (void) folder.createDirectory();
     chooser_ = std::make_unique<cydaw::base::FileDialog>(ui::Ls("Enregistrer la session", "Save the session"),
-                                                   folder.getChildFile(cydaw::base::File::createLegalFileName(document.name())).withFileExtension(cinema_?"cycinema":"cyfoundry"),
+                                                   folder.getChildFile(cydaw::base::File::createLegalFileName(document.name())).withAddedExtension(cinema_?"cycinema":"cyfoundry"),
                                                    cinema_?"*.cycinema":"*.cyfoundry");
-    const auto index = current_;
     chooser_->launchAsync(cydaw::base::FileDialogFlags::saveMode | cydaw::base::FileDialogFlags::warnAboutOverwriting,
-                          [this, index](const cydaw::base::FileDialog& chooser) {
+                          [this, asked = &document, then = std::move(then)](const cydaw::base::FileDialog& chooser) {
                               auto file = chooser.getResult();
-                              if (file == cydaw::base::File() || index < 0 || index >= static_cast<int>(tabs_.size()))
+                              const auto index = tabOf(asked);
+                              if (file == cydaw::base::File() || index < 0)
                                   return;
-                              file = file.withFileExtension(cinema_?"cycinema":"cyfoundry");
+                              file = file.withAddedExtension(cinema_?"cycinema":"cyfoundry");
                               commitProcessing(tabs_[static_cast<std::size_t>(index)], true);
                               const auto result = tabs_[static_cast<std::size_t>(index)].document->saveSession(file);
                               report(result.wasOk() ? ui::Ls("Session enregistrée : ", "Session saved: ") + file.getFileName()
                                                     : result.getErrorMessage(),
                                      result.failed());
+                              if (result.wasOk() && then)
+                                  then();
                           });
 }
 
@@ -341,18 +365,18 @@ void FoundryView::chooseExport()
     (void) folder.createDirectory();
     chooser_ = std::make_unique<cydaw::base::FileDialog>(ui::Ls("Exporter le mixage", "Export the mix"),
                                                    folder.getChildFile(cydaw::base::File::createLegalFileName(tab->document->name()))
-                                                       .withFileExtension("wav"),
+                                                       .withAddedExtension("wav"),
                                                    "*.wav;*.flac;*.aiff;*.ogg");
-    const auto index = current_;
     const auto start = hasSelection(*tab) ? tab->selectionStart : std::int64_t {};
     const auto end = hasSelection(*tab) ? tab->selectionEnd : std::int64_t {};
     chooser_->launchAsync(cydaw::base::FileDialogFlags::saveMode | cydaw::base::FileDialogFlags::warnAboutOverwriting,
-                          [this, index, start, end](const cydaw::base::FileDialog& chooser) {
+                          [this, asked = static_cast<const FoundryDocument*>(tab->document.get()), start, end](const cydaw::base::FileDialog& chooser) {
                               auto file = chooser.getResult();
-                              if (file == cydaw::base::File() || index < 0 || index >= static_cast<int>(tabs_.size()))
+                              const auto index = tabOf(asked);
+                              if (file == cydaw::base::File() || index < 0)
                                   return;
                               if (!file.hasFileExtension("wav;flac;aif;aiff;ogg"))
-                                  file = file.withFileExtension("wav");
+                                  file = file.withAddedExtension("wav");
                               commitProcessing(tabs_[static_cast<std::size_t>(index)], true);
                               const auto result = tabs_[static_cast<std::size_t>(index)].document->exportMix(file, saveBits_, start, end);
                               report(result.wasOk() ? ui::Ls("Mixage exporté : ", "Mix exported: ") + file.getFileName() : result.getErrorMessage(),
@@ -371,7 +395,69 @@ void FoundryView::closeTab(const int index)
     barSelected_=-1;
     if (playingTab_ > index)
         --playingTab_;
+    // The tab in front stays in front when one before it goes.
+    if (current_ > index)
+        --current_;
     current_ = std::min(current_, static_cast<int>(tabs_.size()) - 1);
+}
+
+void FoundryView::requestClose(const int index)
+{
+    if (index < 0 || index >= static_cast<int>(tabs_.size()))
+        return;
+    // A script being written in its effects goes with it.
+    if (const auto& tab = tabs_[static_cast<std::size_t>(index)];
+        tab.processing != nullptr && tab.processing->askAboutScript([this, asked = tab.document.get()] { closeNext_ = asked; }))
+        return;
+    if (!unsaved(tabs_[static_cast<std::size_t>(index)])) {
+        closeTab(index);
+        return;
+    }
+    // Shown while it is asked about, so the answer is about what one sees.
+    if (current_ != index && playingTab_ == current_)
+        stop();
+    current_ = index;
+    barSelected_ = -1;
+    closing_ = tabs_[static_cast<std::size_t>(index)].document.get();
+    closePromptRequested_ = true;
+}
+
+void FoundryView::drawClosePrompt()
+{
+    if (closePromptRequested_) {
+        closePromptRequested_ = false;
+        ImGui::OpenPopup("##foundryClose");
+    }
+    if (!ImGui::BeginPopupModal("##foundryClose", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar))
+        return;
+    const auto index = tabOf(closing_);
+    if (index < 0) {
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+    ImGui::PushFont(theme::boldFont(), ImGui::GetStyle().FontSizeBase * 1.1f);
+    ImGui::Text("%s « %s » ?", L("Enregistrer les modifications de", "Save the changes to"),
+                tabs_[static_cast<std::size_t>(index)].document->name().toRawUTF8());
+    ImGui::PopFont();
+    ImGui::TextDisabled("%s", L("Sinon, elles seront perdues.", "Otherwise they are lost."));
+    ImGui::Spacing();
+    const ImVec2 button(dp(130.0f), 0.0f);
+    state_.ask(tabs_[static_cast<std::size_t>(index)].document->name(), { "save", "discard", "cancel" }, ImGui::GetFrameCount());
+    if (ui::primaryButton(L("Enregistrer", "Save"), button) || ImGui::IsKeyPressed(ImGuiKey_Enter, false) || state_.answered("save")) {
+        current_ = index;
+        ImGui::CloseCurrentPopup();
+        save(false, [this, asked = closing_] { closeTab(tabOf(asked)); });
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(L("Ne pas enregistrer", "Don't save"), button) || state_.answered("discard")) {
+        ImGui::CloseCurrentPopup();
+        closeTab(index);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(L("Annuler", "Cancel"), button) || ImGui::IsKeyPressed(ImGuiKey_Escape, false) || state_.answered("cancel"))
+        ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
 }
 
 // ---- What is picked ----------------------------------------------------------------------------
@@ -1053,6 +1139,7 @@ void FoundryView::syncProcessing(Tab& tab)
     const auto initial = !tab.processing;
     if(!tab.processing) {
         tab.processing=std::make_shared<ModeProcessing>(&host_);
+        tab.processing->askThrough(state_);
         tab.processing->restore(tab.document->processing());
         auto* device=studio_.engine().deviceManager().getCurrentAudioDevice();
         tab.processing->prepare(device?device->getCurrentSampleRate():48000,device?device->getCurrentBufferSizeSamples():512);
@@ -1128,6 +1215,9 @@ void FoundryView::drawClipInspector(Tab& tab)
 
 void FoundryView::draw()
 {
+    // Its script answered for: the tab now (not while its editor was drawn).
+    if (const auto* next = std::exchange(closeNext_, nullptr))
+        requestClose(tabOf(next));
     if(cinema_){drawCinema();return;}
     if (state_.foundryOpen) {
         const auto file = *state_.foundryOpen;
@@ -1162,6 +1252,7 @@ void FoundryView::draw()
         return;
     }
     drawTabs();
+    drawClosePrompt();
     auto* current = tab();
     if (current == nullptr)
         return;
@@ -1253,7 +1344,7 @@ void FoundryView::drawTabs()
     ui::tooltip(L("Nouvelle session", "New session"));
     ImGui::EndTabBar();
     if (close >= 0)
-        closeTab(close);
+        requestClose(close);
 }
 
 void FoundryView::drawToolbar(Tab& tab)
@@ -1801,7 +1892,7 @@ void FoundryView::clipMenu(Tab& tab)
         return;
     }
     ImGui::Separator();
-    if (ImGui::MenuItem(L("Supprimer le clip", "Delete the clip"), "Suppr")) {
+    if (ImGui::MenuItem(L("Supprimer le clip", "Delete the clip"), L("Suppr", "Del"))) {
         auto next = session;
         auto& clips = next.tracks[static_cast<std::size_t>(track)].clips;
         clips.erase(clips.begin() + index);
@@ -2175,7 +2266,7 @@ void FoundryView::drawTracks(Tab& tab, const ImVec2 size)
             paste(tab, false);
         if (ImGui::MenuItem(L("Coller en mixant", "Paste mixed"), "Ctrl+Maj+V", false, clipboard_.has_value()))
             paste(tab, true);
-        if (ImGui::MenuItem(L("Supprimer", "Delete"), "Suppr", false, selected))
+        if (ImGui::MenuItem(L("Supprimer", "Delete"), L("Suppr", "Del"), false, selected))
             remove(tab);
         if (ImGui::MenuItem(L("Rogner", "Crop"), "Ctrl+T", false, selected))
             crop(tab);
@@ -2774,7 +2865,14 @@ cydaw::base::Value FoundryView::command(const cydaw::base::Value& request)
         tabs_.push_back(std::move(created));
         current_ = static_cast<int>(tabs_.size()) - 1;
     } else if (action == "close") {
-        closeTab(current_);
+        // Work not saved is not thrown away without being told to.
+        if (tab != nullptr && tab->processing != nullptr && tab->processing->scriptUnsaved()
+            && !static_cast<bool>(request.getProperty("discard", false)))
+            error = "a script of \"" + tab->document->name() + "\" is not saved: save it first, or close it with discard: true";
+        else if (tab != nullptr && unsaved(*tab) && !static_cast<bool>(request.getProperty("discard", false)))
+            error = "\"" + tab->document->name() + "\" is not saved: save it first, or close it with discard: true";
+        else
+            closeTab(current_);
     } else if (action == "import") {
         if ((error = needTab()).isEmpty())
             if (!importFile(*tab, cydaw::base::File(request.getProperty("file", cydaw::base::Value()).toString()), trackOf("track", -1), frameOf("at", tab->cursor)))
@@ -2962,7 +3060,7 @@ cydaw::base::Value FoundryView::command(const cydaw::base::Value& request)
             const auto file = path.isNotEmpty() ? cydaw::base::File(path) : tab->document->sessionFile();
             if (file == cydaw::base::File())
                 error = "path: where to save it";
-            else if (const auto result = tab->document->saveSession(file.withFileExtension(cinema_?"cycinema":"cyfoundry")); result.failed())
+            else if (const auto result = tab->document->saveSession(file.withAddedExtension(cinema_?"cycinema":"cyfoundry")); result.failed())
                 error = result.getErrorMessage();
         }
     } else if (action == "export") {

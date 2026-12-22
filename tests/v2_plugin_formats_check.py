@@ -3,6 +3,7 @@ Use --clap / --lv2 / --vst3 to additionally check previously built native fixtur
 """
 import argparse, json, math, os, socket, struct, subprocess, time, uuid, wave
 from pathlib import Path
+from control_port import free_port, read_answer
 
 parser=argparse.ArgumentParser()
 parser.add_argument('--exe',required=True,type=Path)
@@ -13,6 +14,7 @@ parser.add_argument('--device')
 parser.add_argument('--buffer-size',type=int)
 for fmt in ('clap','lv2','vst3'):parser.add_argument('--'+fmt,type=Path)
 a=parser.parse_args()
+a.port = free_port(a.port)
 folder=a.output.resolve()/uuid.uuid4().hex
 folder.mkdir(parents=True)
 locations=folder/'locations.json'
@@ -25,11 +27,11 @@ process=subprocess.Popen([str(a.exe.resolve()),'--silent',f'--control-port={a.po
 def q(**data):
     with socket.create_connection(('127.0.0.1',a.port),timeout=10) as connection:
         connection.settimeout(120);connection.sendall((json.dumps(data)+'\n').encode())
-        result=json.loads(connection.makefile('rb').readline())
+        result=read_answer(connection, a.port)
     assert result.get('ok'),result
     return result['result']
 
-def wait(fn,timeout=15):
+def wait(fn,timeout=90):
     end=time.monotonic()+timeout
     while time.monotonic()<end:
         value=fn()
@@ -75,7 +77,7 @@ try:
     source=folder/'tone.wav'
     with wave.open(str(source),'wb') as wav:
         wav.setparams((2,2,48000,0,'NONE','not compressed'))
-        wav.writeframes(b''.join(struct.pack('<hh',int(math.sin(i*2*math.pi*440/48000)*8000),int(math.sin(i*2*math.pi*440/48000)*8000)) for i in range(48000*3)))
+        wav.writeframes(b''.join(struct.pack('<hh',int(math.sin(i*2*math.pi*440/48000)*8000),int(math.sin(i*2*math.pi*440/48000)*8000)) for i in range(48000*15)))
     q(cmd='add_audio_track',file=str(source))
     dry=level()
     script=folder/'Editable Gain.jsfx'

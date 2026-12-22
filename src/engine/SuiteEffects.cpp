@@ -218,7 +218,7 @@ public:
         lookahead_ = std::max(1, static_cast<int>(std::lround(suite::finitionLookaheadMs * 0.001 * rate_)));
         for (auto& channel : state_)
             channel.delay.prepare(static_cast<std::size_t>(lookahead_) + 4);
-        required_.assign(static_cast<std::size_t>(lookahead_) + 1, 1.0);
+        required_.prepare(static_cast<std::size_t>(lookahead_) + 1);
         designed_.fill(-1.0e9f);
         reset();
     }
@@ -233,8 +233,7 @@ public:
             channel.delay.reset();
         }
         envelopes_ = {};
-        std::fill(required_.begin(), required_.end(), 1.0);
-        cursor_ = 0;
+        required_.clear();
         limiterGain_ = 1.0;
     }
 
@@ -274,6 +273,7 @@ public:
         // Reaching the gain the peak needs in about the lookahead.
         const auto limiterAttack = std::exp(-3.0 / static_cast<double>(lookahead_));
         const auto lag = static_cast<double>(lookahead_);
+        const auto required = static_cast<std::size_t>(lookahead_) + 1;
         std::array<std::array<double, finitionBands>, kChannels> bands {};
         std::array<double, kChannels> sound {};
         for (std::uint32_t frame = 0; frame < frames; ++frame) {
@@ -332,11 +332,7 @@ public:
                 loudest = std::max(loudest, std::abs(sound[channel]));
                 state_[channel].delay.push(sound[channel]);
             }
-            required_[static_cast<std::size_t>(cursor_)] = maximizerOn && loudest > ceiling ? ceiling / loudest : 1.0;
-            cursor_ = (cursor_ + 1) % static_cast<int>(required_.size());
-            auto wanted = 1.0;
-            for (const auto need : required_)
-                wanted = std::min(wanted, need);
+            const auto wanted = required_.push(maximizerOn && loudest > ceiling ? ceiling / loudest : 1.0, required);
             limiterGain_ = wanted + (wanted < limiterGain_ ? limiterAttack : limiterRelease) * (limiterGain_ - wanted);
             for (std::size_t channel = 0; channel < channels; ++channel) {
                 auto y = state_[channel].delay.read(lag) * (maximizerOn ? limiterGain_ : 1.0);
@@ -383,8 +379,8 @@ private:
     std::array<ChannelState, kChannels> state_ {};
     std::array<float, suite::finitionParameterCount> designed_ {};
     std::array<double, suite::finitionBands> envelopes_ {};
-    std::vector<double> required_;
-    int cursor_ {};
+    // The gains the peaks ahead need.
+    SlidingMinimum required_;
     int lookahead_ { 72 };
     double limiterGain_ { 1.0 };
 };

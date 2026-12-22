@@ -3544,6 +3544,8 @@ cydaw::engine::NativeDspGraph GraphDocument::buildNativeDspGraph(
   NodeId generatedId = nextNodeId_;
   for (const auto &node : nodes_)
     generatedId = std::max(generatedId, node.id + 1);
+  // From here on, numbers given anew each time: no card's own.
+  graph.firstGeneratedId = generatedId;
 
   const auto connectExpansions =
       [&graph](const Expansion &source, const Expansion &destination,

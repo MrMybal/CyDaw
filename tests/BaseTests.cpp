@@ -1,4 +1,5 @@
 #include <cydaw/base/Image.h>
+#include <cydaw/base/PathTrust.h>
 #include "../src/app/NativeDspRuntime.h"
 #include <cydaw/base/Properties.h>
 #include <cydaw/base/Value.h>
@@ -156,6 +157,54 @@ int main() {
               "preferences reload");
     }
     require(settings.deleteFile(), "remove private settings");
+    {
+      // A whole file replaced in one step: the old one stays when it fails.
+      const auto folder = File::createTempFile("-atomic");
+      require(folder.createDirectory().wasOk(), "atomic writes fixture");
+      const auto target = folder.getChildFile("Session.cyfoundry");
+      require(target.replaceWithText("first") &&
+                  target.loadFileAsString() == "first",
+              "a new file is written whole");
+      require(target.replaceWithText("second, longer") &&
+                  target.loadFileAsString() == "second, longer",
+              "an old file is replaced whole");
+      require(target.replaceWithData(nullptr, 0) && target.existsAsFile() &&
+                  target.getSize() == 0,
+              "an empty file is a content too");
+      require(target.replaceWithText("kept"), "the content to keep");
+#if defined(_WIN32)
+      {
+        // Held open by a reader that lets nobody replace it.
+        const auto reader = target.createInputStream();
+        require(reader != nullptr, "a reader on the old file");
+        if (!target.replaceWithText("lost"))
+          require(target.loadFileAsString() == "kept",
+                  "a refused replacement leaves the old content");
+        else
+          require(target.loadFileAsString() == "lost",
+                  "an accepted replacement is whole");
+      }
+      require(target.replaceWithText("kept"), "replaced once let go");
+#endif
+      require(!folder.replaceWithText("a folder"),
+              "a folder is no file to replace");
+      require(!folder.getChildFile("missing/none.txt").replaceWithText("x"),
+              "no folder, no file");
+      require(folder.findChildFiles(File::findFilesAndDirectories, false)
+                      .size() == 1,
+              "no temporary file is left behind");
+      require(folder.getChildFile("Song v1.2")
+                          .withAddedExtension(".cydaw")
+                          .getFileName() == "Song v1.2.cydaw" &&
+                  folder.getChildFile("Song v1.CyDAW")
+                          .withAddedExtension("cydaw")
+                          .getFileName() == "Song v1.CyDAW" &&
+                  folder.getChildFile("Song")
+                          .withAddedExtension("cydaw")
+                          .getFileName() == "Song.cydaw",
+              "a dot in a name is not its extension");
+      require(folder.deleteRecursively(), "remove atomic writes fixture");
+    }
     auto xml =
         XmlDocument::parse("<track><clip name='a'/><clip name='b'/></track>");
     require(xml && xml->getChildWithTagNameIterator("clip").size() == 2 &&
@@ -164,6 +213,23 @@ int main() {
     require(!XmlDocument::parse("<broken>"), "invalid XML rejected");
     auto folder=File::createTempFile("-files");require(folder.createDirectory().wasOk(),"file mask fixture");require(folder.getChildFile("one.wav").create()&&folder.getChildFile("two.FLAC").create()&&folder.getChildFile("ignore.txt").create(),"file mask inputs");require(folder.findChildFiles(File::findFiles,false,"*.wav;*.flac").size()==2,"multiple extension filter retains MIDI stems");require(folder.deleteRecursively(),"remove file mask fixture");
   require(file.deleteFile(), "remove private test project");
+    // The servers a text names, and what only looks like one.
+    const auto hosts = [](std::string_view text) {
+      std::vector<std::string> named;
+      path_trust::forEachHost(text, [&named](const std::string& host) { named.push_back(host); });
+      return named;
+    };
+    using Names = std::vector<std::string>;
+    require(hosts(R"(\\Nas\music\kick.wav)") == Names{"nas"} && hosts("//nas/music/kick.wav") == Names{"nas"}, "a share is a server");
+    require(hosts(R"(\\host@8080\dav\x)") == Names{"host@8080"}, "a web share too");
+    require(hosts(R"(\\?\UNC\far\share\x.wav)").back() == "far", "a device path names its server");
+    require(hosts(R"({"sample":"\\\\nas\\kit\\a.wav"})") == Names{"nas"}, "a path kept as JSON in a text");
+    require(hosts(R"({"sample":"\u005c\u005cn\u0061s\u005ckit\u005ca.wav"})") == Names{"nas"}, "whatever way it is written");
+    require(hosts("<region> sample=\\\\nas\\kit\\a.wav") == Names{"nas"}, "a path in an SFZ text");
+    require(hosts("\\\\n\xc3\xa9o\\kit\\a.wav") == Names{"n_o"}, "a name that is not ASCII, as hostOf gives it");
+    require(hosts("AAAA//mugx/uplt+s0s//ab/cd").empty(), "base64 names no server");
+    require(hosts("C:/kits//deep/kick.wav").empty() && hosts("https://example.org/a/b").empty(), "neither do two slashes in a path, nor an address");
+    require(hosts("//----/ a script /----//").empty(), "nor a line in a script");
     std::cout << "CyDaw original text/document/DSP state passed without JUCE\n";
     return 0;
   } catch (const std::exception &e) {

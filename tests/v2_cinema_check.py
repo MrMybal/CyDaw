@@ -3,12 +3,13 @@ Verifies audio, buses, MIDI, automation, persistence, UI editing, video and MTC/
 """
 import argparse,json,math,socket,struct,subprocess,time,uuid,wave
 from pathlib import Path
-from PIL import Image
+from control_port import needs, read_answer
+Image = needs('PIL.Image', 'Pillow')
 p=argparse.ArgumentParser();p.add_argument('--port',type=int,required=True);p.add_argument('--output',type=Path,required=True);p.add_argument('--ffmpeg',required=True);a=p.parse_args()
 folder=a.output.resolve()/uuid.uuid4().hex;folder.mkdir(parents=True)
 def q(**data):
     with socket.create_connection(('127.0.0.1',a.port),timeout=10) as s:
-        s.settimeout(120);s.sendall((json.dumps(data)+'\n').encode());v=json.loads(s.makefile('rb').readline())
+        s.settimeout(120);s.sendall((json.dumps(data)+'\n').encode());v=read_answer(s, a.port)
     assert v.get('ok'),v
     return v['result']
 def c(**data):return q(cmd='cinema',**data)

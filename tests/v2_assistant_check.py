@@ -400,7 +400,20 @@ def run(args, folder, provider):
     authenticated = dict(env, CYDAW_MCP_TOKEN=token)
     settings = folder / "Roaming/CyDAW/Assistant/mcp-settings.json"
 
-    # Both a fresh configuration and an existing one without a profile use Free.
+    # A new installation starts Protected: no token, no server; and no edits.
+    port = free_port()
+    with instance(args.exe, authenticated, f"--mcp-port={port}"):
+        peer = ExternalMcp(port, token)
+        wait_for(peer.connect, 18, "new installation, Protected")
+        assert error_code(peer.tool("set_tempo", {"bpm": 127})) == "AccessDenied"
+
+    # One that already ran without choosing keeps Free, as does an existing
+    # configuration without a profile.
+    installed = folder / "Roaming/CyDAW/CyDAW.settings"
+    installed.parent.mkdir(parents=True, exist_ok=True)
+    if not installed.exists():
+        installed.write_text('<?xml version="1.0" encoding="UTF-8"?>\n<PROPERTIES/>\n', encoding="utf-8")
+    settings.unlink(missing_ok=True)
     for previous in (None, {"previousSetting": True}, {"profile": None},
                      {"profile": "free", "previousSetting": True}):
         if previous is not None:

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Session version="7003" name="Song" sample-rate="48000">
+  <Sources><Source name="Bass-1.wav" type="audio" id="10" origin="//server/share/Bass.wav"/><Source name="Midi.mid" type="midi" id="11"/></Sources>
+  <Routes><Route name="Bass" default-type="audio" id="1" audio-playlist="20"/></Routes>
+  <Playlists><Playlist id="20" name="Bass.1" type="audio"><Region name="Bass-1" position="0" length="96000" start="0" source-0="10" scale-amplitude="1" muted="0"/></Playlist></Playlists>
+  <TempoMap><Tempo beats-per-minute="120" note-type="4"/></TempoMap>
+</Session>

@@ -5,6 +5,7 @@
 #include "pluginterfaces/vst/ivstparameterchanges.h"
 #include "public.sdk/source/main/pluginfactory.h"
 #include "public.sdk/source/vst/vstpresetfile.h"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 namespace cydaw::native
@@ -19,7 +20,12 @@ static String wide(const std::string &text)
 }
 Plugin::Plugin()
 {
-    processContextRequirements.needTempo().needProjectTimeMusic().needTransportState();
+    processContextRequirements.needTempo()
+        .needProjectTimeMusic()
+        .needTransportState()
+        .needTimeSignature()
+        .needBarPositionMusic()
+        .needCycleMusic();
     processor_.edited = [this](uint32_t id, double v)
     {
         const auto &p = processor_.definition().parameters[size_t(processor_.parameterIndex(id))];
@@ -28,7 +34,30 @@ Plugin::Plugin()
         SingleComponentEffect::setParamNormalized(id, n);
         performEdit(id, n);
         endEdit(id);
+        if (processor_.movesLatency(id))
+            announceLatency();
     };
+}
+void Plugin::announceLatency()
+{
+    const auto now = processor_.latency();
+    if (latency_ < 0 || now == latency_)
+        return;
+    latency_ = now;
+    if (componentHandler)
+        componentHandler->restartComponent(kLatencyChanged);
+}
+void Plugin::applyChange(ParamID id, ParamValue value)
+{
+    if (id == NativeProcessor::programId && !processor_.definition().programs.empty())
+        processor_.applyProgram(
+            int(std::round(std::clamp(value, 0.0, 1.0) * (processor_.definition().programs.size() - 1))));
+    else if (const auto index = processor_.parameterIndex(id); index >= 0)
+    {
+        const auto &parameter = processor_.definition().parameters[size_t(index)];
+        processor_.setParameter(id, parameter.minimum + std::clamp(value, 0.0, 1.0) *
+                                                            (parameter.maximum - parameter.minimum));
+    }
 }
 tresult PLUGIN_API Plugin::initialize(FUnknown *context)
 {
@@ -108,6 +137,8 @@ tresult PLUGIN_API Plugin::setParamNormalized(ParamID id, ParamValue v)
         const auto &p = processor_.definition().parameters[size_t(i)];
         processor_.setParameter(id, p.minimum + std::clamp(v, 0.0, 1.0) * (p.maximum - p.minimum));
     }
+    if (processor_.movesLatency(id))
+        announceLatency();
     return SingleComponentEffect::setParamNormalized(id, v);
 }
 ParamValue PLUGIN_API Plugin::getParamNormalized(ParamID id)
@@ -154,7 +185,7 @@ tresult PLUGIN_API Plugin::setupProcessing(ProcessSetup &setup)
 }
 tresult PLUGIN_API Plugin::process(ProcessData &data)
 {
-    size_t count = 0;
+    size_t count = 0, changes = 0;
     // A controller as a MIDI event.
     const auto controllerEvent = [&](const int channel, const int controller, const double value, const int32 at) {
         if (count >= midi_.size())
@@ -201,35 +232,42 @@ tresult PLUGIN_API Plugin::process(ProcessData &data)
                         controllerEvent(index / midiControllers, index % midiControllers, value, offset);
                 continue;
             }
-            if (queue && queue->getPointCount() > 0 &&
-                queue->getPoint(queue->getPointCount() - 1, offset, value) == kResultTrue)
-            {
-                if (!std::isfinite(value))
-                    continue;
-                const auto id = queue->getParameterId();
-                if (id == NativeProcessor::programId && !processor_.definition().programs.empty())
-                    processor_.applyProgram(int(std::round(std::clamp(value, 0.0, 1.0) *
-                                                           (processor_.definition().programs.size() - 1))));
-                else if (const auto index = processor_.parameterIndex(id); index >= 0)
+            // Any other parameter: each of its points too, taken where it
+            // falls. The last is always kept, whatever the room left.
+            if (queue)
+                for (int32 point = 0, points = queue->getPointCount(), first = int32(changes); point < points; ++point)
                 {
-                    const auto &parameter = processor_.definition().parameters[size_t(index)];
-                    processor_.setParameter(id,
-                                            parameter.minimum + std::clamp(value, 0.0, 1.0) *
-                                                                    (parameter.maximum - parameter.minimum));
+                    if (queue->getPoint(point, offset, value) != kResultTrue || !std::isfinite(value))
+                        continue;
+                    if (changes < changes_.size())
+                    {
+                        changes_[changes] = {std::clamp<int32>(offset, 0, std::max(0, data.numSamples - 1)),
+                                             int32(changes), queue->getParameterId(), value};
+                        ++changes;
+                    }
+                    // (In place of its last one kept: those are applied
+                    // further on, and would win.)
+                    else if (point == points - 1 && int32(changes) > first)
+                    {
+                        changes_[changes - 1].offset = std::clamp<int32>(offset, 0, std::max(0, data.numSamples - 1));
+                        changes_[changes - 1].value = value;
+                    }
+                    else if (point == points - 1)
+                        applyChange(queue->getParameterId(), value);
                 }
-            }
         }
     if (!data.numSamples)
+    {
+        for (size_t i = 0; i < changes; ++i)
+            applyChange(changes_[i].id, changes_[i].value);
         return kResultOk;
-    if (data.numOutputs != 1 || data.numInputs > int(buses_.size()) || !data.outputs[0].channelBuffers32)
+    }
+    if (data.numOutputs != 1 || data.numInputs > int(buses_.size()) || !data.outputs[0].channelBuffers32 ||
+        data.outputs[0].numChannels > 8)
         return kResultFalse;
     NativeBlock block;
-    for (int i = 0; i < data.numInputs; ++i)
-        buses_[i] = {data.inputs[i].channelBuffers32, data.inputs[i].numChannels};
     block.inputs = {buses_.data(), size_t(data.numInputs)};
-    block.output = data.outputs[0].channelBuffers32;
     block.channels = data.outputs[0].numChannels;
-    block.frames = data.numSamples;
     if (data.inputEvents)
         for (int i = 0; i < data.inputEvents->getEventCount() && count < midi_.size(); ++i)
         {
@@ -242,7 +280,9 @@ tresult PLUGIN_API Plugin::process(ProcessData &data)
             {
                 m.status = uint8_t(0x90 | std::clamp<int>(e.noteOn.channel, 0, 15));
                 m.data1 = uint8_t(std::clamp<int>(e.noteOn.pitch, 0, 127));
-                m.data2 = uint8_t(std::clamp<int>(int(std::round(e.noteOn.velocity * 127)), 0, 127));
+                // A note-on keeps at least 1: 0 would read as a note-off,
+                // and the softest note would be lost.
+                m.data2 = uint8_t(std::clamp<int>(int(std::round(e.noteOn.velocity * 127)), 1, 127));
             }
             else if (e.type == Event::kNoteOffEvent)
             {
@@ -278,9 +318,15 @@ tresult PLUGIN_API Plugin::process(ProcessData &data)
                 continue;
             midi_[count++] = m;
         }
-    block.midi = {midi_.data(), count};
-    block.midiOutput = midiOut_.data();
-    block.midiCapacity = midiOut_.size();
+    // Both in the order of their time, those of one sample as they came. The
+    // notes come sorted, or nearly; the points a parameter after the other.
+    // (The library's stable sort allocates.)
+    for (size_t i = 1; i < count; ++i)
+        for (auto at = i; at > 0 && midi_[at].offset < midi_[at - 1].offset; --at)
+            std::swap(midi_[at], midi_[at - 1]);
+    std::sort(changes_.begin(), changes_.begin() + std::ptrdiff_t(changes), [](const Change &a, const Change &b) {
+        return a.offset != b.offset ? a.offset < b.offset : a.order < b.order;
+    });
     block.clock.sampleRate = processSetup.sampleRate;
     if (data.processContext)
     {
@@ -293,37 +339,94 @@ tresult PLUGIN_API Plugin::process(ProcessData &data)
                 ? c.projectTimeMusic
                 : c.projectTimeSamples / processSetup.sampleRate * block.clock.beatsPerMinute / 60;
         block.seconds = c.projectTimeSamples / processSetup.sampleRate;
-    }
-    if (!processor_.process(block))
-        return kResultFalse;
-    if (data.outputEvents)
-        for (size_t i = 0; i < block.midiCount; ++i)
+        if (c.state & ProcessContext::kTimeSigValid)
         {
-            auto m = midiOut_[i];
-            Event e{};
-            e.busIndex = 0;
-            e.sampleOffset = int(m.offset);
-            if (m.isNoteOn())
-            {
-                e.type = Event::kNoteOnEvent;
-                e.noteOn.channel = m.channel();
-                e.noteOn.pitch = m.data1;
-                e.noteOn.velocity = m.data2 / 127.f;
-                e.noteOn.noteId = -1;
-            }
-            else if (m.isNoteOff())
-            {
-                e.type = Event::kNoteOffEvent;
-                e.noteOff.channel = m.channel();
-                e.noteOff.pitch = m.data1;
-                e.noteOff.noteId = -1;
-            }
-            else
-                continue;
-            data.outputEvents->addEvent(e);
+            block.numerator = c.timeSigNumerator;
+            block.denominator = c.timeSigDenominator;
         }
+        if (c.state & ProcessContext::kBarPositionValid)
+            block.barStart = c.barPositionMusic;
+        if ((c.state & ProcessContext::kCycleValid) && (c.state & ProcessContext::kCycleActive))
+        {
+            block.looping = true;
+            block.loopStart = c.cycleStartMusic;
+            block.loopEnd = c.cycleEndMusic;
+        }
+    }
+    // The block in pieces, cut where values change (no finer than a few
+    // samples: a point on each would cost more than it says).
+    constexpr int32 finest = 32;
+    const auto quarters = block.clock.quarterNotes, seconds = block.seconds;
+    size_t change = 0, event = 0;
+    for (int32 done = 0; done < data.numSamples;)
+    {
+        while (change < changes && changes_[change].offset / finest * finest <= done)
+        {
+            applyChange(changes_[change].id, changes_[change].value);
+            ++change;
+        }
+        const auto end = change < changes ? std::min(changes_[change].offset / finest * finest, data.numSamples)
+                                          : data.numSamples;
+        for (int i = 0; i < data.numInputs; ++i)
+        {
+            const auto &bus = data.inputs[i];
+            const auto channels = bus.channelBuffers32 ? std::min<int32>(bus.numChannels, 8) : 0;
+            for (int c = 0; c < channels; ++c)
+                pieceInputs_[i][c] = bus.channelBuffers32[c] ? bus.channelBuffers32[c] + done : nullptr;
+            buses_[i] = {pieceInputs_[i].data(), channels};
+        }
+        std::array<float *, 8> output{};
+        for (int c = 0; c < block.channels; ++c)
+        {
+            if (!data.outputs[0].channelBuffers32[c])
+                return kResultFalse;
+            output[c] = data.outputs[0].channelBuffers32[c] + done;
+        }
+        const auto first = event;
+        while (event < count && int32(midi_[event].offset) < end)
+            midi_[event++].offset -= uint32_t(done);
+        block.output = output.data();
+        block.frames = end - done;
+        block.seconds = seconds + done / processSetup.sampleRate;
+        block.clock.quarterNotes = quarters + done / processSetup.sampleRate * block.clock.beatsPerMinute / 60;
+        block.midi = {midi_.data() + first, event - first};
+        block.midiOutput = midiOut_.data();
+        block.midiCapacity = midiOut_.size();
+        if (!processor_.process(block))
+            return kResultFalse;
+        if (data.outputEvents)
+            sendEvents(*data.outputEvents, {midiOut_.data(), block.midiCount}, done);
+        done = end;
+    }
     data.outputs[0].silenceFlags = 0;
     return kResultOk;
+}
+void Plugin::sendEvents(IEventList &list, std::span<const engine::MidiEffectEvent> events, int32 from)
+{
+    for (const auto &m : events)
+    {
+        Event e{};
+        e.busIndex = 0;
+        e.sampleOffset = from + int32(m.offset);
+        if (m.isNoteOn())
+        {
+            e.type = Event::kNoteOnEvent;
+            e.noteOn.channel = m.channel();
+            e.noteOn.pitch = m.data1;
+            e.noteOn.velocity = m.data2 / 127.f;
+            e.noteOn.noteId = -1;
+        }
+        else if (m.isNoteOff())
+        {
+            e.type = Event::kNoteOffEvent;
+            e.noteOff.channel = m.channel();
+            e.noteOff.pitch = m.data1;
+            e.noteOff.noteId = -1;
+        }
+        else
+            continue;
+        list.addEvent(e);
+    }
 }
 tresult PLUGIN_API Plugin::getState(IBStream *stream)
 {
@@ -357,6 +460,7 @@ tresult PLUGIN_API Plugin::setState(IBStream *stream)
             SingleComponentEffect::setParamNormalized(p.id, getParamNormalized(p.id));
     if (componentHandler)
         componentHandler->restartComponent(kParamValuesChanged);
+    announceLatency();
     return kResultOk;
 }
 } // namespace cydaw::native

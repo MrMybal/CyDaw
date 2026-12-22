@@ -1,3 +1,4 @@
+#include "../src/native_plugin/NativeRuntime.h"
 #include <cydaw/engine/AudioBuffer.h>
 #include <cydaw/engine/AudioRenderPlan.h>
 #include <cydaw/engine/BuiltinProcessors.h>
@@ -7,6 +8,7 @@
 #include <cydaw/engine/PolyVoice.h>
 #include <cydaw/engine/PolyVoiceFilter.h>
 #include <cydaw/engine/PolyVoiceOscillator.h>
+#include <cydaw/audio/FiniteGuard.h>
 #include <cydaw/engine/SoundModel.h>
 #include <cydaw/engine/SynthMatch.h>
 #include <cydaw/engine/AudioRepair.h>
@@ -211,6 +213,107 @@ private:
     std::uint32_t write_ {};
     std::vector<float> ring_;
 };
+
+// Gives out one broken block, then keeps it in its state until it is reset.
+class PoisonedProcessor final : public cydaw::engine::AudioProcessor {
+public:
+    explicit PoisonedProcessor(const int at) : at_(at) {}
+    void prepare(const cydaw::engine::ProcessSpec&) override {}
+    void reset() noexcept override { state_ = 0.0f; }
+    void process(const cydaw::engine::AudioBlockView input, const cydaw::engine::AudioBlockView output,
+                 const cydaw::engine::ProcessContext&) noexcept override
+    {
+        if (block_++ == at_)
+            state_ = std::numeric_limits<float>::quiet_NaN();
+        for (std::uint32_t channel = 0; channel < output.channelCount; ++channel)
+            for (std::uint32_t frame = 0; frame < output.frameCount; ++frame)
+                output.channel(channel)[frame] = input.channel(channel)[frame] + state_;
+    }
+
+private:
+    int at_ {};
+    int block_ {};
+    float state_ {};
+};
+
+// One value that is not a number, from a card or from what comes in: the
+// block is silent there and the sound comes back at the next.
+void renderPlanRecoversFromBrokenValues()
+{
+    using namespace cydaw::engine;
+    AudioRenderPlanBuilder builder;
+    (void) builder.addNode(1, std::make_unique<PassthroughProcessor>(), true);
+    (void) builder.addNode(2, std::make_unique<PoisonedProcessor>(2));
+    (void) builder.addNode(3, std::make_unique<DelayProcessor>(1.0f, 0.5f, 0.5f));
+    (void) builder.connect(1, 2);
+    (void) builder.connect(2, 3);
+    auto compiled = builder.compile({ 48'000.0, 64, 2 }, 3);
+    expect(static_cast<bool>(compiled), "a plan with a card that breaks compiles");
+    if (!compiled)
+        return;
+    AudioBuffer input(2, 64);
+    AudioBuffer output(2, 64);
+    for (auto block = 0; block < 12; ++block) {
+        for (std::uint32_t channel = 0; channel < 2; ++channel)
+            std::fill_n(input.view(64).channel(channel), 64, 0.25f);
+        if (block == 6)
+            input.view(64).channel(1)[10] = std::numeric_limits<float>::infinity();
+        compiled.plan->process(input.view(64), output.view(64), {});
+        auto sound = true;
+        for (std::uint32_t channel = 0; channel < 2; ++channel)
+            sound = sound && cydaw::audio::allFinite(output.view(64).channel(channel), 64);
+        expect(sound, "no broken value leaves the plan");
+    }
+    expect(approximatelyEqual(output.view(64).channel(0)[63], 0.375f, 0.01f)
+               && approximatelyEqual(output.view(64).channel(1)[63], 0.375f, 0.01f),
+           "the sound comes back after a broken block");
+    std::array<float, 3> values { 0.5f, std::numeric_limits<float>::quiet_NaN(), -0.5f };
+    expect(!cydaw::audio::sanitise(values.data(), 3) && cydaw::audio::allFinite(values.data(), 3)
+               && cydaw::audio::sanitise(values.data(), 3),
+           "a hosted plug-in's broken block is made sound, and said to have been broken");
+}
+
+// The simple cards' knobs turned at once: a slope over the block, no step.
+void simpleCardsGlide()
+{
+    using namespace cydaw::engine;
+    const auto steepest = [](AudioProcessor& processor, const std::function<void()>& turn) {
+        AudioBuffer in(2, 256);
+        AudioBuffer out(2, 256);
+        processor.prepare({ 48'000.0, 256, 2 });
+        auto step = 0.0f;
+        auto last = 0.0f;
+        for (auto block = 0; block < 24; ++block) {
+            if (block == 16)
+                turn();
+            for (std::uint32_t frame = 0; frame < 256; ++frame) {
+                const auto slow = 0.4f * std::sin(2.0f * std::numbers::pi_v<float> * 50.0f * static_cast<float>(block * 256 + static_cast<int>(frame)) / 48'000.0f);
+                in.view(256).channel(0)[frame] = 0.5f + slow;
+                in.view(256).channel(1)[frame] = -0.3f + slow;
+            }
+            processor.process(in.view(256), out.view(256), {});
+            for (std::uint32_t frame = 0; frame < 256; ++frame) {
+                const auto now = out.view(256).channel(0)[frame];
+                if (block >= 14)
+                    step = std::max(step, std::abs(now - last));
+                last = now;
+            }
+        }
+        return step;
+    };
+    DriveProcessor drive(0.0f);
+    PanProcessor pan(0.0f);
+    StereoWidthProcessor width(1.0f);
+    DelayProcessor delay(5.0f, 0.3f, 0.5f);
+    const std::array steps { steepest(drive, [&] { drive.setDriveDb(18.0f); }), steepest(pan, [&] { pan.setPan(1.0f); }),
+                             steepest(width, [&] { width.setWidth(0.0f); }),
+                             steepest(delay, [&] {
+                                 delay.setDelayMilliseconds(12.0f);
+                                 delay.setMix(0.1f);
+                             }) };
+    for (const auto step : steps)
+        expect(step < 0.03f, "a simple card's knob turned at once is heard as a slope");
+}
 
 void renderPlanAlignsParallelLatencies()
 {
@@ -507,6 +610,168 @@ void equaliserBandsMoveWithTheSound()
     expect(std::abs(ducked + 6.0) < 1.0, "dynamic EQ: a band keyed on the sidechain dips when the key is loud");
     expect(std::abs(keyed(1.0f, 0.0f)) < 0.2, "dynamic EQ: keyed, a silent key leaves the sound");
     expect(std::abs(keyed(0.0f, 0.8f)) < 0.2, "dynamic EQ: a band hearing itself ignores the key");
+}
+
+void cardsGoOnInANewGraph()
+{
+    // A card added beside a delay and a reverb cuts neither's tail: those the
+    // new graph has too go on where they were, whatever plan runs them.
+    using namespace cydaw::engine;
+    using cydaw::native::NativeDspRuntime;
+    using Kind = NativeDspNodeKind;
+    constexpr int block = 256;
+    const auto node = [](const std::uint64_t id, const Kind kind) {
+        NativeDspNode value;
+        value.id = id;
+        value.kind = kind;
+        if (const auto* effect = effectForKind(kind))
+            applyEffectDefaults(*effect, value.parameters);
+        return value;
+    };
+    // The cards in a row, between the input and the output.
+    const auto chain = [&node](const std::vector<NativeDspNode>& cards, const std::uint64_t firstGenerated = 100) {
+        NativeDspGraph graph;
+        graph.nodes = { node(1, Kind::input) };
+        graph.nodes.insert(graph.nodes.end(), cards.begin(), cards.end());
+        graph.nodes.push_back(node(2, Kind::output));
+        for (std::size_t index = 1; index < graph.nodes.size(); ++index)
+            graph.connections.push_back({ graph.nodes[index - 1].id, graph.nodes[index].id });
+        graph.outputNodeId = 2;
+        graph.firstGeneratedId = firstGenerated;
+        return graph;
+    };
+    auto delay = node(3, Kind::delay);
+    delay.parameters.delayMilliseconds = 100.0f;
+    delay.parameters.feedback = 0.8f;
+    delay.parameters.mix = 0.5f;
+    const auto reverb = node(4, Kind::reverbPro);
+    const auto gain = node(5, Kind::gain);
+    // A block, a burst or silence in it; what comes out on the left.
+    const auto play = [](NativeDspRuntime& runtime, const int blocks, const bool sound) {
+        std::vector<float> heard;
+        std::array<std::array<float, block>, 2> data {};
+        float* channels[] { data[0].data(), data[1].data() };
+        for (int at = 0; at < blocks; ++at) {
+            for (int frame = 0; frame < block; ++frame)
+                data[0][frame] = data[1][frame] = sound ? static_cast<float>(0.4 * std::sin(0.05 * (at * block + frame))) : 0.0f;
+            cydaw::native::PlanarBuffer buffer { channels, 2, block };
+            expect(runtime.process(buffer, 0, block), "new graph: a block plays");
+            heard.insert(heard.end(), data[0].begin(), data[0].end());
+        }
+        return heard;
+    };
+    const auto loudest = [](const std::vector<float>& heard) {
+        auto peak = 0.0f;
+        for (const auto sample : heard)
+            peak = std::max(peak, std::abs(sample));
+        return peak;
+    };
+    const auto start = [&play](NativeDspRuntime& runtime, const NativeDspGraph& graph) {
+        runtime.prepare(48'000.0, block, 2);
+        expect(runtime.setGraph(graph).wasOk(), "new graph: the first compiles");
+        (void) play(runtime, 40, true);
+    };
+    {
+        NativeDspRuntime same, changed;
+        start(same, chain({ delay, reverb }));
+        start(changed, chain({ delay, reverb }));
+        expect(changed.setGraph(chain({ delay, gain, reverb })).wasOk(), "new graph: a card more compiles");
+        const auto expected = play(same, 60, false);
+        const auto heard = play(changed, 60, false);
+        auto difference = 0.0f;
+        for (std::size_t index = 0; index < heard.size(); ++index)
+            difference = std::max(difference, std::abs(heard[index] - expected[index]));
+        expect(loudest(expected) > 0.05f && difference < 1.0e-6f, "new graph: the tails go on to the sample");
+        // Asked for, or at another rate: from silence.
+        expect(changed.setGraph(chain({ delay, reverb }), true).wasOk() && loudest(play(changed, 20, false)) == 0.0f,
+               "new graph: from silence when asked");
+        (void) play(same, 40, true);
+        same.configure(44'100.0, block, 2);
+        expect(same.setGraph(chain({ delay, reverb })).wasOk() && loudest(play(same, 20, false)) == 0.0f,
+               "new graph: another rate starts from silence");
+    }
+    {
+        // An id given out for one graph alone may be another card's in the
+        // next: what it held is not handed on. Nor to another kind.
+        NativeDspRuntime runtime;
+        start(runtime, chain({ delay }, 3));
+        expect(runtime.setGraph(chain({ delay }, 4)).wasOk() && loudest(play(runtime, 60, false)) == 0.0f,
+               "new graph: a generated id keeps nothing");
+        (void) play(runtime, 40, true);
+        auto other = node(3, Kind::pingPongDelay);
+        expect(runtime.setGraph(chain({ other })).wasOk() && loudest(play(runtime, 60, false)) == 0.0f,
+               "new graph: another kind keeps nothing");
+    }
+    {
+        // Its knobs are the new graph's, even those a cable moved before.
+        auto quiet = gain;
+        quiet.parameters.gainDb = -12.0f;
+        auto held = node(6, Kind::controlConstant);
+        held.parameters.valueOperand = 0.0f;
+        auto moved = chain({ gain });
+        moved.nodes.push_back(held);
+        NativeDspModulationConnection cable;
+        cable.source = 6;
+        cable.destination = 5;
+        cable.destinationParameterKey = "gain-db";
+        cable.minimum = -60.0f;
+        cable.maximum = 12.0f;
+        moved.modulations = { cable };
+        NativeDspRuntime runtime;
+        start(runtime, moved);
+        expect(runtime.setGraph(chain({ quiet })).wasOk(), "new graph: the cable gone compiles");
+        (void) play(runtime, 20, true);
+        const auto level = loudest(play(runtime, 20, true));
+        expect(std::abs(level - 0.4f * std::pow(10.0f, -0.6f)) < 1.0e-3f, "new graph: a kept card has its new values");
+    }
+    {
+        // A card switched off stays so through the change, its tail inside.
+        auto loud = gain;
+        loud.parameters.gainDb = 12.0f;
+        auto off = chain({ loud });
+        off.bypasses = { { 5, 5 } };
+        NativeDspRuntime runtime;
+        start(runtime, off);
+        auto longer = chain({ loud, node(7, Kind::gain) });
+        longer.bypasses = off.bypasses;
+        expect(runtime.setGraph(longer).wasOk() && loudest(play(runtime, 4, true)) < 0.401f, "new graph: a card switched off is not heard");
+        auto ringing = chain({ delay });
+        ringing.bypasses = { { 3, 3 } };
+        expect(runtime.setGraph(ringing).wasOk(), "new graph: a delay switched off compiles");
+        (void) play(runtime, 40, true);
+        expect(loudest(play(runtime, 1, false)) == 0.0f && !runtime.quietInside(), "new graph: what rings inside a card switched off is known");
+    }
+    {
+        // Changed over and over while it plays, on another thread.
+        NativeDspRuntime runtime;
+        start(runtime, chain({ delay, reverb }));
+        std::atomic<bool> stop {};
+        std::atomic<bool> sane { true };
+        std::thread audio([&] {
+            std::array<std::array<float, block>, 2> data {};
+            float* channels[] { data[0].data(), data[1].data() };
+            for (int at = 0; !stop.load(); ++at) {
+                for (int frame = 0; frame < block; ++frame)
+                    data[0][frame] = data[1][frame] = static_cast<float>(0.4 * std::sin(0.05 * frame));
+                cydaw::native::PlanarBuffer buffer { channels, 2, block };
+                if (!runtime.process(buffer, 0, block))
+                    sane.store(false);
+                for (const auto& channel : data)
+                    for (const auto sample : channel)
+                        if (!(std::abs(sample) < 8.0f))
+                            sane.store(false);
+            }
+        });
+        auto compiled = true;
+        for (int change = 0; change < 400; ++change) {
+            auto turned = delay;
+            turned.parameters.mix = change % 3 == 0 ? 0.2f : 0.7f;
+            compiled = compiled && runtime.setGraph(change % 2 == 0 ? chain({ turned, gain, reverb }) : chain({ reverb, turned })).wasOk();
+        }
+        stop.store(true);
+        audio.join();
+        expect(compiled && sane.load(), "new graph: changed while it plays");
+    }
 }
 
 void knobsGlideAndCardsSwitchOff()
@@ -1305,6 +1570,135 @@ void wavetableUnisonKeepsItsLevelWithoutDetune()
     expect(spread > 0.2, "a detuned wavetable voice has a usable level");
     expect(coherent > spread * 0.7,
            "a wavetable voice with no detune does not cancel itself");
+}
+
+// Short periods and a bright loop: the filter's delay no longer fits in the
+// period, and a loop correcting for it gained at every turn, without end.
+void stringVoiceStaysCalmHighAndBright()
+{
+    for (const auto rate : { 44'100.0, 48'000.0, 96'000.0 })
+        for (const auto hz : { 1'000.0, 2'093.0, 4'186.0 })
+            for (const auto damping : { 0.0f, 0.35f, 1.0f }) {
+                cydaw::engine::PolyVoiceOscillator source;
+                source.prepare(rate);
+                cydaw::engine::PolySynthGraphPlan plan;
+                plan.waveform = cydaw::engine::PolyOscillatorWaveform::string;
+                plan.stringDamping = damping;
+                plan.stringDecaySeconds = 12.0f;
+                source.startNote(plan, hz, rate);
+                // The energy of its first second, then of its third; the
+                // loudest it gets.
+                auto early = 0.0;
+                auto late = 0.0;
+                auto peak = 0.0;
+                auto sound = true;
+                const auto second = static_cast<int>(rate);
+                for (auto sample = 0; sample < 3 * second; ++sample) {
+                    const auto value = static_cast<double>(source.nextSample(plan, hz, rate));
+                    sound = sound && std::isfinite(value);
+                    peak = std::max(peak, std::abs(value));
+                    if (sample < second)
+                        early += value * value;
+                    else if (sample >= 2 * second)
+                        late += value * value;
+                }
+                if (!sound || peak >= 2.5 || late >= early)
+                    std::cerr << "string at " << hz << " Hz, damping " << damping << ", " << rate << ": peak " << peak << ", energy "
+                              << early << " then " << late << '\n';
+                expect(sound && peak < 2.5 && late < early, "a high, bright string dies away instead of growing");
+            }
+}
+
+// A voice taken for another note: what it was playing dies away under the new
+// one in a few milliseconds, it is not cut where it stood.
+void stolenVoiceDoesNotClick()
+{
+    using namespace cydaw::engine;
+    constexpr auto rate = 48'000.0;
+    PolySynthGraphPlan plan;
+    plan.enabled = true;
+    plan.waveform = PolyOscillatorWaveform::sine;
+    plan.oscillatorLevel = 0.5f;
+    plan.attackSeconds = 0.01f;
+    plan.sustainLevel = 1.0f;
+    plan.filterCutoffHz = 20'000.0f;
+    auto steepest = 0.0f;
+    auto left = 0.0f;
+    // Whatever the phase it is caught at.
+    for (auto offset = 0; offset < 110; offset += 7) {
+        PolyVoice voice;
+        voice.prepare(rate);
+        (void) voice.startNote(plan, 57, 1.0f, rate);
+        std::vector<float> heard(9'600);
+        float* channels[] { heard.data() };
+        const auto taken = 4'800 + offset;
+        (void) voice.render(plan, channels, 1, 0, taken, rate);
+        (void) voice.startNote(plan, 64, 0.001f, rate);
+        (void) voice.render(plan, channels, 1, taken, static_cast<int>(heard.size()) - taken, rate);
+        for (std::size_t i = 4'000; i < heard.size(); ++i)
+            steepest = std::max(steepest, std::abs(heard[i] - heard[i - 1]));
+        for (auto i = static_cast<std::size_t>(taken) + 480; i < heard.size(); ++i)
+            left = std::max(left, std::abs(heard[i]));
+    }
+    // A 220 Hz sine at half a full scale climbs by 0.0144 a sample at most.
+    if (steepest >= 0.02f)
+        std::cerr << "a stolen voice jumps by " << steepest << '\n';
+    expect(steepest < 0.02f, "a stolen voice goes on without a jump");
+    expect(left < 0.01f, "what a stolen voice played is gone ten milliseconds later");
+}
+
+// The pitch wheel bends an instrument that has no setting for it by two
+// semitones, whatever it makes its sound with.
+void pitchWheelBendsEveryVoice()
+{
+    using namespace cydaw::engine;
+    constexpr auto rate = 48'000.0;
+    const auto heardAt = [](const PolyOscillatorWaveform waveform, const float wheel) {
+        PolySynthGraphPlan plan;
+        plan.enabled = true;
+        plan.waveform = waveform;
+        plan.oscillatorLevel = 0.5f;
+        plan.sustainLevel = 1.0f;
+        plan.filterCutoffHz = 900.0f;
+        plan.stringDamping = 0.6f;
+        plan.stringDecaySeconds = 12.0f;
+        plan.wavetablePosition = 0.0f;
+        plan.wavetableDetuneCents = 0.0f;
+        prism::Context context;
+        context.pitchBend = wheel;
+        PolyVoice voice;
+        voice.setPrismContext(&context);
+        voice.prepare(rate);
+        (void) voice.startNote(plan, 69, 1.0f, rate);
+        std::vector<float> heard(24'000);
+        float* channels[] { heard.data() };
+        for (std::size_t at = 0; at < heard.size(); at += 480)
+            (void) voice.render(plan, channels, 1, static_cast<int>(at), 480, rate);
+        // Its period: where it looks most like itself, between samples.
+        const auto alike = [&heard](const int lag) {
+            auto product = 0.0;
+            for (std::size_t i = 4'800; i + 200 < heard.size(); ++i)
+                product += static_cast<double>(heard[i]) * heard[i + static_cast<std::size_t>(lag)];
+            return product;
+        };
+        auto best = 80;
+        for (auto lag = 80; lag <= 140; ++lag)
+            if (alike(lag) > alike(best))
+                best = lag;
+        const auto a = alike(best - 1);
+        const auto b = alike(best);
+        const auto c = alike(best + 1);
+        return rate / (best + 0.5 * (a - c) / (a - 2.0 * b + c));
+    };
+    for (const auto waveform : { PolyOscillatorWaveform::sine, PolyOscillatorWaveform::saw, PolyOscillatorWaveform::wavetable,
+                                 PolyOscillatorWaveform::string }) {
+        const auto rest = heardAt(waveform, 0.0f);
+        const auto up = 12.0 * std::log2(heardAt(waveform, 1.0f) / rest);
+        const auto down = 12.0 * std::log2(heardAt(waveform, -0.5f) / rest);
+        if (std::abs(up - 2.0) >= 0.06 || std::abs(down + 1.0) >= 0.06)
+            std::cerr << "waveform " << static_cast<int>(waveform) << " bends by " << up << " and " << down << " semitones\n";
+        expect(std::abs(up - 2.0) < 0.06 && std::abs(down + 1.0) < 0.06, "the pitch wheel bends the note by its two semitones");
+    }
 }
 
 // The loop filter's own delay is part of what tunes a string, and the period
@@ -2813,6 +3207,44 @@ void filterProMatchesItsCurve()
     const auto out = runStereo(*wild, noise);
     expect(std::all_of(out.begin(), out.end(), [](const float x) { return std::isfinite(x) && std::abs(x) < 8.0f; }),
            "the studio filter stays finite under full resonance and modulation");
+}
+
+// The comb rings at the note it is set to, high up too, where a sample more or
+// less is a good part of its period.
+void filterProCombRingsInTune()
+{
+    using namespace cydaw::engine;
+    for (const auto hz : { 440.0, 5'000.0 }) {
+        auto filter = studioEffect(NativeDspNodeKind::filterPro,
+                                   { { "f1-type", 5.0f }, { "f1-cutoff", static_cast<float>(hz) }, { "f1-resonance", 0.9f } });
+        expect(filter != nullptr, "the studio filter is made");
+        if (filter == nullptr)
+            return;
+        std::vector<float> click(24'000);
+        click[0] = 1.0f;
+        const auto out = runStereo(*filter, click);
+        const auto level = [&out](const double at) {
+            auto real = 0.0;
+            auto imaginary = 0.0;
+            for (std::size_t i = 0; i < out.size(); ++i) {
+                const auto phase = 2.0 * std::numbers::pi * at * static_cast<double>(i) / 48'000.0;
+                real += out[i] * std::cos(phase);
+                imaginary += out[i] * std::sin(phase);
+            }
+            return real * real + imaginary * imaginary;
+        };
+        auto loudest = 0.0;
+        auto heard = 0.0;
+        for (auto ratio = 0.8; ratio < 1.2; ratio += 0.0005)
+            if (const auto power = level(hz * ratio); power > loudest) {
+                loudest = power;
+                heard = hz * ratio;
+            }
+        const auto cents = 1'200.0 * std::log2(heard / hz);
+        if (std::abs(cents) >= 5.0)
+            std::cerr << "comb at " << hz << " Hz: " << cents << " cents off\n";
+        expect(std::abs(cents) < 5.0, "the comb rings at the frequency it is set to");
+    }
 }
 
 // ---- Kick and the electronic drums ---------------------------------------------------------------
@@ -4633,6 +5065,28 @@ void timeStretchKeepsPitchAndLength()
             same = same && out[1][i] == source.channels[1][i + 1'000];
         expect(same, "an unstretched clip is the file as it is");
     }
+    // Channels opposed to one another, which leave nothing in their sum: the
+    // phases still have something to follow; and from there back to alike.
+    {
+        auto turned = toneSource(440.0, 4.0);
+        for (std::size_t i = 0; i < turned.channels[0].size(); ++i) {
+            const auto part = std::clamp(static_cast<float>(i) / 48'000.0f - 2.0f, 0.0f, 1.0f);
+            turned.channels[1][i] = turned.channels[0][i] * (2.0f * part - 1.0f);
+        }
+        TimeStretcher stretcher;
+        stretcher.prepare({ StretchAlgorithm::tonal, 48'000.0, 48'000.0, 4'800.0, 0.6, 1.0, 2 });
+        const auto out = stretched(stretcher, turned, 0, 240'000);
+        auto lowest = 1.0;
+        for (std::size_t at = 8'000; at + 4'800 < 230'000; at += 4'800)
+            lowest = std::min(lowest, static_cast<double>(rmsOf(out[0], at, at + 4'800)));
+        if (lowest <= 0.3)
+            std::cerr << "opposed channels stretched fall to " << lowest << '\n';
+        expect(lowest > 0.3, "opposed channels keep their level when stretched");
+        auto apart = 0.0f;
+        for (std::size_t i = 8'000; i < 120'000; ++i)
+            apart = std::max(apart, std::abs(out[0][i] + out[1][i]));
+        expect(apart < 0.01f, "opposed channels stay opposed");
+    }
     // A jump (a seek) plays on at once.
     {
         TimeStretcher stretcher;
@@ -4855,6 +5309,9 @@ int main()
     transportUsesSamplePositions();
     renderPlanProcessesBranchesAndMixes();
     renderPlanAlignsParallelLatencies();
+    renderPlanRecoversFromBrokenValues();
+    simpleCardsGlide();
+    cardsGoOnInANewGraph();
     dynamicsListenToTheirSidechain();
     equaliserBandsMoveWithTheSound();
     knobsGlideAndCardsSwitchOff();
@@ -4872,6 +5329,9 @@ int main()
     everyVoiceWaveformProducesSound();
     wavetableUnisonKeepsItsLevelWithoutDetune();
     stringVoiceRingsAtTheNoteItWasGiven();
+    stringVoiceStaysCalmHighAndBright();
+    stolenVoiceDoesNotClick();
+    pitchWheelBendsEveryVoice();
     polyVoiceDoesNotAllocateWhileSounding();
     voiceFilterResonatesAsDrawn();
     polyVoiceShapesTheNoteAsItsCardsSay();
@@ -4889,6 +5349,7 @@ int main()
     compressorProKeepsItsSoundAndRange();
     reverbProDecaysAsSet();
     filterProMatchesItsCurve();
+    filterProCombRingsInTune();
     kickPlaysItsPitchFall();
     drumRecipesRender();
     kickVoicePlaysOut();

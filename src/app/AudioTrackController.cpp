@@ -4,6 +4,7 @@
 #include <cydaw/base/Utilities.h>
 #include <cydaw/integration/CyAudioCoreDeviceManager.h>
 #include <cydaw/midi/Devices.h>
+#include <cydaw/midi/LiveChannels.h>
 #include <cydaw/midi/LiveInput.h>
 #include <cydaw/audio/Devices.h>
 #include <cydaw/audio/Sources.h>
@@ -26,6 +27,9 @@
 #include <cydaw/engine/ChannelLayout.h>
 #include <cydaw/engine/Loudness.h>
 #include <cydaw/engine/NativeDspCompiler.h>
+#include <cydaw/audio/Denormals.h>
+#include <cydaw/engine/SessionClock.h>
+#include <cydaw/audio/FiniteGuard.h>
 
 #include <algorithm>
 #include <bitset>
@@ -54,6 +58,25 @@ cydaw::engine::CurveKnot knotOf(const PluginParameterAutomationPoint& point) noe
 cydaw::engine::CurveKnot knotOf(const AudioTrackController::AutomationPoint& point) noexcept
 {
     return { point.timeSeconds, point.valueDb, static_cast<int>(point.curve), point.curveAmount, point.handles };
+}
+
+// Gains along a block from what gives decibels: read every sixteenth frame,
+// straight in between (nothing a curve in decibels does in a third of a
+// millisecond is heard, and a step becomes the shortest of ramps).
+template <typename Decibels>
+void fillGains(float* const gains, const int count, Decibels&& decibelsAt) noexcept
+{
+    constexpr int stride = 16;
+    const auto gainAt = [&](const int frame) { return cydaw::audio::Decibels::decibelsToGain(static_cast<float>(decibelsAt(frame)), -60.0f); };
+    auto from = gainAt(0);
+    for (int at = 0; at < count; at += stride) {
+        const auto run = std::min(stride, count - at);
+        const auto to = gainAt(at + run);
+        const auto step = (to - from) / static_cast<float>(run);
+        for (int frame = 0; frame < run; ++frame)
+            gains[at + frame] = from + step * static_cast<float>(frame);
+        from = to;
+    }
 }
 
 template <typename Points>
@@ -475,24 +498,32 @@ void LatencyCompensatingAudioSource::getNextAudioBlock(
     const auto channels = std::min(bufferToFill.buffer->getNumChannels(),
                                    delayBuffer_.getNumChannels());
     const auto ringSize = delayBuffer_.getNumSamples();
-    for (int sample = 0; sample < bufferToFill.numSamples; ++sample) {
-        auto readPosition = writePosition_ - delay;
+    for (int done = 0; done < bufferToFill.numSamples;) {
+        // (What is read must not be written over first.)
+        const auto count = std::min(bufferToFill.numSamples - done, std::max(1, ringSize - delay));
+        const auto toEnd = std::min(count, ringSize - writePosition_);
+        // Silent until as much went in as it holds back.
+        const auto silent = cydaw::base::limit(0, count, delay - primedSamples_);
+        auto readPosition = writePosition_ - delay + silent;
         if (readPosition < 0)
             readPosition += ringSize;
+        else if (readPosition >= ringSize)
+            readPosition -= ringSize;
+        const auto readToEnd = std::min(count - silent, ringSize - readPosition);
         for (int channel = 0; channel < channels; ++channel) {
-            auto* destination = bufferToFill.buffer->getWritePointer(
-                channel, bufferToFill.startSample);
-            const auto current = destination[sample];
-            delayBuffer_.setSample(channel, writePosition_, current);
-            destination[sample] = delay == 0
-                                      ? current
-                                      : (primedSamples_ >= delay
-                                             ? delayBuffer_.getSample(channel, readPosition)
-                                             : 0.0f);
+            auto* sound = bufferToFill.buffer->getWritePointer(channel, bufferToFill.startSample) + done;
+            auto* ring = delayBuffer_.getWritePointer(channel);
+            std::copy_n(sound, toEnd, ring + writePosition_);
+            std::copy_n(sound + toEnd, count - toEnd, ring);
+            if (delay == 0)
+                continue;
+            std::fill_n(sound, silent, 0.0f);
+            std::copy_n(ring + readPosition, readToEnd, sound + silent);
+            std::copy_n(ring, count - silent - readToEnd, sound + silent + readToEnd);
         }
-        if (++writePosition_ >= ringSize)
-            writePosition_ = 0;
-        primedSamples_ = std::min(maximumDelaySamples, primedSamples_ + 1);
+        writePosition_ = (writePosition_ + count) % ringSize;
+        primedSamples_ = std::min(maximumDelaySamples, primedSamples_ + count);
+        done += count;
     }
 }
 
@@ -546,28 +577,20 @@ void AudioDelayLine::process(cydaw::audio::SampleBuffer<float>& buffer, const in
 GainPanAudioSource::GainPanAudioSource(cydaw::audio::AudioSource& input) noexcept
     : input_(input)
 {
-    automation_.store(std::make_shared<const std::vector<GainAutomationPoint>>());
     pluginAutomation_.store(
         std::make_shared<const std::vector<PluginParameterAutomationLane>>());
 }
 
-GainPanAudioSource::GainPanAudioSource(
-    cydaw::audio::AudioSource& input,
-    const std::atomic<double>& timelinePosition) noexcept
-    : input_(input), timelinePosition_(&timelinePosition)
+GainPanAudioSource::GainPanAudioSource(cydaw::audio::AudioSource& input,
+                                       const cydaw::audio::BlockTimeline& timeline) noexcept
+    : GainPanAudioSource(input)
 {
-    automation_.store(
-        std::make_shared<const std::vector<GainAutomationPoint>>());
-    pluginAutomation_.store(
-        std::make_shared<const std::vector<PluginParameterAutomationLane>>());
+    timeline_ = &timeline;
 }
 
 GainPanAudioSource::GainPanAudioSource(cydaw::audio::AudioTransportSource& input) noexcept
-    : input_(input), transport_(&input)
+    : GainPanAudioSource(input, input.blockTimeline())
 {
-    automation_.store(std::make_shared<const std::vector<GainAutomationPoint>>());
-    pluginAutomation_.store(
-        std::make_shared<const std::vector<PluginParameterAutomationLane>>());
 }
 
 GainPanAudioSource::~GainPanAudioSource() = default;
@@ -588,9 +611,9 @@ void GainPanAudioSource::setChannelCount(const int channels) noexcept
 }
 
 void GainPanAudioSource::setAutomation(
-    std::shared_ptr<const std::vector<GainAutomationPoint>> automation)
+    std::shared_ptr<const std::vector<GainAutomationPoint>> automation, const std::size_t slot)
 {
-    automation_.store(std::move(automation));
+    automation_[std::min(slot, automationSlots - 1)].store(std::move(automation));
 }
 
 void GainPanAudioSource::setPanAutomation(
@@ -688,29 +711,19 @@ bool GainPanAudioSource::tryPopAnalysisFrame(
     return analysisFrames_.tryPop(frame);
 }
 
-bool GainPanAudioSource::processNativeDspGraph(
-    const cydaw::audio::AudioSourceChannelInfo& bufferToFill) noexcept
+bool GainPanAudioSource::processNativeDspGraph(const cydaw::audio::AudioSourceChannelInfo& bufferToFill,
+                                               const cydaw::audio::BlockTimeline& timeline) noexcept
 {
     if (!nativeGraphSet_.load(std::memory_order_acquire)
         || bufferToFill.buffer == nullptr)
         return false;
-    // The runtime is prepared for the device's block; an offline render can
-    // hand over more at once, so the block is fed in pieces it can take.
-    const auto step = std::max(1, maximumBlockSize_);
-    // Where the block started on the timeline, for the automation: the
-    // transport has already moved past it, as the volume lane reckons.
-    const auto rate = std::max(1.0, sampleRate_);
-    const auto blockEnd = modeTimeline_ != nullptr ? modeTimeline_->load(std::memory_order_relaxed) : transport_ != nullptr ? transport_->getCurrentPosition()
-                          : timelinePosition_ != nullptr ? timelinePosition_->load(std::memory_order_relaxed)
-                                                         : std::numeric_limits<double>::quiet_NaN();
-    const auto blockStart = blockEnd - static_cast<double>(bufferToFill.numSamples) / rate;
+    // In pieces it can take (an offline render can hand over more than the
+    // device's block), cut where the song's loop comes back.
     auto processed = false;
-    for (int offset = 0; offset < bufferToFill.numSamples; offset += step)
-        processed = nativeGraph_.process(
-                        *bufferToFill.buffer, bufferToFill.startSample + offset,
-                        std::min(step, bufferToFill.numSamples - offset),
-                        blockStart + static_cast<double>(offset) / rate)
-                    || processed;
+    cydaw::audio::overPieces(timeline, bufferToFill.numSamples, maximumBlockSize_, [&](const int offset, const int count, const double seconds) {
+        nativeGraph_.setExtraInputs(routedInputs_.data() + 1, maximumBuses - 1, offset);
+        processed = nativeGraph_.process(*bufferToFill.buffer, bufferToFill.startSample + offset, count, seconds) || processed;
+    });
     return processed;
 }
 
@@ -720,8 +733,7 @@ cydaw::base::Result GainPanAudioSource::addPlugin(const cydaw::base::File& plugi
                                            const int channelCount,
                                            std::size_t* const pluginIndex)
 {
-    const auto currentCount = pluginCount_.load(std::memory_order_acquire);
-    if (currentCount >= maximumPluginCount)
+    if (pluginCount_.load(std::memory_order_acquire) >= maximumPluginCount)
         return cydaw::base::Result::fail(tr("error.pluginChainFull",
                                      "count", cydaw::base::Text(maximumPluginCount)));
 
@@ -729,7 +741,15 @@ cydaw::base::Result GainPanAudioSource::addPlugin(const cydaw::base::File& plugi
     const auto result = host->startPlugin(pluginFile, sampleRate, maximumBlockSize, channelCount);
     if (result.failed())
         return result;
+    return addPluginHost(std::move(host), pluginIndex);
+}
 
+cydaw::base::Result GainPanAudioSource::addPluginHost(std::unique_ptr<IsolatedPluginHost> host, std::size_t* const pluginIndex)
+{
+    const auto currentCount = pluginCount_.load(std::memory_order_acquire);
+    if (currentCount >= maximumPluginCount)
+        return cydaw::base::Result::fail(tr("error.pluginChainFull",
+                                     "count", cydaw::base::Text(maximumPluginCount)));
     pluginsAvailable_.store(false);
     while (pluginCallbacksInFlight_.load() != 0)
         std::this_thread::yield();
@@ -741,15 +761,28 @@ cydaw::base::Result GainPanAudioSource::addPlugin(const cydaw::base::File& plugi
     return cydaw::base::Result::ok();
 }
 
-cydaw::base::Result GainPanAudioSource::reloadPlugin(std::size_t index, double rate, int block, int channels) {
-    auto* old=pluginHost(index);if(!old)return cydaw::base::Result::fail("Unknown plugin");
-    auto replacement=std::make_unique<IsolatedPluginHost>();
-    auto result=replacement->startPlugin(old->pluginFile(),rate,block,channels);if(result.failed())return result;
-    cydaw::base::MemoryBlock state;if(old->getState(state).wasOk()&&!state.isEmpty())(void)replacement->setState(state);
+cydaw::base::Result GainPanAudioSource::reloadPlugin(const std::size_t index, const double rate, const int block, const int channels,
+                                                     const cydaw::base::File& from, const bool keepState)
+{
+    auto* old = pluginHost(index);
+    if (old == nullptr)
+        return cydaw::base::Result::fail("Unknown plugin");
+    auto replacement = std::make_unique<IsolatedPluginHost>();
+    if (const auto started = replacement->startPlugin(from != cydaw::base::File {} ? from : old->pluginFile(), rate, block, channels);
+        started.failed())
+        return started;
+    cydaw::base::MemoryBlock state;
+    if (keepState && old->getState(state).wasOk() && !state.isEmpty())
+        if (const auto restored = replacement->setState(state); restored.failed())
+            return cydaw::base::Result::fail("The plugin refused its saved state: " + restored.getErrorMessage());
     pluginsAvailable_.store(false);
-    while(pluginCallbacksInFlight_.load()!=0)std::this_thread::yield();
-    auto removed=std::move(pluginHosts_[index]);pluginHosts_[index]=std::move(replacement);
-    pluginsAvailable_.store(true,std::memory_order_release);removed->stop();return cydaw::base::Result::ok();
+    while (pluginCallbacksInFlight_.load() != 0)
+        std::this_thread::yield();
+    auto removed = std::move(pluginHosts_[index]);
+    pluginHosts_[index] = std::move(replacement);
+    pluginsAvailable_.store(true, std::memory_order_release);
+    removed->stop();
+    return cydaw::base::Result::ok();
 }
 
 void GainPanAudioSource::removePlugin(const std::size_t pluginIndex, const std::function<void()>& whileHeld)
@@ -814,6 +847,17 @@ void GainPanAudioSource::pollPluginHealth()
     for (std::size_t index = 0; index < count; ++index)
         if (pluginHosts_[index] != nullptr)
             pluginHosts_[index]->pollWorkerHealth();
+}
+
+bool GainPanAudioSource::takePluginEdits()
+{
+    std::uint64_t edits = 0;
+    const auto count = pluginCount_.load(std::memory_order_acquire);
+    for (std::size_t index = 0; index < count; ++index)
+        if (pluginHosts_[index] != nullptr)
+            edits += pluginHosts_[index]->stateEdits();
+    // (Less: one of them went away.)
+    return edits > std::exchange(pluginEditsSeen_, edits);
 }
 
 bool GainPanAudioSource::followDevice(const double sampleRate, const int blockSize, const int channels)
@@ -923,6 +967,7 @@ void GainPanAudioSource::prepareToPlay(const int samplesPerBlockExpected, const 
     sampleRate_ = sampleRate;
     maximumBlockSize_ = std::max(1, samplesPerBlockExpected);
     nativeGraph_.prepare(sampleRate, maximumBlockSize_, graphChannelCount_);
+    laneGains_.resize(static_cast<std::size_t>(maximumBlockSize_));
     preFader_.setSize(graphChannelCount_, maximumBlockSize_, false, false, true);
     inputDelay_.prepare(LatencyCompensatingAudioSource::maximumDelaySamples, graphChannelCount_);
     filterState_.fill(0.0f);
@@ -938,47 +983,36 @@ void GainPanAudioSource::releaseResources()
 void GainPanAudioSource::publishAnalysisFrame(
     const cydaw::audio::AudioSourceChannelInfo& bufferToFill) noexcept
 {
-    cydaw::engine::AudioAnalysisFrame frame;
-    frame.sequence = ++analysisSequence_;
-    frame.sampleRate = static_cast<float>(sampleRate_);
-    if (bufferToFill.buffer == nullptr || bufferToFill.numSamples <= 0) {
-        (void) analysisFrames_.tryPush(frame);
+    if (bufferToFill.buffer == nullptr || bufferToFill.numSamples <= 0)
         return;
-    }
-
-    const auto channels = std::min(
-        static_cast<int>(frame.maximumChannels),
-        bufferToFill.buffer->getNumChannels());
-    frame.channelCount = static_cast<std::uint32_t>(channels);
+    const auto& buffer = *bufferToFill.buffer;
+    const auto channels = std::min(static_cast<int>(cydaw::engine::LevelGatherer::maximumChannels), buffer.getNumChannels());
+    std::array<const float*, cydaw::engine::LevelGatherer::maximumChannels> lanes {};
     for (int channel = 0; channel < channels; ++channel) {
-        const auto* samples = bufferToFill.buffer->getReadPointer(
-            channel, bufferToFill.startSample);
-        double sumSquares {};
-        float peak {};
-        for (int sample = 0; sample < bufferToFill.numSamples; ++sample) {
-            const auto value = samples[sample];
-            peak = std::max(peak, std::abs(value));
-            sumSquares += static_cast<double>(value) * value;
-        }
-        frame.peak[static_cast<std::size_t>(channel)] = peak;
-        frame.rms[static_cast<std::size_t>(channel)] = static_cast<float>(
-            std::sqrt(sumSquares / static_cast<double>(bufferToFill.numSamples)));
+        const auto at = static_cast<std::size_t>(channel);
+        lanes[at] = buffer.getReadPointer(channel, bufferToFill.startSample);
+        gathered_.add(lanes[at], bufferToFill.numSamples, at);
     }
-    if (channels == 1) {
-        frame.peak[1] = frame.peak[0];
-        frame.rms[1] = frame.rms[0];
-    }
-
     // Consecutive samples of the mono mix, kept so the frame can hold more
     // than one block. Decimating the block into a fixed number of points, as
     // this used to, made a display but not a spectrum.
+    const auto share = channels > 0 ? 1.0f / static_cast<float>(channels) : 0.0f;
     for (int sample = 0; sample < bufferToFill.numSamples; ++sample) {
         float value {};
-        for (int channel = 0; channel < channels; ++channel)
-            value += bufferToFill.buffer->getSample(
-                channel, bufferToFill.startSample + sample);
-        analysisRing_.push(channels > 0 ? value / static_cast<float>(channels)
-                                        : 0.0f);
+        for (std::size_t channel = 0; channel < static_cast<std::size_t>(channels); ++channel)
+            value += lanes[channel][sample];
+        analysisRing_.push(value * share);
+    }
+    if (!gathered_.enough(bufferToFill.numSamples, sampleRate_))
+        return;
+    cydaw::engine::AudioAnalysisFrame frame;
+    frame.sequence = ++analysisSequence_;
+    frame.sampleRate = static_cast<float>(sampleRate_);
+    frame.channelCount = static_cast<std::uint32_t>(channels);
+    gathered_.take(frame.peak, frame.rms, static_cast<std::size_t>(channels));
+    if (channels == 1) {
+        frame.peak[1] = frame.peak[0];
+        frame.rms[1] = frame.rms[0];
     }
     analysisRing_.fill(frame);
     (void) analysisFrames_.tryPush(frame);
@@ -1007,27 +1041,24 @@ void GainPanAudioSource::getNextAudioBlock(const cydaw::audio::AudioSourceChanne
         const auto now = bufferToFill.buffer->getMagnitude(bufferToFill.startSample, bufferToFill.numSamples);
         soundInLevel_.store(std::max(soundInLevel_.load(std::memory_order_relaxed) * fall, now), std::memory_order_relaxed);
     }
-    nativeGraph_.setExtraInputs(routedInputs_.data() + 1, maximumBuses - 1);
-    const auto gain = gain_.load(std::memory_order_relaxed);
-    auto pan = pan_.load(std::memory_order_relaxed);
-    // A clip's pan lane: read once a block, on the volume lane's clock.
-    if (const auto lane = panAutomation_.read(); lane != nullptr && !lane->empty()
-                                                 && (transport_ != nullptr || timelinePosition_ != nullptr)) {
-        const auto time = modeTimeline_ != nullptr ? modeTimeline_->load(std::memory_order_relaxed)
-                          : transport_ != nullptr  ? transport_->getCurrentPosition()
-                                                   : timelinePosition_->load(std::memory_order_relaxed);
-        pan = cydaw::base::limit(-1.0f, 1.0f, static_cast<float>(laneValueAt(*lane, time)));
-        automatedPan_.store(pan, std::memory_order_relaxed);
-    }
+    if (bufferToFill.buffer == nullptr || bufferToFill.numSamples <= 0)
+        return;
     const auto channels = bufferToFill.buffer->getNumChannels();
-    // The balance turns down the far side's speakers, whatever the format;
-    // a mono track's is applied where the mixer spreads it.
-    std::array<float, LatencyCompensatingAudioSource::maximumChannelCount> channelGains {};
-    channelGains.fill(gain);
-    for (auto channel = 0; channel < std::min(channels, static_cast<int>(channelGains.size())); ++channel)
-        channelGains[static_cast<std::size_t>(channel)]
-            = gain * cydaw::engine::balanceGain(cydaw::engine::speakerRole(channels, channel), channels > 1 ? pan : 0.0f);
-    if (!processNativeDspGraph(bufferToFill)) {
+    // A sound that is not one (a damaged file) stops here.
+    for (int channel = 0; channel < channels; ++channel)
+        (void) cydaw::audio::sanitise(bufferToFill.buffer->getWritePointer(channel, bufferToFill.startSample),
+                                      static_cast<std::size_t>(bufferToFill.numSamples));
+    // Where the block lies on the timeline: each stage reads its lanes as
+    // late as the sound reaches it.
+    const auto* const timeline = external_ != nullptr ? external_ : timeline_;
+    if (timeline != nullptr)
+        trail_.follow(*timeline, bufferToFill.numSamples);
+    auto late = sourceLatency_.load(std::memory_order_relaxed);
+    if (processNativeDspGraph(bufferToFill, timeline != nullptr
+                                                ? trail_.behind(late)
+                                                : cydaw::audio::BlockTimeline { std::numeric_limits<double>::quiet_NaN() })) {
+        late += nativeGraph_.latencySamplesRealtime();
+    } else {
         const auto driveDb = driveDb_.load(std::memory_order_relaxed);
         const auto cutoff = filterCutoffHz_.load(std::memory_order_relaxed);
         const auto driveGain = cydaw::audio::Decibels::decibelsToGain(driveDb);
@@ -1057,65 +1088,13 @@ void GainPanAudioSource::getNextAudioBlock(const cydaw::audio::AudioSourceChanne
         }
     }
 
-    if (pluginsAvailable_.load(std::memory_order_acquire)) {
-        pluginCallbacksInFlight_.fetch_add(1);
-        if (pluginsAvailable_.load()) {
-            const auto count = pluginCount_.load(std::memory_order_acquire);
-            const auto pluginAutomation = pluginAutomation_.read();
-            const auto blockEnd = modeTimeline_ != nullptr ? modeTimeline_->load(std::memory_order_relaxed) : transport_ != nullptr
-                                      ? transport_->getCurrentPosition()
-                                      : timelinePosition_ != nullptr
-                                            ? timelinePosition_->load(
-                                                  std::memory_order_relaxed)
-                                            : 0.0;
-            const auto blockStart = blockEnd
-                                    - static_cast<double>(bufferToFill.numSamples) / sampleRate_;
-            for (std::size_t index = 0; index < count; ++index) {
-                if (pluginHosts_[index] != nullptr) {
-                    std::array<IsolatedPluginHost::RealtimeParameterValue,
-                               cydaw::plugins::maximumSharedAutomationParameters> values {};
-                    std::size_t valueCount {};
-                    if (pluginAutomation != nullptr) {
-                        for (const auto& lane : *pluginAutomation) {
-                            if (lane.pluginIndex != index || lane.points.empty()
-                                || valueCount >= values.size())
-                                continue;
+    processPlugins(bufferToFill, timeline != nullptr, late);
 
-                            const auto value = static_cast<float>(laneValueAt(lane.points, blockStart));
-                            values[valueCount++] = { lane.parameterIndex,
-                                                     cydaw::base::limit(0.0f, 1.0f, value) };
-                        }
-                    }
-                    if (valueCount > 0)
-                        pluginHosts_[index]->publishRealtimeParameters(values.data(), valueCount);
-                    const auto endPosition = modeTimeline_ ? modeTimeline_->load(std::memory_order_relaxed)
-                        : transport_ ? transport_->getCurrentPosition()
-                        : timelinePosition_ ? timelinePosition_->load(std::memory_order_relaxed) : 0.0;
-                    (void) pluginHosts_[index]->processBlock(*bufferToFill.buffer,
-                        bufferToFill.startSample, bufferToFill.numSamples,
-                        std::max(0.0,endPosition-bufferToFill.numSamples/std::max(1.0,sampleRate_)),
-                        NativeDspRuntime::sessionTempo(), NativeDspRuntime::sessionPlaying());
-                    // How loud it came out, for its meter.
-                    for (int channel = 0; channel < std::min(2, bufferToFill.buffer->getNumChannels()); ++channel) {
-                        const auto loudest = bufferToFill.buffer->getMagnitude(channel, bufferToFill.startSample, bufferToFill.numSamples);
-                        auto& kept = pluginPeaks_[index * 2 + static_cast<std::size_t>(channel)];
-                        if (loudest > kept.load(std::memory_order_relaxed))
-                            kept.store(loudest, std::memory_order_relaxed);
-                    }
-                    if (bufferToFill.buffer->getNumChannels() == 1)
-                        pluginPeaks_[index * 2 + 1].store(pluginPeaks_[index * 2].load(std::memory_order_relaxed),
-                                                          std::memory_order_relaxed);
-                }
-            }
-        }
-        pluginCallbacksInFlight_.fetch_sub(1, std::memory_order_acq_rel);
-    }
-
-    nativeGraph_.setExtraInputs(nullptr, 0);
-    if (bounceTap_ != nullptr && bouncePreFader_)
-        bounceTap_->captureBlock(bufferToFill);
+    auto* const bounce = bounceTap_.load(std::memory_order_acquire);
+    if (bounce != nullptr && bouncePreFader_)
+        bounce->captureBlock(bufferToFill);
     preFaderValid_ = false;
-    if (keepPreFader_.load(std::memory_order_relaxed) && bufferToFill.buffer != nullptr && channels > 0) {
+    if (keepPreFader_.load(std::memory_order_relaxed) && channels > 0) {
         if (preFader_.getNumSamples() < bufferToFill.numSamples)
             preFader_.setSize(preFader_.getNumChannels(), bufferToFill.numSamples, false, false, true);
         const auto audible = sendsAudible_.load(std::memory_order_relaxed);
@@ -1129,39 +1108,115 @@ void GainPanAudioSource::getNextAudioBlock(const cydaw::audio::AudioSourceChanne
         preFaderValid_ = true;
     }
 
-    const auto automation = automation_.read();
-    if ((transport_ != nullptr || timelinePosition_ != nullptr)
-        && automation != nullptr && !automation->empty()) {
-        const auto blockEnd = modeTimeline_ != nullptr ? modeTimeline_->load(std::memory_order_relaxed) : transport_ != nullptr
-                                  ? transport_->getCurrentPosition()
-                                  : timelinePosition_->load(
-                                        std::memory_order_relaxed);
-        const auto blockStart = blockEnd - static_cast<double>(bufferToFill.numSamples) / sampleRate_;
-        std::size_t pointIndex = 0;
-        for (int sample = 0; sample < bufferToFill.numSamples; ++sample) {
-            const auto time = blockStart + static_cast<double>(sample) / sampleRate_;
-            // A curve swinging past its points stays in the lane's range.
-            const auto automationDb = cydaw::base::limit(-60.0f, 12.0f, static_cast<float>(laneValueAt(*automation, time, &pointIndex)));
-
-            const auto automationGain = cydaw::audio::Decibels::decibelsToGain(automationDb, -60.0f);
-            for (int channel = 0; channel < channels; ++channel)
-                bufferToFill.buffer->getWritePointer(channel, bufferToFill.startSample)[sample]
-                    *= channelGains[static_cast<std::size_t>(std::min(channel, static_cast<int>(channelGains.size()) - 1))]
-                       * automationGain;
-        }
-        publishAnalysisFrame(bufferToFill);
-        if (bounceTap_ != nullptr && !bouncePreFader_)
-            bounceTap_->captureBlock(bufferToFill);
-        return;
+    if (timeline != nullptr) {
+        const auto heard = trail_.behind(late);
+        applyLevels(bufferToFill, &heard);
+    } else {
+        applyLevels(bufferToFill, nullptr);
     }
-
-    for (int channel = 0; channel < channels; ++channel)
-        bufferToFill.buffer->applyGain(channel, bufferToFill.startSample, bufferToFill.numSamples,
-                                       channelGains[static_cast<std::size_t>(
-                                           std::min(channel, static_cast<int>(channelGains.size()) - 1))]);
     publishAnalysisFrame(bufferToFill);
-    if (bounceTap_ != nullptr && !bouncePreFader_)
-        bounceTap_->captureBlock(bufferToFill);
+    if (bounce != nullptr && !bouncePreFader_)
+        bounce->captureBlock(bufferToFill);
+}
+
+void GainPanAudioSource::processPlugins(const cydaw::audio::AudioSourceChannelInfo& bufferToFill, const bool timed, int& late) noexcept
+{
+    if (!pluginsAvailable_.load(std::memory_order_acquire))
+        return;
+    pluginCallbacksInFlight_.fetch_add(1);
+    if (pluginsAvailable_.load()) {
+        const auto count = pluginCount_.load(std::memory_order_acquire);
+        const auto automation = pluginAutomation_.read();
+        for (std::size_t index = 0; index < count; ++index) {
+            auto* const host = pluginHosts_[index].get();
+            if (host == nullptr)
+                continue;
+            const auto here = timed ? trail_.behind(late).at(0) : 0.0;
+            std::array<IsolatedPluginHost::RealtimeParameterValue,
+                       cydaw::plugins::maximumSharedAutomationParameters> values {};
+            std::size_t valueCount {};
+            if (automation != nullptr)
+                for (const auto& lane : *automation) {
+                    if (lane.pluginIndex != index || lane.points.empty() || valueCount >= values.size())
+                        continue;
+                    values[valueCount++] = { lane.parameterIndex,
+                                             cydaw::base::limit(0.0f, 1.0f, static_cast<float>(laneValueAt(lane.points, here))) };
+                }
+            if (valueCount > 0)
+                host->publishRealtimeParameters(values.data(), valueCount);
+            // The song's time, a launched clip's own is not the host's.
+            const auto song = external_ == nullptr && gate_ != nullptr ? gate_->songBehind(late).at(0) : here;
+            (void) host->processBlock(*bufferToFill.buffer, bufferToFill.startSample, bufferToFill.numSamples, song,
+                                      NativeDspRuntime::sessionTempo(), NativeDspRuntime::sessionPlaying());
+            late += host->latencySamples();
+            // How loud it came out, for its meter.
+            for (int channel = 0; channel < std::min(2, bufferToFill.buffer->getNumChannels()); ++channel) {
+                const auto loudest = bufferToFill.buffer->getMagnitude(channel, bufferToFill.startSample, bufferToFill.numSamples);
+                auto& kept = pluginPeaks_[index * 2 + static_cast<std::size_t>(channel)];
+                if (loudest > kept.load(std::memory_order_relaxed))
+                    kept.store(loudest, std::memory_order_relaxed);
+            }
+            if (bufferToFill.buffer->getNumChannels() == 1)
+                pluginPeaks_[index * 2 + 1].store(pluginPeaks_[index * 2].load(std::memory_order_relaxed),
+                                                  std::memory_order_relaxed);
+        }
+    }
+    pluginCallbacksInFlight_.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+void GainPanAudioSource::applyLevels(const cydaw::audio::AudioSourceChannelInfo& bufferToFill,
+                                     const cydaw::audio::BlockTimeline* const timeline) noexcept
+{
+    auto& buffer = *bufferToFill.buffer;
+    const auto frames = bufferToFill.numSamples;
+    const auto channels = std::min(buffer.getNumChannels(), static_cast<int>(levels_.size()));
+    const auto gain = gain_.load(std::memory_order_relaxed);
+    auto pan = pan_.load(std::memory_order_relaxed);
+    const auto panLane = panAutomation_.read();
+    const auto panMoves = timeline != nullptr && panLane != nullptr && !panLane->empty();
+    // A knob turned, a mute: over five milliseconds, never a step. A pan
+    // lane: every 64 frames, straight in between.
+    auto run = panMoves ? 64 : std::max(1, static_cast<int>(sampleRate_ * 0.005));
+    for (int done = 0; done < frames;) {
+        const auto count = std::min(run, frames - done);
+        if (panMoves)
+            pan = cydaw::base::limit(-1.0f, 1.0f, static_cast<float>(laneValueAt(*panLane, timeline->at(done + count))));
+        for (int channel = 0; channel < channels; ++channel) {
+            // The balance turns down the far side's speakers, whatever the
+            // format; a mono track's is applied where the mixer spreads it.
+            const auto wanted = gain * cydaw::engine::balanceGain(cydaw::engine::speakerRole(channels, channel), channels > 1 ? pan : 0.0f);
+            auto& level = levels_[static_cast<std::size_t>(channel)];
+            if (!levelsSet_)
+                level = wanted;
+            if (level != wanted)
+                buffer.applyGainRamp(channel, bufferToFill.startSample + done, count, level, wanted);
+            else if (wanted != 1.0f)
+                buffer.applyGain(channel, bufferToFill.startSample + done, count, wanted);
+            level = wanted;
+        }
+        levelsSet_ = true;
+        done += count;
+        if (!panMoves)
+            run = frames;
+    }
+    if (panMoves)
+        automatedPan_.store(pan, std::memory_order_relaxed);
+
+    const auto lane = automation_[std::min(automationSlot_.load(std::memory_order_relaxed), automationSlots - 1)].read();
+    if (timeline == nullptr || lane == nullptr || lane->empty())
+        return;
+    cydaw::audio::overPieces(*timeline, frames, static_cast<int>(laneGains_.size()), [&](const int offset, const int count, const double seconds) {
+        std::size_t hint {};
+        // A curve swinging past its points stays in the lane's range.
+        fillGains(laneGains_.data(), count, [&](const int frame) {
+            return cydaw::base::limit(-60.0, 12.0, laneValueAt(*lane, seconds + static_cast<double>(frame) * timeline->step, &hint));
+        });
+        for (int channel = 0; channel < buffer.getNumChannels(); ++channel) {
+            auto* const samples = buffer.getWritePointer(channel, bufferToFill.startSample + offset);
+            for (int frame = 0; frame < count; ++frame)
+                samples[frame] *= laneGains_[static_cast<std::size_t>(frame)];
+        }
+    });
 }
 
 InputRecorder::InputRecorder()
@@ -1173,8 +1228,7 @@ InputRecorder::~InputRecorder()
     stop();
 }
 
-cydaw::base::Result InputRecorder::start(const cydaw::base::File& destination,
-                                  const double startDelaySeconds)
+cydaw::base::Result InputRecorder::start(const cydaw::base::File& destination, const int latencySamples)
 {
     stop();
     const auto sampleRate = sampleRate_.load(std::memory_order_acquire);
@@ -1206,28 +1260,11 @@ cydaw::base::Result InputRecorder::start(const cydaw::base::File& destination,
     droppedBlocks_.store(0, std::memory_order_relaxed);
     threadedWriter_ = std::make_unique<cydaw::audio::AudioFormatWriter::ThreadedWriter>(
         writer.release(), static_cast<int>(sampleRate * 4.0));
-    const auto startDelaySamples = static_cast<std::int64_t>(std::llround(
-        std::max(0.0, startDelaySeconds) * sampleRate));
-    samplesUntilStart_.store(startDelaySamples, std::memory_order_release);
-    samplesUntilStop_.store(-1, std::memory_order_release);
-    started_.store(startDelaySamples == 0, std::memory_order_release);
-    stopPending_.store(false, std::memory_order_release);
-    recordingComplete_.store(false, std::memory_order_release);
+    latency_.store(latencySamples, std::memory_order_relaxed);
+    begun_.store(false, std::memory_order_release);
     recordingChannelCount_.store(channelCount, std::memory_order_release);
     activeWriter_.store(threadedWriter_.get(), std::memory_order_release);
     return cydaw::base::Result::ok();
-}
-
-void InputRecorder::scheduleStop(const double delaySeconds)
-{
-    if (activeWriter_.load(std::memory_order_acquire) == nullptr
-        || recordingComplete_.load(std::memory_order_acquire))
-        return;
-    const auto sampleRate = sampleRate_.load(std::memory_order_acquire);
-    const auto delaySamples = static_cast<std::int64_t>(std::llround(
-        std::max(0.0, delaySeconds) * std::max(1.0, sampleRate)));
-    samplesUntilStop_.store(delaySamples, std::memory_order_release);
-    stopPending_.store(true, std::memory_order_release);
 }
 
 void InputRecorder::stop()
@@ -1237,37 +1274,16 @@ void InputRecorder::stop()
         std::this_thread::yield();
     threadedWriter_.reset();
     recordingChannelCount_.store(0, std::memory_order_release);
-    samplesUntilStart_.store(0, std::memory_order_release);
-    samplesUntilStop_.store(-1, std::memory_order_release);
-    started_.store(false, std::memory_order_release);
-    stopPending_.store(false, std::memory_order_release);
-    recordingComplete_.store(false, std::memory_order_release);
 }
 
 bool InputRecorder::isRecording() const noexcept
 {
-    return activeWriter_.load(std::memory_order_acquire) != nullptr
-           && !recordingComplete_.load(std::memory_order_acquire);
-}
-
-bool InputRecorder::hasSession() const noexcept
-{
     return activeWriter_.load(std::memory_order_acquire) != nullptr;
 }
 
-bool InputRecorder::hasStarted() const noexcept
+std::optional<double> InputRecorder::takeStart() const noexcept
 {
-    return started_.load(std::memory_order_acquire);
-}
-
-bool InputRecorder::stopPending() const noexcept
-{
-    return stopPending_.load(std::memory_order_acquire);
-}
-
-bool InputRecorder::recordingComplete() const noexcept
-{
-    return recordingComplete_.load(std::memory_order_acquire);
+    return begun_.load(std::memory_order_acquire) ? std::optional(takeStart_.load(std::memory_order_relaxed)) : std::nullopt;
 }
 
 int InputRecorder::droppedBlockCount() const noexcept
@@ -1325,41 +1341,25 @@ void InputRecorder::audioDeviceIOCallbackWithContext(const float* const* inputCh
             continue;
         }
 
-        if (recordingComplete_.load(std::memory_order_acquire)) {
+        if (!begun_.load(std::memory_order_relaxed)) {
+            // Once the song plays.
+            if (timeline_ != nullptr && !timeline_->moving()) {
+                callbacksInFlight_.fetch_sub(1, std::memory_order_release);
+                return;
+            }
+            const auto latency = latency_.load(std::memory_order_relaxed);
+            leftOut_ = std::max(0, latency);
+            takeStart_.store((timeline_ != nullptr ? timeline_->start : 0.0)
+                                 + std::max(0, -latency) / std::max(1.0, sampleRate_.load(std::memory_order_relaxed)),
+                             std::memory_order_relaxed);
+            begun_.store(true, std::memory_order_release);
+        }
+        const auto sourceOffset = std::min(leftOut_, numSamples);
+        leftOut_ -= sourceOffset;
+        const auto samplesToWrite = numSamples - sourceOffset;
+        if (samplesToWrite == 0) {
             callbacksInFlight_.fetch_sub(1, std::memory_order_release);
             return;
-        }
-
-        auto sourceOffset = 0;
-        const auto startRemaining = samplesUntilStart_.load(
-            std::memory_order_acquire);
-        if (startRemaining > 0) {
-            if (startRemaining >= numSamples) {
-                samplesUntilStart_.store(startRemaining - numSamples,
-                                         std::memory_order_release);
-                callbacksInFlight_.fetch_sub(1, std::memory_order_release);
-                return;
-            }
-            sourceOffset = static_cast<int>(startRemaining);
-            samplesUntilStart_.store(0, std::memory_order_release);
-            started_.store(true, std::memory_order_release);
-        } else if (!started_.load(std::memory_order_relaxed))
-            started_.store(true, std::memory_order_release);
-
-        auto samplesToWrite = numSamples - sourceOffset;
-        auto completesAfterWrite = false;
-        if (stopPending_.load(std::memory_order_acquire)) {
-            const auto stopRemaining = samplesUntilStop_.load(
-                std::memory_order_acquire);
-            if (stopRemaining <= 0) {
-                recordingComplete_.store(true, std::memory_order_release);
-                callbacksInFlight_.fetch_sub(1, std::memory_order_release);
-                return;
-            }
-            if (stopRemaining <= samplesToWrite) {
-                samplesToWrite = static_cast<int>(stopRemaining);
-                completesAfterWrite = true;
-            }
         }
 
         std::array<const float*, 64> offsetChannels {};
@@ -1407,18 +1407,8 @@ void InputRecorder::audioDeviceIOCallbackWithContext(const float* const* inputCh
                     = channels[channel] + sourceOffset;
             channels = offsetChannels.data();
         }
-        if (samplesToWrite > 0 && !writer->write(channels, samplesToWrite))
+        if (!writer->write(channels, samplesToWrite))
             droppedBlocks_.fetch_add(1, std::memory_order_relaxed);
-        if (stopPending_.load(std::memory_order_acquire)) {
-            const auto stopRemaining = samplesUntilStop_.load(
-                std::memory_order_acquire);
-            const auto nextRemaining = std::max<std::int64_t>(
-                0, stopRemaining - samplesToWrite);
-            samplesUntilStop_.store(nextRemaining,
-                                    std::memory_order_release);
-            if (completesAfterWrite || nextRemaining == 0)
-                recordingComplete_.store(true, std::memory_order_release);
-        }
         callbacksInFlight_.fetch_sub(1, std::memory_order_release);
         return;
     }
@@ -1445,63 +1435,6 @@ void InputRecorder::audioDeviceStopped()
 {
     sampleRate_.store(0.0, std::memory_order_release);
     inputChannelCount_.store(0, std::memory_order_release);
-}
-
-cydaw::base::Result InputRecorder::selfTestScheduledRecording(
-    const cydaw::base::File& destination)
-{
-    if (destination.existsAsFile())
-        (void) destination.deleteFile();
-    InputRecorder recorder;
-    recorder.sampleRate_.store(48'000.0, std::memory_order_release);
-    recorder.inputChannelCount_.store(2, std::memory_order_release);
-    const auto started = recorder.start(destination, 3.0 / 48'000.0);
-    if (started.failed())
-        return started;
-
-    std::array<float, 8> left {
-        0.01f, 0.02f, 0.03f, 0.04f,
-        0.05f, 0.06f, 0.07f, 0.08f
-    };
-    std::array<float, 8> right {
-        -0.01f, -0.02f, -0.03f, -0.04f,
-        -0.05f, -0.06f, -0.07f, -0.08f
-    };
-    const std::array<const float*, 2> inputs { left.data(), right.data() };
-    cydaw::audio::DeviceCallbackContext context {};
-    recorder.audioDeviceIOCallbackWithContext(
-        inputs.data(), 2, nullptr, 0, 8, context);
-    if (!recorder.hasStarted() || recorder.recordingComplete()) {
-        recorder.stop();
-        return cydaw::base::Result::fail(
-            "The scheduled recorder did not start inside the audio block");
-    }
-    recorder.scheduleStop(4.0 / 48'000.0);
-    recorder.audioDeviceIOCallbackWithContext(
-        inputs.data(), 2, nullptr, 0, 8, context);
-    if (!recorder.recordingComplete()) {
-        recorder.stop();
-        return cydaw::base::Result::fail(
-            "The scheduled recorder did not stop inside the audio block");
-    }
-    recorder.stop();
-
-    cydaw::audio::AudioFormatManager formats;
-    cydaw::integration::registerCyAudioCoreReaders(formats);
-    auto reader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-        formats.createReaderFor(destination));
-    if (reader == nullptr || reader->lengthInSamples != 9
-        || reader->numChannels != 2)
-        return cydaw::base::Result::fail(
-            "The scheduled recording has an incorrect length");
-    cydaw::audio::SampleBuffer<float> rendered(2, 9);
-    if (!reader->read(&rendered, 0, 9, 0, true, true)
-        || std::abs(rendered.getSample(0, 0) - left[3]) > 0.0001f
-        || std::abs(rendered.getSample(1, 0) - right[3]) > 0.0001f
-        || std::abs(rendered.getSample(0, 8) - left[3]) > 0.0001f)
-        return cydaw::base::Result::fail(
-            "The scheduled recording boundaries are not sample accurate");
-    return cydaw::base::Result::ok();
 }
 
 // ---- The tracks' mixer ---------------------------------------------------------------------------
@@ -1541,6 +1474,17 @@ void TrackMixer::addInputSource(cydaw::audio::AudioSource* source, const bool de
         routedUsed_.push_back(0);
     }
     done_.push_back(0);
+    cost_.push_back(0.0f);
+    turns_.reserve(inputs_.capacity());
+    longest_.reserve(inputs_.capacity());
+}
+
+void TrackMixer::setHelpers(const int count)
+{
+    const auto wanted = std::clamp(count, 0, 31);
+    const cydaw::base::ScopedLock lock(lock_);
+    crew_.start(wanted);
+    helpers_.store(wanted, std::memory_order_relaxed);
 }
 
 void TrackMixer::removeInputSource(cydaw::audio::AudioSource* source)
@@ -1558,6 +1502,7 @@ void TrackMixer::removeInputSource(cydaw::audio::AudioSource* source)
         routedViews_.erase(routedViews_.begin() + first, routedViews_.begin() + first + static_cast<std::ptrdiff_t>(buses));
         routedUsed_.erase(routedUsed_.begin() + first, routedUsed_.begin() + first + static_cast<std::ptrdiff_t>(buses));
         done_.erase(done_.begin() + at);
+        cost_.erase(cost_.begin() + at);
     }
     // Nothing of the routing may name it any more: a track made later at the
     // same address would be taken for it.
@@ -1635,6 +1580,69 @@ const cydaw::audio::SampleBuffer<float>* TrackMixer::directOutput(const std::uin
     return nullptr;
 }
 
+void TrackMixer::renderInput(const int index, RoutedInputReceiver* const receiver, const int channels, const int frames) noexcept
+{
+    const auto slot = static_cast<std::size_t>(index);
+    const auto began = std::chrono::steady_clock::now();
+    cydaw::audio::SampleBuffer<float> buffer(rendered_[slot].getArrayOfWritePointers(), channels, frames);
+    buffer.clear();
+    std::array<const cydaw::audio::SampleBuffer<float>*, buses> reaching {};
+    for (std::size_t bus = 0; bus < buses; ++bus)
+        if (routedUsed_[slot * buses + bus] != 0)
+            reaching[bus] = &routedViews_[slot * buses + bus];
+    if (receiver != nullptr)
+        receiver->setRoutedInputs(reaching.data(), frames);
+    try {
+        inputs_[slot]->getNextAudioBlock(cydaw::audio::AudioSourceChannelInfo(&buffer, 0, frames));
+    } catch (...) {
+        // One track's silence, not everybody's.
+        buffer.clear();
+    }
+    if (receiver != nullptr)
+        receiver->setRoutedInputs(nullptr, 0);
+    const auto took = std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - began).count();
+    cost_[slot] += (took - cost_[slot]) * 0.1f;
+}
+
+// A level's tracks handed to the crew, with what the callback's thread keeps
+// for itself: where the song is, its tempo, the card's clock.
+struct TrackMixer::Batch {
+    TrackMixer& mixer;
+    int frames {};
+    cydaw::engine::SessionClock::Snapshot clock { cydaw::engine::SessionClock::snapshot() };
+    double tempo { NativeDspRuntime::sessionTempo() };
+    bool playing { NativeDspRuntime::sessionPlaying() };
+    bool mayWait { cydaw::engine::samplerMayWait };
+    OfflineRender* offline { OfflineRender::current };
+    const cyaudio::AudioClockAnchor* anchor { cydaw::midi::AudioClockScope::current() };
+
+    static void piece(void* const context, const int index, const bool helper) noexcept
+    {
+        auto& batch = *static_cast<Batch*>(context);
+        const auto& turn = batch.mixer.turns_[static_cast<std::size_t>(batch.mixer.longest_[static_cast<std::size_t>(index)])];
+        const auto render = [&] {
+            batch.mixer.renderInput(turn.input, turn.entry->receiver, cydaw::base::limit(1, maximumChannels, turn.entry->channels),
+                                    batch.frames);
+        };
+        if (!helper) {
+            render();
+            return;
+        }
+        cydaw::engine::SessionClock::restore(batch.clock);
+        NativeDspRuntime::setSessionTempo(batch.tempo);
+        NativeDspRuntime::setSessionPlaying(batch.playing);
+        cydaw::engine::samplerMayWait = batch.mayWait;
+        OfflineRender::current = batch.offline;
+        std::optional<cydaw::midi::AudioClockScope> scope;
+        if (batch.anchor != nullptr)
+            scope.emplace(*batch.anchor);
+        render();
+        // Nothing of this block may be looked at after it.
+        OfflineRender::current = nullptr;
+        cydaw::engine::SessionClock::restore({});
+    }
+};
+
 void TrackMixer::getNextAudioBlock(const cydaw::audio::AudioSourceChannelInfo& output)
 {
     const cydaw::base::ScopedLock lock(lock_);
@@ -1683,23 +1691,15 @@ void TrackMixer::getNextAudioBlock(const cydaw::audio::AudioSourceChannelInfo& o
     std::array<float*, maximumChannels> masterLanes {};
     for (auto channel = 0; channel < masterChannels; ++channel)
         masterLanes[static_cast<std::size_t>(channel)] = output.buffer->getWritePointer(channel, output.startSample);
-    const auto render = [&](const int index, RoutedInputReceiver* receiver, GainPanAudioSource* fader,
-                            const std::vector<Output>* outputs, const int ownChannels, const int captureLatency) {
+    // A track rendered, sent where it goes: one after the other, always in
+    // the same order.
+    const auto distribute = [&](const int index, RoutedInputReceiver* receiver, GainPanAudioSource* fader,
+                                const std::vector<Output>* outputs, const int ownChannels, const int captureLatency) {
         const auto slot = static_cast<std::size_t>(index);
         const auto channels = cydaw::base::limit(1, maximumChannels, ownChannels);
         cydaw::audio::SampleBuffer<float> buffer(rendered_[slot].getArrayOfWritePointers(), channels, count);
-        buffer.clear();
-        std::array<const cydaw::audio::SampleBuffer<float>*, buses> reaching {};
-        for (std::size_t bus = 0; bus < buses; ++bus)
-            if (routedUsed_[slot * buses + bus] != 0)
-                reaching[bus] = &routedViews_[slot * buses + bus];
-        if (receiver != nullptr)
-            receiver->setRoutedInputs(reaching.data(), count);
-        inputs_[slot]->getNextAudioBlock(cydaw::audio::AudioSourceChannelInfo(&buffer, 0, count));
         if (offlineTap_)
             offlineTap_(inputs_[slot], buffer, captureLatency);
-        if (receiver != nullptr)
-            receiver->setRoutedInputs(nullptr, 0);
         done_[slot] = 1;
         const auto pan = channels == 1 && fader != nullptr ? fader->pan() : 0.0f;
         if (outputs == nullptr || outputs->empty()) {
@@ -1728,6 +1728,19 @@ void TrackMixer::getNextAudioBlock(const cydaw::audio::AudioSourceChannelInfo& o
                 for (auto channel = 0; channel < sourceChannels; ++channel)
                     from[static_cast<std::size_t>(channel)] = held.getReadPointer(channel);
             }
+            // A level just changed: from the one heard, over the block.
+            auto level = out.gain;
+            if (out.heard != nullptr)
+                if (const auto before = std::exchange(*out.heard, out.gain); before >= 0.0f && before != out.gain) {
+                    cydaw::audio::SampleBuffer<float> held(delayed_.getArrayOfWritePointers(), sourceChannels, count);
+                    for (auto channel = 0; channel < sourceChannels; ++channel) {
+                        if (out.delay == nullptr)
+                            held.copyFrom(channel, 0, from[static_cast<std::size_t>(channel)], count);
+                        held.applyGainRamp(channel, 0, count, before, out.gain);
+                        from[static_cast<std::size_t>(channel)] = held.getReadPointer(channel);
+                    }
+                    level = 1.0f;
+                }
             const auto spread = out.preFader || out.instrumentBus != 0 ? 0.0f : pan;
             if (out.hardware >= 0) {
                 const auto at = static_cast<std::size_t>(out.hardware);
@@ -1740,11 +1753,11 @@ void TrackMixer::getNextAudioBlock(const cydaw::audio::AudioSourceChannelInfo& o
                     directViews_[at].clear();
                     directUsed_[at] = 1;
                 }
-                send(from.data(), sourceChannels, directViews_[at].getArrayOfWritePointers(), width, out.gain, spread);
+                send(from.data(), sourceChannels, directViews_[at].getArrayOfWritePointers(), width, level, spread);
                 continue;
             }
             if (out.destination == nullptr) {
-                send(from.data(), sourceChannels, masterLanes.data(), masterChannels, out.gain, spread);
+                send(from.data(), sourceChannels, masterLanes.data(), masterChannels, level, spread);
                 continue;
             }
             const auto target = indexOf(out.destination);
@@ -1759,25 +1772,59 @@ void TrackMixer::getNextAudioBlock(const cydaw::audio::AudioSourceChannelInfo& o
                 into.clear();
                 routedUsed_[at] = 1;
             }
-            send(from.data(), sourceChannels, into.getArrayOfWritePointers(), into.getNumChannels(), out.gain, spread);
+            send(from.data(), sourceChannels, into.getArrayOfWritePointers(), into.getNumChannels(), level, spread);
         }
     };
+    auto together = 0;
     if (plan != nullptr)
-        for (const auto& entry : plan->entries)
-            if (const auto index = indexOf(entry.source); index >= 0 && done_[static_cast<std::size_t>(index)] == 0)
-                render(index, entry.receiver, entry.fader, &entry.outputs, entry.channels, entry.captureLatency);
+        for (std::size_t first = 0; first < plan->entries.size();) {
+            // The tracks that wait for none of each other.
+            const auto level = plan->entries[first].level;
+            turns_.clear();
+            auto cost = 0.0f;
+            auto longest = 0.0f;
+            for (; first < plan->entries.size() && plan->entries[first].level == level; ++first)
+                if (const auto index = indexOf(plan->entries[first].source); index >= 0 && done_[static_cast<std::size_t>(index)] == 0
+                    && turns_.size() < turns_.capacity()) {
+                    turns_.push_back({ index, &plan->entries[first] });
+                    cost += cost_[static_cast<std::size_t>(index)];
+                    longest = std::max(longest, cost_[static_cast<std::size_t>(index)]);
+                }
+            // Beside each other, once that gains more than waking the others
+            // costs (some thirty microseconds).
+            if (crew_.size() > 0 && turns_.size() > 1 && cost - longest > 60.0f) {
+                longest_.clear();
+                for (std::size_t turn = 0; turn < turns_.size(); ++turn)
+                    longest_.push_back(static_cast<int>(turn));
+                std::ranges::sort(longest_, std::greater {}, [this](const int turn) {
+                    return cost_[static_cast<std::size_t>(turns_[static_cast<std::size_t>(turn)].input)];
+                });
+                Batch batch { *this, count };
+                crew_.run(&Batch::piece, &batch, static_cast<int>(turns_.size()));
+                together += static_cast<int>(turns_.size());
+            } else {
+                for (const auto& turn : turns_)
+                    renderInput(turn.input, turn.entry->receiver, cydaw::base::limit(1, maximumChannels, turn.entry->channels), count);
+            }
+            for (const auto& [index, entry] : turns_)
+                distribute(index, entry->receiver, entry->fader, &entry->outputs, entry->channels, entry->captureLatency);
+        }
+    together_.store(together, std::memory_order_relaxed);
     // What the routing does not name (the simulator, a track just added).
     for (auto index = std::size_t {}; index < inputs_.size(); ++index)
-        if (done_[index] == 0)
-            render(static_cast<int>(index), nullptr, nullptr, nullptr, 2, 0);
+        if (done_[index] == 0) {
+            renderInput(static_cast<int>(index), nullptr, 2, count);
+            distribute(static_cast<int>(index), nullptr, nullptr, nullptr, 2, 0);
+        }
     directSamples_ = count;
 }
 
-MasterOutputAudioSource::MasterOutputAudioSource(cydaw::audio::AudioSource& input)
-    : input_(input),
+MasterOutputAudioSource::MasterOutputAudioSource(cydaw::audio::AudioSource& input, cydaw::audio::TransportGate& gate)
+    : input_(input), gate_(gate),
       analysisFrames_(std::make_unique<cydaw::realtime::SpscRing<
           cydaw::engine::AudioAnalysisFrame, 8>>())
 {
+    control_.setGate(&gate_);
 }
 
 MasterOutputAudioSource::~MasterOutputAudioSource()
@@ -1825,6 +1872,7 @@ cydaw::base::Result MasterOutputAudioSource::startCapture(
     droppedBlocks_.store(0, std::memory_order_relaxed);
     threadedWriter_ = std::make_unique<cydaw::audio::AudioFormatWriter::ThreadedWriter>(
         writer.release(), static_cast<int>(sampleRate * 4.0));
+    captureSerial_.store(gate_.serial(), std::memory_order_relaxed);
     activeWriter_.store(threadedWriter_.get(), std::memory_order_release);
     return cydaw::base::Result::ok();
 }
@@ -1922,13 +1970,15 @@ void MasterOutputAudioSource::prepareToPlay(const int samplesPerBlockExpected,
     input_.prepareToPlay(samplesPerBlockExpected, sampleRate);
     sampleRate_.store(sampleRate, std::memory_order_release);
     blockSize_.store(std::max(1, samplesPerBlockExpected), std::memory_order_release);
+    laneGains_.resize(static_cast<std::size_t>(std::max(1, samplesPerBlockExpected)));
     chain_.prepare(sampleRate, std::max(1, samplesPerBlockExpected), 2);
 }
 
 cydaw::base::Result MasterOutputAudioSource::setChainGraph(const cydaw::engine::NativeDspGraph& graph)
 {
     const auto rate = sampleRate_.load(std::memory_order_acquire);
-    chain_.prepare(rate > 0.0 ? rate : 48'000.0, blockSize_.load(std::memory_order_acquire), 2);
+    // (setGraph compiles it: once, for this format.)
+    chain_.configure(rate > 0.0 ? rate : 48'000.0, blockSize_.load(std::memory_order_acquire), 2);
     const auto result = chain_.setGraph(graph);
     chainActive_.store(result.wasOk() && !graph.nodes.empty(), std::memory_order_release);
     return result;
@@ -1946,55 +1996,200 @@ void MasterOutputAudioSource::releaseResources()
     input_.releaseResources();
 }
 
+MasterOutputAudioSource::Place MasterOutputAudioSource::place() const noexcept
+{
+    const auto rate = sampleRate_.load(std::memory_order_acquire);
+    Place now;
+    now.rate = rate > 0.0 ? rate : 48'000.0;
+    for (;;) {
+        const auto version = placeVersion_.load(std::memory_order_acquire);
+        now.song = publishedSong_.load(std::memory_order_relaxed);
+        now.clock = publishedClock_.load(std::memory_order_relaxed);
+        const auto asked = control_.pending();
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if ((version & 1u) != 0 || placeVersion_.load(std::memory_order_relaxed) != version) {
+            std::this_thread::yield();
+            continue;
+        }
+        // Sent elsewhere: there already, for who asks.
+        if (asked) {
+            now.song = control_.position();
+            now.clock = std::llround(now.song * now.rate);
+        }
+        return now;
+    }
+}
+
+double MasterOutputAudioSource::songAt(const std::uint64_t nanoseconds, const double lateSeconds) const noexcept
+{
+    const auto prepared = sampleRate_.load(std::memory_order_acquire);
+    const auto rate = prepared > 0.0 ? prepared : 48'000.0;
+    double song {};
+    std::int64_t clock {};
+    std::uint64_t when {};
+    bool runs {};
+    for (;;) {
+        const auto version = placeVersion_.load(std::memory_order_acquire);
+        song = publishedSong_.load(std::memory_order_relaxed);
+        clock = publishedClock_.load(std::memory_order_relaxed);
+        when = publishedNanoseconds_.load(std::memory_order_relaxed);
+        runs = publishedRunning_.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if ((version & 1u) == 0 && placeVersion_.load(std::memory_order_relaxed) == version)
+            break;
+        std::this_thread::yield();
+    }
+    if (!runs)
+        return song;
+    auto at = song + static_cast<double>(static_cast<std::int64_t>(nanoseconds - when)) * 1.0e-9 - lateSeconds;
+    if (const auto loop = gate_.loop(rate); loop.on) {
+        const auto start = static_cast<double>(loop.start) / rate;
+        const auto length = static_cast<double>(loop.end - loop.start) / rate;
+        // Just after a return, what was heard is the end of the pass before
+        // (the clock has gone further than the song: it did come back).
+        if (at >= start + length || (at < start && clock > std::llround(song * rate) + 1))
+            at = start + std::fmod(std::fmod(at - start, length) + length, length);
+    }
+    return std::max(0.0, at);
+}
+
+cydaw::audio::BlockTimeline MasterOutputAudioSource::nextBlock(const int frames, const double rate) noexcept
+{
+    if (rate != frameRate_) {
+        song_ = std::llround(static_cast<double>(song_) * rate / frameRate_);
+        clockFrame_ = std::llround(static_cast<double>(clockFrame_) * rate / frameRate_);
+        frameRate_ = rate;
+    }
+    if (external_ != nullptr) {
+        song_ = clockFrame_ = std::llround(external_->start * rate);
+        running_ = true;
+        return *external_;
+    }
+    if (double seconds {}; control_.takeSeek(seconds))
+        song_ = clockFrame_ = std::llround(seconds * rate);
+    running_ = control_.takeOrder(running_);
+    const auto loop = gate_.loop(rate);
+    if (running_)
+        song_ = loop.wrapped(song_);
+    cydaw::audio::BlockTimeline block { static_cast<double>(song_) / rate, running_ ? 1.0 / rate : 0.0 };
+    if (running_ && loop.on && song_ + frames > loop.end) {
+        block.wrapAt = static_cast<int>(loop.end - song_);
+        block.wrapTo = static_cast<double>(loop.start) / rate;
+    }
+    return block;
+}
+
+void MasterOutputAudioSource::blockDone(const int frames, const double rate) noexcept
+{
+    if (running_) {
+        song_ = external_ != nullptr ? song_ + frames : gate_.loop(rate).wrapped(song_ + frames);
+        clockFrame_ += frames;
+    }
+    placeVersion_.fetch_add(1, std::memory_order_acq_rel);
+    publishedSong_.store(static_cast<double>(song_) / rate, std::memory_order_relaxed);
+    publishedClock_.store(clockFrame_, std::memory_order_relaxed);
+    const auto* const anchor = cydaw::midi::AudioClockScope::current();
+    publishedNanoseconds_.store((anchor != nullptr ? anchor->monotonicNanoseconds : cydaw::midi::monotonicNanoseconds())
+                                    + static_cast<std::uint64_t>(static_cast<double>(frames) / rate * 1.0e9),
+                                std::memory_order_relaxed);
+    publishedRunning_.store(running_, std::memory_order_relaxed);
+    control_.publish(static_cast<double>(song_) / rate);
+    placeVersion_.fetch_add(1, std::memory_order_release);
+}
+
 void MasterOutputAudioSource::getNextAudioBlock(
     const cydaw::audio::AudioSourceChannelInfo& bufferToFill)
 {
+    const auto prepared = sampleRate_.load(std::memory_order_relaxed);
+    const auto rate = prepared > 0.0 ? prepared : 48'000.0;
+    const auto frames = std::max(0, bufferToFill.numSamples);
+    gate_.beginBlock();
+    const auto block = nextBlock(frames, rate);
+    block_ = block;
+    gate_.setSession(block, frames, clockFrame_);
     // DSP transport is intentionally per render thread (independent plugin
     // instances can have different hosts). Publish this session on its actual
     // callback thread, rather than changing only the UI thread's TLS values.
-    {
-        const auto map = tempo_.read();
-        if (map) {
-            const auto& point = map->atBeat(map->beatAt(clock_.load(std::memory_order_relaxed)));
-            NativeDspRuntime::setSessionTempo(point.bpm);
-            IsolatedPluginHost::setSessionMetre(point.numerator, point.denominator);
-        } else {
-            NativeDspRuntime::setSessionTempo(120.0);
-        }
+    // The map is held for the whole block: whoever follows the beat asks it.
+    const auto map = tempo_.read();
+    const auto before = cydaw::engine::SessionClock::snapshot();
+    if (map) {
+        const auto& point = map->atBeat(map->beatAt(block.start));
+        NativeDspRuntime::setSessionTempo(point.bpm);
+        cydaw::engine::SessionClock::setMetre(point.numerator, point.denominator);
+        cydaw::engine::SessionClock::setBeatMapper(
+            [](const void* const context, const double seconds) noexcept {
+                return static_cast<const cydaw::engine::TempoMap*>(context)->beatAt(seconds);
+            },
+            map.get(),
+            [](const void* const context, const double beat) noexcept {
+                const auto measure = static_cast<const cydaw::engine::TempoMap*>(context)->measureAt(beat);
+                return cydaw::engine::SessionClock::Bar { measure.start, measure.number - 1 };
+            });
+        const auto loop = gate_.loop(rate);
+        cydaw::engine::SessionClock::setLoop({ loop.on, map->beatAt(static_cast<double>(loop.start) / rate),
+                                               map->beatAt(static_cast<double>(loop.end) / rate) });
+    } else {
+        NativeDspRuntime::setSessionTempo(120.0);
+        cydaw::engine::SessionClock::clearBeatMapper();
     }
-    NativeDspRuntime::setSessionPlaying(clockRunning_.load(std::memory_order_acquire));
+    NativeDspRuntime::setSessionPlaying(running_);
     input_.getNextAudioBlock(bufferToFill);
-    // Where this block starts on the master's clock (none while stopped:
-    // its clip's automation then rests), the clock moved on.
-    auto blockStart = std::numeric_limits<double>::quiet_NaN();
-    if (const auto rate = sampleRate_.load(std::memory_order_relaxed);
-        clockRunning_.load(std::memory_order_acquire) && rate > 0.0 && bufferToFill.numSamples > 0) {
-        blockStart = clock_.load(std::memory_order_relaxed);
-        clock_.store(blockStart + static_cast<double>(bufferToFill.numSamples) / rate, std::memory_order_relaxed);
+    if (bufferToFill.buffer != nullptr && frames > 0) {
+        processMaster(bufferToFill, rate);
+        key_latency::output(*bufferToFill.buffer, bufferToFill.startSample, frames);
     }
-    // The master track's devices, then its fader.
-    if (bufferToFill.buffer != nullptr && bufferToFill.numSamples > 0 && chainActive_.load(std::memory_order_acquire))
-        (void) chain_.process(*bufferToFill.buffer, bufferToFill.startSample, bufferToFill.numSamples, blockStart);
-    if (bufferToFill.buffer != nullptr && bufferToFill.numSamples > 0) {
-        const auto envelope = gainAutomation_.read();
-        const auto baseGain = gain_.load(std::memory_order_relaxed);
-        const auto rate = sampleRate_.load(std::memory_order_relaxed);
-        if (envelope && !envelope->empty() && std::isfinite(blockStart) && rate > 0.0 && baseGain != 0.0f) {
-            for (int frame = 0; frame < bufferToFill.numSamples; ++frame) {
-                const auto db = std::clamp(NativeDspRuntime::automationValueAt(*envelope, blockStart + frame / rate), -60.0f, 12.0f);
-                const auto gain = cydaw::audio::Decibels::decibelsToGain(db);
-                for (int channel = 0; channel < bufferToFill.buffer->getNumChannels(); ++channel)
-                    bufferToFill.buffer->getWritePointer(channel, bufferToFill.startSample)[frame] *= gain;
-            }
-        } else {
-            bufferToFill.buffer->applyGain(bufferToFill.startSample, bufferToFill.numSamples, baseGain);
-        }
-    }
-    if (bufferToFill.buffer != nullptr)
-        key_latency::output(*bufferToFill.buffer, bufferToFill.startSample, bufferToFill.numSamples);
+    blockDone(frames, rate);
+    cydaw::engine::SessionClock::restore(before);
     publishAnalysisFrame(bufferToFill);
     if (!externalCapture_)
         captureBlock(bufferToFill);
+}
+
+void MasterOutputAudioSource::processMaster(const cydaw::audio::AudioSourceChannelInfo& bufferToFill, const double rate) noexcept
+{
+    auto& buffer = *bufferToFill.buffer;
+    const auto frames = bufferToFill.numSamples;
+    // The mix is late by its tracks' latency, and later still once through
+    // the master's devices. Nowhere while stopped: the lanes then rest.
+    const auto mixLatency = mixLatency_.load(std::memory_order_relaxed);
+    const auto nowhere = cydaw::audio::BlockTimeline { std::numeric_limits<double>::quiet_NaN() };
+    const auto chained = chainActive_.load(std::memory_order_acquire);
+    if (chained)
+        cydaw::audio::overPieces(running_ ? gate_.songBehind(mixLatency) : nowhere, frames, blockSize_.load(std::memory_order_relaxed),
+                                 [&](const int offset, const int count, const double seconds) {
+                                     // Its launcher clip counts on the clock, which no loop brings back.
+                                     const auto clock = static_cast<double>(clockFrame_ + offset - mixLatency) / rate;
+                                     chain_.setClipClockOffset(std::isfinite(seconds) ? clock - seconds : 0.0);
+                                     (void) chain_.process(buffer, bufferToFill.startSample + offset, count, seconds);
+                                 });
+    const auto envelope = gainAutomation_.read();
+    const auto baseGain = gain_.load(std::memory_order_relaxed);
+    const auto followed = envelope != nullptr && !envelope->empty() && running_ && baseGain != 0.0f;
+    if (followed) {
+        const auto heard = gate_.songBehind(mixLatency + (chained ? chain_.latencySamplesRealtime() : 0));
+        cydaw::audio::overPieces(heard, frames, static_cast<int>(laneGains_.size()), [&](const int offset, const int count, const double seconds) {
+            fillGains(laneGains_.data(), count, [&](const int frame) {
+                return std::clamp(NativeDspRuntime::automationValueAt(*envelope, seconds + static_cast<double>(frame) * heard.step), -60.0f, 12.0f);
+            });
+            for (int channel = 0; channel < buffer.getNumChannels(); ++channel) {
+                auto* const samples = buffer.getWritePointer(channel, bufferToFill.startSample + offset);
+                for (int frame = 0; frame < count; ++frame)
+                    samples[frame] *= laneGains_[static_cast<std::size_t>(frame)];
+            }
+        });
+    }
+    // Its knob, when no lane has it: over five milliseconds, never a step.
+    const auto wanted = followed ? 1.0f : baseGain;
+    if (!std::exchange(levelSet_, true))
+        level_ = wanted;
+    const auto ramp = level_ == wanted ? 0 : std::min(frames, std::max(1, static_cast<int>(rate * 0.005)));
+    buffer.applyGainRamp(bufferToFill.startSample, ramp, level_, wanted);
+    buffer.applyGain(bufferToFill.startSample + ramp, frames - ramp, wanted);
+    level_ = wanted;
+    // What the sound card gets is a sound, whatever went wrong before.
+    for (int channel = 0; channel < buffer.getNumChannels(); ++channel)
+        (void) cydaw::audio::sanitise(buffer.getWritePointer(channel, bufferToFill.startSample), static_cast<std::size_t>(frames));
 }
 
 void MasterOutputAudioSource::captureBlock(const cydaw::audio::AudioSourceChannelInfo& bufferToFill) noexcept
@@ -2013,6 +2208,12 @@ void MasterOutputAudioSource::captureBlock(const cydaw::audio::AudioSourceChanne
         if (writer != activeWriter_.load()) {
             callbacksInFlight_.fetch_sub(1, std::memory_order_release);
             continue;
+        }
+
+        // Not before the transport went where the capture starts.
+        if (!gate_.admits(captureSerial_.load(std::memory_order_relaxed))) {
+            callbacksInFlight_.fetch_sub(1, std::memory_order_release);
+            return;
         }
 
         const auto captured = capturedSamples_.load(std::memory_order_relaxed);
@@ -2138,6 +2339,8 @@ void applySoundLanes(cydaw::audio::SampleBuffer<float>& buffer, const int channe
 
 class SegmentReaderSource final : public cydaw::audio::PositionableAudioSource {
 public:
+    using Opener = std::function<std::unique_ptr<cydaw::audio::AudioFormatReader>()>;
+
     explicit SegmentReaderSource(std::unique_ptr<cydaw::audio::AudioFormatReader> reader)
         : reader_(std::move(reader)),
           sourceLengthSamples_(reader_->lengthInSamples),
@@ -2147,22 +2350,19 @@ public:
         durationSamples_.store(std::max<std::int64_t>(1, sourceLengthSamples_),
                                std::memory_order_relaxed);
     }
-
-    void configure(const std::int64_t offset,
-                   const std::int64_t duration,
-                   const bool shouldLoop) noexcept
+    // The file opened the first time it is read, by whoever reads it (the
+    // read-ahead thread): laying out a track of a thousand clips opens none.
+    SegmentReaderSource(Opener open, const AudioTrackController::SourceFacts& facts)
+        : open_(std::move(open)),
+          sourceLengthSamples_(facts.frames),
+          readerSampleRate_(facts.rate),
+          fileChannels_(cydaw::base::limit(1, cydaw::engine::maximumTrackChannels, facts.channels))
     {
-        configureSeconds(
-            static_cast<double>(offset) / readerSampleRate_,
-            static_cast<double>(duration) / readerSampleRate_,
-            static_cast<double>(duration) / readerSampleRate_,
-            shouldLoop);
     }
 
     void configureSeconds(const double sourceOffsetSeconds,
                           const double sourceDurationSeconds,
                           const double timelineDurationSeconds,
-                          const bool shouldLoop,
                           const AudioTrackController::StretchMode stretchMode
                               = AudioTrackController::StretchMode::repitch,
                           const double pitchSemitones = 0.0,
@@ -2199,35 +2399,22 @@ public:
                 1, static_cast<std::int64_t>(std::llround(
                        safeTimelineDuration * outputSampleRate))),
             std::memory_order_release);
-        looping_.store(shouldLoop, std::memory_order_release);
         nextReadPosition_.store(0, std::memory_order_release);
-        samplesReadAhead_.store(0, std::memory_order_release);
     }
 
-    [[nodiscard]] bool hasReadAhead(const int minimumSamples) const noexcept
-    {
-        return samplesReadAhead_.load(std::memory_order_acquire)
-               >= std::max(1, minimumSamples);
-    }
-
-    void prepareToPlay(const int samplesPerBlockExpected,
-                       const double outputSampleRate) override
+    void prepareToPlay(const int, const double outputSampleRate) override
     {
         const auto safeOutputSampleRate = outputSampleRate > 0.0
                                               ? outputSampleRate
                                               : readerSampleRate_;
         outputSampleRate_.store(safeOutputSampleRate,
                                 std::memory_order_release);
-        const auto timelineDuration = std::max(
-            0.001, timelineDurationSeconds_.load(
-                       std::memory_order_acquire));
-        durationSamples_.store(
-            std::max<std::int64_t>(
-                1, static_cast<std::int64_t>(std::llround(
-                       timelineDuration * safeOutputSampleRate))),
-            std::memory_order_release);
-        rendered_.setSize(fileChannels_, std::max(4'096, samplesPerBlockExpected), false, false, true);
-        sourceScratch_.setSize(fileChannels_, 8'192, false, false, true);
+        // A whole file played as it is (a preview) is as long as the file.
+        const auto timelineDuration = timelineDurationSeconds_.load(std::memory_order_acquire);
+        const auto seconds = timelineDuration > 0.0 ? std::max(0.001, timelineDuration)
+                                                    : static_cast<double>(sourceLengthSamples_) / readerSampleRate_;
+        durationSamples_.store(std::max<std::int64_t>(1, std::llround(seconds * safeOutputSampleRate)),
+                               std::memory_order_release);
     }
     void releaseResources() override
     {
@@ -2242,7 +2429,7 @@ public:
             return;
         const auto duration = durationSamples_.load(std::memory_order_acquire);
         const auto shouldLoop = looping_.load(std::memory_order_acquire);
-        // The stretcher follows the settings (made again when they change).
+        // The stretchers follow the settings (made again when they change).
         cydaw::engine::StretchSettings settings;
         const auto mode = static_cast<AudioTrackController::StretchMode>(stretchMode_.load(std::memory_order_acquire));
         settings.algorithm = algorithmFor(mode);
@@ -2250,17 +2437,17 @@ public:
         settings.outputRate = std::max(1.0, outputSampleRate_.load(std::memory_order_acquire));
         settings.sourceStart = sourceOffsetSeconds_.load(std::memory_order_acquire) * readerSampleRate_;
         // Raw: the file at its own speed, whatever the length.
-        settings.speed = mode == AudioTrackController::StretchMode::raw
+        const auto timelineDuration = timelineDurationSeconds_.load(std::memory_order_acquire);
+        settings.speed = mode == AudioTrackController::StretchMode::raw || timelineDuration <= 0.0
                              ? 1.0
-                             : sourceDurationSeconds_.load(std::memory_order_acquire)
-                                   / std::max(0.001, timelineDurationSeconds_.load(std::memory_order_acquire));
+                             : sourceDurationSeconds_.load(std::memory_order_acquire) / std::max(0.001, timelineDuration);
         settings.pitch = std::pow(2.0, pitchSemitones_.load(std::memory_order_acquire) / 12.0);
         settings.pitchCurve = pitchCurve_.load(std::memory_order_acquire);
         settings.channels = fileChannels_;
-        if (!stretcherReady_ || !(settings == stretcherSettings_)) {
-            stretcher_.prepare(settings);
+        if (!(settings == stretcherSettings_)) {
+            for (auto& run : runs_)
+                run = {};
             stretcherSettings_ = settings;
-            stretcherReady_ = true;
         }
         if (rendered_.getNumChannels() < fileChannels_ || rendered_.getNumSamples() < output.numSamples)
             rendered_.setSize(fileChannels_, output.numSamples, false, false, true);
@@ -2280,7 +2467,9 @@ public:
                 output.numSamples - written, duration - position));
             if (count <= 0)
                 break;
-            stretcher_.render(fileSource_, position, count, rendered_.getArrayOfWritePointers());
+            auto& run = runFrom(position);
+            run.stretcher->render(fileSource_, position, count, rendered_.getArrayOfWritePointers());
+            run.next = position + count;
             for (int sample = 0; sample < count; ++sample) {
                 std::array<float, cydaw::engine::maximumTrackChannels> frame {};
                 for (int channel = 0; channel < fileChannels_; ++channel)
@@ -2290,8 +2479,10 @@ public:
             written += count;
             position += count;
         }
+        // Past its end it goes on, silent, as far as it was asked.
+        if (!shouldLoop)
+            position += output.numSamples - written;
         nextReadPosition_.store(position, std::memory_order_relaxed);
-        samplesReadAhead_.fetch_add(output.numSamples, std::memory_order_release);
     }
 
     void setNextReadPosition(const std::int64_t position) override
@@ -2326,12 +2517,49 @@ private:
             auto& scratch = owner_.sourceScratch_;
             if (scratch.getNumChannels() < owner_.fileChannels_ || scratch.getNumSamples() < count)
                 scratch.setSize(owner_.fileChannels_, count, false, false, true);
-            owner_.reader_->read(&scratch, 0, count, start, true, true);
+            if (owner_.reader_ == nullptr && !std::exchange(owner_.tried_, true) && owner_.open_)
+                owner_.reader_ = owner_.open_();
+            if (owner_.reader_ != nullptr)
+                owner_.reader_->read(&scratch, 0, count, start, true, true);
+            else
+                scratch.clear(0, count);
             for (int channel = 0; channel < channelCount; ++channel)
                 std::copy_n(scratch.getReadPointer(std::min(channel, owner_.fileChannels_ - 1)), count, channels[channel]);
         }
         SegmentReaderSource& owner_;
     };
+
+    // A stretched sound goes on from what was rendered before: what plays,
+    // what is kept ready where the loop starts and where playback is about to
+    // jump are each followed by a stretcher of their own, so that filling one
+    // does not break another.
+    struct Run {
+        std::unique_ptr<cydaw::engine::TimeStretcher> stretcher;
+        std::int64_t next { -1 };
+        std::uint64_t used {};
+    };
+    Run& runFrom(const std::int64_t position)
+    {
+        auto* chosen = &runs_.front();
+        const auto stretched = stretcherSettings_.algorithm != cydaw::engine::StretchAlgorithm::repitch;
+        if (stretched) {
+            for (auto& run : runs_)
+                if (run.stretcher != nullptr && run.next == position) {
+                    chosen = &run;
+                    break;
+                }
+            if (chosen->next != position)
+                for (auto& run : runs_)
+                    if (run.used < chosen->used)
+                        chosen = &run;
+        }
+        if (chosen->stretcher == nullptr) {
+            chosen->stretcher = std::make_unique<cydaw::engine::TimeStretcher>();
+            chosen->stretcher->prepare(stretcherSettings_);
+        }
+        chosen->used = ++uses_;
+        return *chosen;
+    }
 
     // One frame of the file's channels, in the output's.
     static void writeFrame(const cydaw::audio::AudioSourceChannelInfo& output, const int at,
@@ -2351,6 +2579,8 @@ private:
         }
     }
 
+    Opener open_;
+    bool tried_ {};
     std::unique_ptr<cydaw::audio::AudioFormatReader> reader_;
     const std::int64_t sourceLengthSamples_ {};
     const double readerSampleRate_ {};
@@ -2359,12 +2589,12 @@ private:
     cydaw::audio::SampleBuffer<float> sourceScratch_;
     cydaw::audio::SampleBuffer<float> rendered_;
     FileSource fileSource_ { *this };
-    cydaw::engine::TimeStretcher stretcher_;
+    std::array<Run, 1 + cydaw::audio::BufferingAudioSource::cueCount> runs_;
+    std::uint64_t uses_ {};
     cydaw::engine::StretchSettings stretcherSettings_;
-    bool stretcherReady_ {};
     std::atomic<double> sourceOffsetSeconds_ {};
-    std::atomic<double> sourceDurationSeconds_ { 1.0 };
-    std::atomic<double> timelineDurationSeconds_ { 1.0 };
+    std::atomic<double> sourceDurationSeconds_ {};
+    std::atomic<double> timelineDurationSeconds_ {};
     std::atomic<int> stretchMode_ {
         static_cast<int>(AudioTrackController::StretchMode::repitch)
     };
@@ -2373,1445 +2603,881 @@ private:
     std::atomic<std::shared_ptr<const std::vector<float>>> pitchCurve_;
     std::atomic<std::int64_t> durationSamples_ { 1 };
     std::atomic<std::int64_t> nextReadPosition_ {};
-    std::atomic<std::int64_t> samplesReadAhead_ {};
     std::atomic<bool> looping_ {};
 };
 
 struct PreparedArrangementRegion {
     AudioTrackController::AudioClip clip;
-    std::unique_ptr<cydaw::audio::AudioFormatReader> reader;
+    AudioTrackController::SourceFacts source;
 };
 
-class EmptyAudioFormatReader final : public cydaw::audio::AudioFormatReader {
-public:
-    EmptyAudioFormatReader()
-        : cydaw::audio::AudioFormatReader(nullptr, "CyDAW empty audio track")
-    {
-        sampleRate = 48'000.0;
-        bitsPerSample = 24;
-        lengthInSamples = 1;
-        numChannels = 2;
-        usesFloatingPointData = false;
-    }
-
-    bool readSamples(int* const* const destinationSamples,
-                     const int destinationChannelCount,
-                     const int destinationOffset,
-                     std::int64_t,
-                     const int sampleCount) override
-    {
-        for (int channel = 0; channel < destinationChannelCount; ++channel)
-            if (destinationSamples[channel] != nullptr)
-                std::memset(destinationSamples[channel] + destinationOffset, 0,
-                              static_cast<std::size_t>(sampleCount)
-                                  * sizeof(int));
-        return true;
-    }
+// A launcher scene of a track: its sounds and where it plays and loops.
+struct PreparedLauncherScene {
+    int scene {};
+    std::vector<PreparedArrangementRegion> regions;
+    double durationSeconds {};
+    double playStartSeconds {};
+    double playEndSeconds {};
+    double loopStartSeconds {};
+    double loopEndSeconds {};
+    bool looping { true };
 };
 
+// What an audio track plays: its arrangement, or one of its launcher scenes.
+// Both are plans made by the control thread and handed whole to the audio
+// thread. Times are kept in seconds and laid out in frames of the output's
+// rate. A sound an edit leaves as it was keeps its deck from one plan to the
+// next (its file open, what is read ahead of it), and a new one is read
+// before its plan is handed over: an edit made while playing is not heard.
 class ClipAudioSource final : public cydaw::audio::PositionableAudioSource {
 public:
-    // `channels`: its track's format, every deck's and every region's.
-    ClipAudioSource(std::unique_ptr<cydaw::audio::AudioFormatReader> firstReader,
-                    std::unique_ptr<cydaw::audio::AudioFormatReader> secondReader,
-                    cydaw::audio::ReadAheadScheduler& readAheadThread,
-                    const int channels = 2)
-        : sourceLengthSamples_(firstReader->lengthInSamples),
-          sampleRate_(firstReader->sampleRate),
-          readAheadThread_(readAheadThread),
-          channels_(cydaw::engine::clampTrackChannels(channels))
+    using Opener = std::function<std::unique_ptr<cydaw::audio::AudioFormatReader>(const cydaw::base::File&)>;
+
+    // `channels`: its track's format, every deck's.
+    ClipAudioSource(cydaw::audio::ReadAheadScheduler& readAheadThread, Opener open, const int channels = 2)
+        : readAheadThread_(readAheadThread), open_(std::move(open)),
+          channels_(cydaw::engine::clampTrackChannels(channels)), offline_(OfflineRender::current)
     {
-        decks_[0] = std::make_unique<Deck>(std::move(firstReader), readAheadThread, channels_);
-        decks_[1] = std::make_unique<Deck>(std::move(secondReader), readAheadThread, channels_);
-        clipDurationSamples_.store(sourceLengthSamples_, std::memory_order_relaxed);
-        arrangementLengthSamples_.store(sourceLengthSamples_,
-                                         std::memory_order_relaxed);
-        sessionLengthSamples_.store(sourceLengthSamples_,
-                                    std::memory_order_relaxed);
-        configureArrangementDeck(0);
-        configureArrangementDeck(1);
+        arrangement_.store(std::make_shared<const Plan>());
+        scenes_.store(std::make_shared<const Scenes>());
     }
 
-    [[nodiscard]] cydaw::base::Result setArrangementRegions(
-        std::vector<PreparedArrangementRegion> regions);
-    [[nodiscard]] cydaw::base::Result setLauncherSceneSource(
-        int sceneIndex,
-        std::unique_ptr<cydaw::audio::AudioFormatReader> reader,
-        double sourceOffsetSeconds,
-        double durationSeconds,
-        bool looping);
-    [[nodiscard]] cydaw::base::Result setLauncherSceneRegions(
-        int sceneIndex,
-        std::vector<PreparedArrangementRegion> regions,
-        double durationSeconds, double playStartSeconds,
-        double playEndSeconds, double loopStartSeconds,
-        double loopEndSeconds, bool looping);
-    void clearLauncherSceneSource(int sceneIndex);
-    [[nodiscard]] bool moveArrangementRegion(
-        std::uint64_t regionId, double startSeconds) noexcept;
-    [[nodiscard]] bool arrangementHasReadAhead() const noexcept
+    void setGate(const cydaw::audio::TransportGate* const gate) noexcept { gate_ = gate; }
+
+    // ---- The control thread ----
+    // `playing`: the track plays, what the new plan sounds now is read first.
+    void setArrangement(std::vector<PreparedArrangementRegion> regions, const bool playing)
     {
-        if (arrangementPlan_ == nullptr || arrangementPlan_->regions.empty())
-            return false;
-        const auto samples = blockSize_.load(std::memory_order_acquire);
-        return std::all_of(
-            arrangementPlan_->regions.begin(), arrangementPlan_->regions.end(),
-            [samples](const auto& region) {
-                return region->deck.ready(samples);
-            });
+        const std::lock_guard lock(planLock_);
+        auto next = std::make_shared<Plan>();
+        const auto current = arrangement_.current();
+        next->regions = makeRegions(std::move(regions), current->regions);
+        next->layOut(rate_);
+        if (playing && activeLauncherScene() < 0)
+            await(readyAt(*next, nextReadPosition_.load(std::memory_order_acquire)), 80);
+        contentSeconds_.store(next->contentSeconds(), std::memory_order_release);
+        publish(arrangement_, std::move(next));
     }
 
-    void setClipRange(const double startSeconds,
-                      const double sourceOffsetSeconds,
-                      const double durationSeconds) noexcept
+    // Every scene at once.
+    void setScenes(std::vector<PreparedLauncherScene> scenes, const bool playing)
     {
-        const auto offset = cydaw::base::limit<std::int64_t>(
-            0, sourceLengthSamples_, secondsToSamples(sourceOffsetSeconds));
-        const auto available = std::max<std::int64_t>(1, sourceLengthSamples_ - offset);
-        const auto duration = cydaw::base::limit<std::int64_t>(
-            1, available, secondsToSamples(durationSeconds));
-        clipStartSamples_.store(secondsToSamples(startSeconds), std::memory_order_release);
-        sourceOffsetSamples_.store(offset, std::memory_order_release);
-        clipDurationSamples_.store(duration, std::memory_order_release);
-        if (!launcherActive_.load(std::memory_order_acquire)
-            && pendingScene_.load(std::memory_order_acquire) < 0) {
-            configureArrangementDeck(activeDeck_.load(std::memory_order_acquire));
-            configureArrangementDeck(1 - activeDeck_.load(std::memory_order_acquire));
+        const std::lock_guard lock(planLock_);
+        const auto current = scenes_.current();
+        auto next = std::make_shared<Scenes>();
+        for (auto& scene : scenes) {
+            if (scene.scene < 0 || scene.scene >= AudioTrackController::maximumLauncherScenes)
+                continue;
+            const auto& before = (*current)[static_cast<std::size_t>(scene.scene)];
+            auto plan = std::make_shared<Plan>();
+            plan->regions = makeRegions(std::move(scene.regions), before != nullptr ? before->regions : std::vector<Region> {});
+            plan->launcher = true;
+            plan->durationSeconds = cydaw::base::limit(0.001, 86'400.0, scene.durationSeconds);
+            plan->playStartSeconds = scene.playStartSeconds;
+            plan->playEndSeconds = scene.playEndSeconds;
+            plan->loopStartSeconds = scene.loopStartSeconds;
+            plan->loopEndSeconds = scene.loopEndSeconds;
+            plan->looping = scene.looping;
+            plan->layOut(rate_);
+            // Ready to be launched at any time.
+            for (const auto& region : plan->regions)
+                if (region.start <= plan->playStart && region.end() > plan->playStart)
+                    region.deck->cue(jumpCue, plan->playStart - region.start);
+            if (playing && activeLauncherScene() == scene.scene)
+                await(readyAt(*plan, nextReadPosition_.load(std::memory_order_acquire)), 80);
+            (*next)[static_cast<std::size_t>(scene.scene)] = std::move(plan);
         }
+        publish(scenes_, std::move(next));
     }
 
-    [[nodiscard]] double sampleRate() const noexcept { return sampleRate_; }
+    // Playback is about to go there: what sounds there is read first. What
+    // to wait for (nothing once it is ready).
+    [[nodiscard]] std::function<bool()> aboutToPlay(const double seconds)
+    {
+        if (offline_)
+            return {};
+        const std::lock_guard lock(planLock_);
+        return readyAt(*arrangement_.current(), secondsToFrames(seconds, rate_));
+    }
+
+    // The same for a scene about to be launched.
+    [[nodiscard]] std::function<bool()> aboutToLaunch(const int scene, const double localStartSeconds)
+    {
+        if (offline_ || scene < 0 || scene >= AudioTrackController::maximumLauncherScenes)
+            return {};
+        const std::lock_guard lock(planLock_);
+        const auto& plan = (*scenes_.current())[static_cast<std::size_t>(scene)];
+        return plan != nullptr ? readyAt(*plan, plan->startFrom(localStartSeconds, rate_)) : std::function<bool()> {};
+    }
+
     [[nodiscard]] int channelCount() const noexcept { return channels_; }
-    [[nodiscard]] double sourceLengthSeconds() const noexcept
-    {
-        return static_cast<double>(sourceLengthSamples_) / sampleRate_;
-    }
-    [[nodiscard]] double clipStartSeconds() const noexcept
-    {
-        return static_cast<double>(clipStartSamples_.load(std::memory_order_acquire))
-               / sampleRate_;
-    }
-    [[nodiscard]] double sourceOffsetSeconds() const noexcept
-    {
-        return static_cast<double>(sourceOffsetSamples_.load(std::memory_order_acquire))
-               / sampleRate_;
-    }
-    [[nodiscard]] double clipDurationSeconds() const noexcept
-    {
-        return static_cast<double>(clipDurationSamples_.load(std::memory_order_acquire))
-               / sampleRate_;
-    }
-    [[nodiscard]] double arrangementLengthSeconds() const noexcept
-    {
-        return static_cast<double>(
-                   arrangementLengthSamples_.load(std::memory_order_acquire))
-               / sampleRate_;
-    }
+    [[nodiscard]] double arrangementLengthSeconds() const noexcept { return contentSeconds_.load(std::memory_order_acquire); }
+
     void setTransportRange(const double sessionLengthSeconds,
                            const double loopStartSeconds,
                            const double loopEndSeconds) noexcept
     {
-        const auto contentLength = arrangementLengthSamples_.load(
-            std::memory_order_acquire);
-        const auto sessionLength = std::max<std::int64_t>(
-            1, std::max(contentLength, secondsToSamples(sessionLengthSeconds)));
-        const auto loopStart = cydaw::base::limit<std::int64_t>(
-            0, std::max<std::int64_t>(0, sessionLength - 1),
-            secondsToSamples(loopStartSeconds));
-        const auto loopEnd = cydaw::base::limit<std::int64_t>(
-            loopStart + 1, sessionLength,
-            secondsToSamples(loopEndSeconds));
-        sessionLengthSamples_.store(sessionLength, std::memory_order_release);
-        loopStartSamples_.store(loopStart, std::memory_order_release);
-        loopEndSamples_.store(loopEnd, std::memory_order_release);
-    }
-    [[nodiscard]] bool usesDoubleDeckReadAhead() const noexcept { return true; }
-    [[nodiscard]] bool pendingDeckHasReadAhead() const noexcept
-    {
-        const auto kind = pendingKind_.load(std::memory_order_acquire);
-        if (kind != requestLauncher)
-            return false;
-        const auto scene = pendingScene_.load(std::memory_order_acquire);
-        const auto planState = const_cast<ClipAudioSource*>(this)
-                                   ->launcherPlanState(scene);
-        if (planState != 0)
-            return planState == 2;
-        return decks_[static_cast<std::size_t>(
-            pendingDeck_.load(std::memory_order_acquire))]->ready(
-                blockSize_.load(std::memory_order_acquire));
+        const std::lock_guard lock(planLock_);
+        sessionSeconds_ = std::max(0.0, sessionLengthSeconds);
+        loopStartSeconds_ = std::max(0.0, loopStartSeconds);
+        loopEndSeconds_ = std::max(loopStartSeconds_, loopEndSeconds);
+        layOutRange();
     }
 
-    void scheduleLauncherClip(const int sceneIndex,
-                              const double sourceOffsetSeconds,
-                              const double durationSeconds,
-                              const bool shouldLoop,
-                              const double delaySeconds,
-                              const double localStartSeconds = 0.0) noexcept
+    // `dueFrame`: when, on the session's clock (negative: at once, as soon
+    // as it is ready). `localStartSeconds`: from where in the clip (0: where
+    // it starts).
+    void scheduleLauncherClip(const int sceneIndex, const std::int64_t dueFrame, const double localStartSeconds = 0.0)
     {
-        const auto offset = cydaw::base::limit<std::int64_t>(
-            0, sourceLengthSamples_, secondsToSamples(sourceOffsetSeconds));
-        const auto available = std::max<std::int64_t>(1, sourceLengthSamples_ - offset);
-        const auto planDuration = launcherPlanDurationSamples(sceneIndex);
-        const auto duration = planDuration > 0
-                                  ? planDuration
-                                  : cydaw::base::limit<std::int64_t>(
-                                        1, available,
-                                        secondsToSamples(std::max(
-                                            1.0 / sampleRate_,
-                                            durationSeconds)));
-        const auto delay = secondsToSamples(delaySeconds);
-        publishDeckRequest(sceneIndex, true, offset, duration, shouldLoop,
-                           delay, secondsToSamples(localStartSeconds));
+        {
+            const std::lock_guard lock(planLock_);
+            const auto scenes = scenes_.current();
+            if (sceneIndex >= 0 && sceneIndex < AudioTrackController::maximumLauncherScenes)
+                if (const auto& plan = (*scenes)[static_cast<std::size_t>(sceneIndex)]; plan != nullptr) {
+                    const auto start = plan->startFrom(localStartSeconds, rate_);
+                    for (const auto& region : plan->regions) {
+                        region.deck->setAwake(true);
+                        if (region.start <= start && region.end() > start)
+                            region.deck->cue(jumpCue, start - region.start);
+                    }
+                }
+        }
+        give({ .kind = Order::Kind::launch, .scene = sceneIndex, .dueFrame = dueFrame, .startSeconds = localStartSeconds });
     }
 
-    void scheduleLauncherStop(const double delaySeconds) noexcept
+    void scheduleLauncherStop(const std::int64_t dueFrame) { give({ .kind = Order::Kind::stop, .scene = -2, .dueFrame = dueFrame }); }
+
+    // Back to the arrangement. Given with a stop or a new position.
+    void clearLauncherClip()
     {
-        const auto writingGeneration = pendingGeneration_.fetch_add(
-            1, std::memory_order_acq_rel) + 1;
-        pendingKind_.store(requestStop, std::memory_order_relaxed);
-        pendingDurationSamples_.store(0, std::memory_order_relaxed);
-        pendingDelaySamples_.store(secondsToSamples(delaySeconds),
-                                   std::memory_order_relaxed);
-        pendingLooping_.store(false, std::memory_order_relaxed);
-        pendingScene_.store(-2, std::memory_order_release);
-        pendingGeneration_.store(writingGeneration + 1,
-                                 std::memory_order_release);
+        if (activeLauncherScene() >= 0 || pendingLauncherScene() != -1 || silent_.load(std::memory_order_acquire))
+            give({ .kind = Order::Kind::clear });
     }
 
-    void clearLauncherClip() noexcept
-    {
-        launcherStopped_.store(false, std::memory_order_release);
-        const auto hadLauncher = launcherActive_.load(std::memory_order_acquire)
-                                 || pendingScene_.load(std::memory_order_acquire) != -1;
-        if (!hadLauncher)
-            return;
-        const auto writingGeneration = pendingGeneration_.fetch_add(
-            1, std::memory_order_acq_rel) + 1;
-        pendingKind_.store(requestNone, std::memory_order_relaxed);
-        pendingScene_.store(-1, std::memory_order_release);
-        pendingGeneration_.store(writingGeneration + 1, std::memory_order_release);
-        launcherActive_.store(false, std::memory_order_release);
-        activeLauncherUsesPlan_.store(false, std::memory_order_release);
-        activeScene_.store(-1, std::memory_order_release);
-        nextReadPosition_.store(0, std::memory_order_release);
-        if (arrangementPlan_ == nullptr)
-            configureArrangementDeck(activeDeck_.load(std::memory_order_acquire));
-    }
-
+    // ---- Any thread ----
     [[nodiscard]] int activeLauncherScene() const noexcept
     {
-        return activeScene_.load(std::memory_order_acquire);
+        return askedKind_.load(std::memory_order_acquire) == Order::Kind::clear && pending() ? -1
+                                                                                            : activeScene_.load(std::memory_order_acquire);
     }
+    // The scene waiting to be launched; -2: a stop waits; -1: nothing.
     [[nodiscard]] int pendingLauncherScene() const noexcept
     {
-        return pendingScene_.load(std::memory_order_acquire);
+        return pending() && askedKind_.load(std::memory_order_acquire) != Order::Kind::clear ? askedScene_.load(std::memory_order_acquire) : -1;
     }
     [[nodiscard]] float launcherProgress() const noexcept
     {
-        if (!launcherActive_.load(std::memory_order_acquire))
+        if (activeLauncherScene() < 0)
             return 0.0f;
-        const auto duration = std::max<std::int64_t>(
-            1, launcherDurationSamples_.load(std::memory_order_acquire));
-        auto position = nextReadPosition_.load(std::memory_order_acquire);
-        if (launcherLooping_.load(std::memory_order_acquire))
-            position %= duration;
-        return cydaw::base::limit(
-            0.0f, 1.0f,
-            static_cast<float>(position) / static_cast<float>(duration));
+        const auto duration = std::max<std::int64_t>(1, activeDuration_.load(std::memory_order_acquire));
+        return cydaw::base::limit(0.0f, 1.0f,
+                                  static_cast<float>(nextReadPosition_.load(std::memory_order_acquire)) / static_cast<float>(duration));
     }
     [[nodiscard]] double launcherPositionSeconds() const noexcept
     {
-        return launcherActive_.load(std::memory_order_acquire)
-                   ? static_cast<double>(nextReadPosition_.load(
-                         std::memory_order_acquire)) / sampleRate_
-                   : 0.0;
+        return activeLauncherScene() >= 0 ? static_cast<double>(nextReadPosition_.load(std::memory_order_acquire))
+                                                / publishedRate_.load(std::memory_order_acquire)
+                                          : 0.0;
     }
     void setArrangementPlaybackEnabled(const bool enabled) noexcept
     {
         arrangementPlaybackEnabled_.store(enabled, std::memory_order_release);
     }
 
-    void prepareToPlay(const int samplesPerBlockExpected,
-                       const double outputSampleRate) override
+    // ---- The device's: no block is being rendered (the transport sees to it) ----
+    void prepareToPlay(const int samplesPerBlockExpected, const double outputSampleRate) override
     {
-        blockSize_.store(std::max(1, samplesPerBlockExpected), std::memory_order_release);
-        outputSampleRate_.store(outputSampleRate, std::memory_order_release);
-        // Both decks are prepared here, ahead of any launch: a buffering
-        // source's prepare sleeps five milliseconds, which is ten a track at
-        // load, but a deck prepared only when a clip is launched onto it is
-        // not sample-exact at the switch — its read-ahead has not filled.
-        for (auto& deck : decks_)
-            deck->prepare(samplesPerBlockExpected, outputSampleRate);
-        for (auto& plan : launcherPlans_)
-            if (plan != nullptr)
-                plan->prepare(samplesPerBlockExpected, outputSampleRate);
-        arrangementScratch_.setSize(channels_, std::max(1, samplesPerBlockExpected),
-                                    false, false, true);
-        if (arrangementPlan_ != nullptr)
-            arrangementPlan_->prepare(samplesPerBlockExpected, outputSampleRate);
-        prepared_.store(true, std::memory_order_release);
+        const std::lock_guard lock(planLock_);
+        blockSize_ = std::max(1, samplesPerBlockExpected);
+        const auto rate = outputSampleRate > 0.0 ? outputSampleRate : 48'000.0;
+        const auto otherRate = rate != rate_;
+        // Where a launcher clip is, on the new rate.
+        if (otherRate)
+            nextReadPosition_.store(std::llround(static_cast<double>(nextReadPosition_.load()) * rate / rate_));
+        rate_ = rate;
+        publishedRate_.store(rate, std::memory_order_release);
+        dueAt(rate);
+        prepared_ = true;
+        scratch_.setSize(channels_, blockSize_, false, false, true);
+        gains_.resize(static_cast<std::size_t>(blockSize_));
+        const auto prepare = [this](const Plan& plan) {
+            for (const auto& region : plan.regions)
+                region.deck->prepare(blockSize_, rate_);
+        };
+        auto arrangement = std::make_shared<Plan>(*arrangement_.current());
+        prepare(*arrangement);
+        arrangement->layOut(rate_);
+        arrangement_.store(std::move(arrangement));
+        auto scenes = std::make_shared<Scenes>();
+        const auto current = scenes_.current();
+        for (std::size_t scene = 0; scene < scenes->size(); ++scene)
+            if (const auto& plan = (*current)[scene]; plan != nullptr) {
+                auto next = std::make_shared<Plan>(*plan);
+                prepare(*next);
+                next->layOut(rate_);
+                (*scenes)[scene] = std::move(next);
+            }
+        scenes_.store(std::move(scenes));
+        layOutRange();
+        untilTended_ = 0;
     }
 
     void releaseResources() override
     {
-        prepared_.store(false, std::memory_order_release);
-        for (auto& deck : decks_)
-            deck->release();
-        for (auto& plan : launcherPlans_)
+        const std::lock_guard lock(planLock_);
+        prepared_ = false;
+        for (const auto& region : arrangement_.current()->regions)
+            region.deck->release();
+        for (const auto& plan : *scenes_.current())
             if (plan != nullptr)
-                plan->release();
-        if (arrangementPlan_ != nullptr)
-            arrangementPlan_->release();
-        arrangementScratch_.setSize(0, 0);
+                for (const auto& region : plan->regions)
+                    region.deck->release();
+        scratch_.setSize(0, 0);
+    }
+
+    // ---- The audio thread ----
+    void takeOrders() override
+    {
+        if (const auto order = order_.read(); order != nullptr && order->number != taken_
+                                              && (gate_ == nullptr || gate_->admits(order->serial))) {
+            taken_ = order->number;
+            due_ = *order.get();
+            dueAt(publishedRate_.load(std::memory_order_relaxed));
+            waited_ = 0;
+            // Back to the arrangement: at once, a stop or a jump comes with it.
+            if (due_.kind == Order::Kind::clear)
+                play(State::arrangement, -1, nextReadPosition_.load(std::memory_order_relaxed));
+        }
+        sounding_ = std::exchange(rendered_, false);
+        if (!offline_ && --untilTended_ < 0) {
+            untilTended_ = 8;
+            if (const auto plan = arrangement_.read(); plan != nullptr && state_ == State::arrangement)
+                tend(*plan, nextReadPosition_.load(std::memory_order_relaxed));
+        }
     }
 
     void getNextAudioBlock(const cydaw::audio::AudioSourceChannelInfo& output) override
     {
         output.clearActiveBufferRegion();
+        jump_ = {};
         if (output.buffer == nullptr || output.numSamples <= 0)
             return;
-
-        refreshPendingRequest();
-        if (scheduledKind_ == requestNone) {
-            renderCurrent(output, 0, output.numSamples);
-            return;
+        const auto arrangement = arrangement_.read();
+        const auto scenes = scenes_.read();
+        const auto audible = arrangementPlaybackEnabled_.load(std::memory_order_acquire);
+        // (Only what was heard goes out: not where a stopped song waits.)
+        const auto sounded = std::exchange(sounding_, true);
+        rendered_ = true;
+        // The arrangement silenced (the launcher takes over): it goes out over
+        // a few frames.
+        if (std::exchange(wasAudible_, audible) && !audible && state_ == State::arrangement && sounded)
+            fadeOut(*arrangement, *scenes, true, output, 0);
+        for (int done = 0; done < output.numSamples;) {
+            auto count = output.numSamples - done;
+            if (due_.kind != Order::Kind::none) {
+                const auto wait = due_.dueFrame < 0 || gate_ == nullptr
+                                      ? std::int64_t {}
+                                      : std::max<std::int64_t>(0, due_.dueFrame - (gate_->clockFrame() + done));
+                if (wait == 0) {
+                    if (ready(*scenes)) {
+                        if (sounded || done > 0)
+                            fadeOut(*arrangement, *scenes, audible, output, done);
+                        obey(*scenes, due_.dueFrame < 0 || gate_ == nullptr ? 0 : gate_->clockFrame() + done - due_.dueFrame);
+                        jump_ = { done, nextReadPosition_.load(std::memory_order_relaxed) };
+                    } else {
+                        waited_ += count;
+                    }
+                } else {
+                    count = static_cast<int>(std::min<std::int64_t>(count, wait));
+                }
+            }
+            render(*arrangement, *scenes, audible, output, done, count, {});
+            done += count;
         }
-        if (scheduledDelaySamples_ > output.numSamples) {
-            renderCurrent(output, 0, output.numSamples);
-            scheduledDelaySamples_ -= output.numSamples;
-            return;
-        }
-
-        const auto prefixSamples = static_cast<int>(std::max<std::int64_t>(
-            0, std::min<std::int64_t>(scheduledDelaySamples_, output.numSamples)));
-        renderCurrent(output, 0, prefixSamples);
-        refreshPendingRequest();
-        if (scheduledKind_ != requestNone && !activateScheduledDeck()) {
-            renderCurrent(output, prefixSamples, output.numSamples - prefixSamples);
-            scheduledDelaySamples_ = 0;
-            return;
-        }
-        renderCurrent(output, prefixSamples, output.numSamples - prefixSamples);
     }
 
     void setNextReadPosition(const std::int64_t position) override
     {
-        const auto safePosition = std::max<std::int64_t>(0, position);
-        nextReadPosition_.store(safePosition, std::memory_order_release);
-        if (!prepared_.load(std::memory_order_acquire))
-            return;
-        const auto launcherActive = launcherActive_.load(std::memory_order_acquire);
-        if (!launcherActive && arrangementPlan_ != nullptr)
-            return;
-        const auto clipStart = launcherActive
-                                   ? std::int64_t {}
-                                   : clipStartSamples_.load(std::memory_order_acquire);
-        const auto clipDuration = launcherActive
-                                      ? launcherDurationSamples_.load(std::memory_order_acquire)
-                                      : clipDurationSamples_.load(std::memory_order_acquire);
-        const auto relative = cydaw::base::limit<std::int64_t>(
-            0, clipDuration, safePosition - std::min(safePosition, clipStart));
-        if (launcherActive
-            && activeLauncherUsesPlan_.load(std::memory_order_acquire)) {
-            setLauncherPlanPosition(
-                activeScene_.load(std::memory_order_acquire), relative);
-            return;
+        const auto at = std::max<std::int64_t>(0, position);
+        nextReadPosition_.store(at, std::memory_order_release);
+        if (state_ == State::launcher) {
+            if (const auto scenes = scenes_.read(); scenes != nullptr)
+                if (const auto& plan = (*scenes)[static_cast<std::size_t>(scene_)]; plan != nullptr)
+                    place(*plan, at, plan->loop());
+        } else if (const auto plan = arrangement_.read(); plan != nullptr) {
+            place(*plan, at, loop());
         }
-        decks_[activeDeck_.load(std::memory_order_acquire)]->setPosition(relative);
     }
     [[nodiscard]] std::int64_t getNextReadPosition() const override
     {
         return nextReadPosition_.load(std::memory_order_acquire);
     }
+    // The launcher has no end: a clip that comes to its own leaves silence.
     [[nodiscard]] std::int64_t getTotalLength() const override
     {
-        const auto currentLength = launcherActive_.load(std::memory_order_acquire)
-                                       ? launcherDurationSamples_.load(std::memory_order_acquire)
-                                       : sessionLengthSamples_.load(
-                                             std::memory_order_acquire);
-        if (pendingScene_.load(std::memory_order_acquire) < 0)
-            return currentLength;
-        return currentLength
-               + pendingDelaySamples_.load(std::memory_order_relaxed)
-               + pendingDurationSamples_.load(std::memory_order_relaxed);
+        return state_ == State::arrangement && arrangementPlaybackEnabled_.load(std::memory_order_acquire)
+                   ? sessionFrames_.load(std::memory_order_acquire)
+                   : std::numeric_limits<std::int64_t>::max() / 4;
     }
     [[nodiscard]] bool isLooping() const override
     {
-        return launcherActive_.load(std::memory_order_acquire)
-                   ? launcherLooping_.load(std::memory_order_relaxed)
-                   : looping_.load(std::memory_order_relaxed);
+        return state_ == State::arrangement && loop().on;
     }
-    void setLooping(const bool shouldLoop) override
-    {
-        looping_.store(shouldLoop, std::memory_order_release);
-    }
+    void setLooping(const bool shouldLoop) override { looping_.store(shouldLoop, std::memory_order_release); }
+    [[nodiscard]] Jump lastJump() const override { return jump_; }
 
 private:
+    static constexpr int loopCue = 0;
+    static constexpr int jumpCue = 1;
+    static constexpr int fadeFrames = 128;
+
+    [[nodiscard]] static std::int64_t secondsToFrames(const double seconds, const double rate) noexcept
+    {
+        return static_cast<std::int64_t>(std::llround(std::max(0.0, seconds) * rate));
+    }
+
+    // One sound of a file, read ahead of what plays.
     struct Deck {
-        Deck(std::unique_ptr<cydaw::audio::AudioFormatReader> reader,
-             cydaw::audio::ReadAheadScheduler& thread,
-             const int channels,
-             const int readAheadSamples = 131'072)
+        // What it reads: another plan asking for the same takes this deck.
+        struct Reading {
+            AudioTrackController::SourceFacts source;
+            double offsetSeconds {};
+            double sourceDurationSeconds {};
+            double durationSeconds {};
+            AudioTrackController::StretchMode mode {};
+            double pitch {};
+            std::shared_ptr<const std::vector<float>> curve;
+
+            [[nodiscard]] bool same(const Reading& other) const
+            {
+                return source == other.source && offsetSeconds == other.offsetSeconds
+                       && sourceDurationSeconds == other.sourceDurationSeconds && durationSeconds == other.durationSeconds
+                       && mode == other.mode && pitch == other.pitch
+                       && (curve == other.curve || (curve != nullptr && other.curve != nullptr && *curve == *other.curve));
+            }
+        };
+
+        Deck(Reading what, const Opener& open, cydaw::audio::ReadAheadScheduler& thread, const int channels, const bool offline)
+            : reading(std::move(what)),
+              segment([open, file = reading.source.file] { return open(file); }, reading.source)
         {
-            segment = std::make_unique<SegmentReaderSource>(std::move(reader));
-            if (!OfflineRender::current)
-                buffer = std::make_unique<cydaw::audio::BufferingAudioSource>(
-                    segment.get(), thread, false, readAheadSamples, channels, false);
+            segment.configureSeconds(reading.offsetSeconds, reading.sourceDurationSeconds, reading.durationSeconds, reading.mode,
+                                     reading.pitch, reading.curve);
+            if (offline)
+                return;
+            buffer = std::make_unique<cydaw::audio::BufferingAudioSource>(&segment, thread, false, 32'768, channels, false);
+            buffer->setAwake(false);
         }
 
-        [[nodiscard]] cydaw::audio::PositionableAudioSource& source() const noexcept
+        [[nodiscard]] cydaw::audio::PositionableAudioSource& source() noexcept
         {
-            return buffer ? static_cast<cydaw::audio::PositionableAudioSource&>(*buffer) : *segment;
+            return buffer ? static_cast<cydaw::audio::PositionableAudioSource&>(*buffer) : segment;
         }
-
-        void configure(const std::int64_t offset,
-                       const std::int64_t duration,
-                       const bool looping,
-                       const bool prepared,
-                       const int blockSize,
-                       const double sampleRate)
+        void prepare(const int blockSize, const double rate)
         {
-            if (prepared)
+            source().prepareToPlay(blockSize, rate);
+            prepared = true;
+        }
+        void release()
+        {
+            if (std::exchange(prepared, false))
                 source().releaseResources();
-            segment->configure(offset, duration, looping);
-            source().setNextReadPosition(0);
-            if (prepared)
-                source().prepareToPlay(blockSize, sampleRate);
         }
+        void cue(const int slot, const std::int64_t at) noexcept
+        {
+            if (buffer)
+                buffer->setCue(slot, at);
+        }
+        void setAwake(const bool awake) noexcept
+        {
+            if (buffer)
+                buffer->setAwake(awake);
+        }
+        [[nodiscard]] bool holds(const std::int64_t at, const int frames) const noexcept { return !buffer || buffer->holds(at, frames); }
 
-        void configureSeconds(const double sourceOffsetSeconds,
-                              const double sourceDurationSeconds,
-                              const double timelineDurationSeconds,
-                              const bool looping,
-                              const bool prepared,
-                              const int blockSize,
-                              const double sampleRate,
-                              const AudioTrackController::StretchMode stretchMode
-                                  = AudioTrackController::StretchMode::repitch,
-                              const double pitchSemitones = 0.0,
-                              std::shared_ptr<const std::vector<float>> pitchCurve = {})
-        {
-            if (prepared)
-                source().releaseResources();
-            segment->configureSeconds(sourceOffsetSeconds,
-                                      sourceDurationSeconds,
-                                      timelineDurationSeconds,
-                                      looping, stretchMode, pitchSemitones, std::move(pitchCurve));
-            source().setNextReadPosition(0);
-            if (prepared)
-                source().prepareToPlay(blockSize, sampleRate);
-        }
-
-        void prepare(const int blockSize, const double sampleRate)
-        {
-            source().prepareToPlay(blockSize, sampleRate);
-        }
-        void release() { source().releaseResources(); }
-        void setPosition(const std::int64_t position)
-        {
-            source().setNextReadPosition(position);
-        }
-        void setLooping(const bool shouldLoop)
-        {
-            segment->setLooping(shouldLoop);
-        }
-        [[nodiscard]] std::int64_t position() const
-        {
-            return source().getNextReadPosition();
-        }
-        [[nodiscard]] bool ready(const int samples) const noexcept
-        {
-            return !buffer || segment->hasReadAhead(samples);
-        }
-        void render(const cydaw::audio::AudioSourceChannelInfo& output)
-        {
-            source().getNextAudioBlock(output);
-        }
-
-        std::unique_ptr<SegmentReaderSource> segment;
+        const Reading reading;
+        SegmentReaderSource segment;
         std::unique_ptr<cydaw::audio::BufferingAudioSource> buffer;
+        bool prepared {}; // the control thread's
     };
 
-    struct ArrangementRegion {
-        ArrangementRegion(AudioTrackController::AudioClip value,
-                          std::unique_ptr<cydaw::audio::AudioFormatReader> reader,
-                          cydaw::audio::ReadAheadScheduler& thread,
-                          const std::int64_t start,
-                          const double sourceOffsetSeconds,
-                          const double sourceDurationSeconds,
-                          const double timelineDurationSeconds,
-                          const std::int64_t duration,
-                          const std::int64_t fadeIn,
-                          const std::int64_t fadeOut,
-                          const bool prepared,
-                          const int blockSize,
-                          const double sampleRate,
-                          const int channels)
-            : clip(std::move(value)), startSamples(start),
-              durationSamples(duration), fadeInSamples(fadeIn),
-              fadeOutSamples(fadeOut), deck(std::move(reader), thread, channels, 32'768)
-        {
-            deck.configureSeconds(sourceOffsetSeconds,
-                                  sourceDurationSeconds,
-                                  timelineDurationSeconds,
-                                  false, false, blockSize, sampleRate,
-                                  clip.stretchMode, clip.pitchSemitones,
-                                  soundPitchCurve(clip, timelineDurationSeconds));
-            if (prepared)
-                deck.prepare(blockSize, sampleRate);
-        }
+    struct Region {
+        std::shared_ptr<const AudioTrackController::AudioClip> clip;
+        std::shared_ptr<Deck> deck;
+        double startSeconds {};
+        float gain { 1.0f };
+        std::int64_t start {};
+        std::int64_t duration { 1 };
+        std::int64_t fadeIn {};
+        std::int64_t fadeOut {};
 
-        AudioTrackController::AudioClip clip;
-        std::atomic<std::int64_t> startSamples {};
-        std::int64_t durationSamples { 1 };
-        std::int64_t fadeInSamples {};
-        std::int64_t fadeOutSamples {};
-        Deck deck;
+        [[nodiscard]] std::int64_t end() const noexcept { return start + duration; }
     };
 
-    struct ArrangementPlan {
-        void prepare(const int blockSize, const double sampleRate)
-        {
-            if (prepared)
-                return;
-            for (auto& region : regions)
-                region->deck.prepare(blockSize, sampleRate);
-            prepared = true;
-        }
+    struct Plan {
+        std::vector<Region> regions; // by their start
+        bool launcher {};
+        // A launcher scene's.
+        double durationSeconds {};
+        double playStartSeconds {};
+        double playEndSeconds {};
+        double loopStartSeconds {};
+        double loopEndSeconds {};
+        bool looping {};
+        std::int64_t duration { 1 };
+        std::int64_t playStart {};
+        std::int64_t playEnd { 1 };
+        std::int64_t loopStart {};
+        std::int64_t loopEnd { 1 };
 
-        void release()
+        void layOut(const double rate)
         {
-            if (!prepared)
+            for (auto& region : regions) {
+                region.start = secondsToFrames(region.startSeconds, rate);
+                region.duration = std::max<std::int64_t>(1, secondsToFrames(region.clip->durationSeconds, rate));
+                region.fadeIn = std::min(region.duration, secondsToFrames(region.clip->fadeInSeconds, rate));
+                region.fadeOut = std::min(region.duration, secondsToFrames(region.clip->fadeOutSeconds, rate));
+            }
+            std::stable_sort(regions.begin(), regions.end(), [](const Region& a, const Region& b) { return a.start < b.start; });
+            if (!launcher)
                 return;
-            for (auto& region : regions)
-                region->deck.release();
-            prepared = false;
+            duration = std::max<std::int64_t>(1, secondsToFrames(durationSeconds, rate));
+            playStart = cydaw::base::limit<std::int64_t>(0, duration - 1, secondsToFrames(playStartSeconds, rate));
+            playEnd = cydaw::base::limit<std::int64_t>(playStart + 1, duration, secondsToFrames(playEndSeconds, rate));
+            loopStart = cydaw::base::limit<std::int64_t>(playStart, playEnd - 1, secondsToFrames(loopStartSeconds, rate));
+            loopEnd = cydaw::base::limit<std::int64_t>(loopStart + 1, playEnd, secondsToFrames(loopEndSeconds, rate));
         }
+        [[nodiscard]] double contentSeconds() const noexcept
+        {
+            auto seconds = 0.0;
+            for (const auto& region : regions)
+                seconds = std::max(seconds, region.startSeconds + region.clip->durationSeconds);
+            return seconds;
+        }
+        [[nodiscard]] std::int64_t startFrom(const double localSeconds, const double rate) const noexcept
+        {
+            const auto asked = secondsToFrames(localSeconds, rate);
+            return asked <= 0 ? playStart : cydaw::base::limit(playStart, std::max(playStart, playEnd - 1), asked);
+        }
+        [[nodiscard]] cydaw::audio::LoopFrames loop() const noexcept { return { looping, loopStart, loopEnd }; }
+    };
+    using Scenes = std::array<std::shared_ptr<const Plan>, AudioTrackController::maximumLauncherScenes>;
 
-        std::vector<std::unique_ptr<ArrangementRegion>> regions;
-        bool prepared {};
+    struct Order {
+        enum class Kind { none, launch, stop, clear };
+        Kind kind { Kind::none };
+        int scene { -1 };
+        std::int64_t dueFrame { -1 };
+        double rate {}; // the clock's, when that was said
+        double startSeconds {};
+        std::uint64_t number {};
+        std::uint64_t serial {};
+    };
+    enum class State { arrangement, launcher, silent };
+    // A level along what is rendered.
+    struct Fade {
+        float from { 1.0f };
+        float to { 1.0f };
+        [[nodiscard]] bool flat() const noexcept { return from == 1.0f && to == 1.0f; }
     };
 
-    struct LauncherPlan {
-        void prepare(const int blockSize, const double sampleRate)
-        {
-            if (prepared)
-                return;
-            for (auto& region : regions)
-                region->deck.prepare(blockSize, sampleRate);
-            prepared = true;
-        }
-
-        void release()
-        {
-            if (!prepared)
-                return;
-            for (auto& region : regions)
-                region->deck.release();
-            prepared = false;
-        }
-
-        std::int64_t durationSamples { 1 };
-        std::int64_t playStartSamples {};
-        std::int64_t playEndSamples { 1 };
-        std::int64_t loopStartSamples {};
-        std::int64_t loopEndSamples { 1 };
-        bool looping { true };
-        bool prepared {};
-        std::vector<std::unique_ptr<ArrangementRegion>> regions;
-    };
-
-    static constexpr int requestNone = 0;
-    static constexpr int requestLauncher = 1;
-    static constexpr int requestArrangement = 2;
-    static constexpr int requestStop = 3;
-
-    [[nodiscard]] std::int64_t secondsToSamples(const double seconds) const noexcept
+    // ---- The control thread's, under planLock_ ----
+    [[nodiscard]] std::vector<Region> makeRegions(std::vector<PreparedArrangementRegion> prepared, const std::vector<Region>& before)
     {
-        return static_cast<std::int64_t>(std::llround(
-            std::max(0.0, seconds) * sampleRate_));
-    }
-
-    void configureArrangementDeck(const int deckIndex) noexcept
-    {
-        decks_[static_cast<std::size_t>(deckIndex)]->configure(
-            sourceOffsetSamples_.load(std::memory_order_acquire),
-            clipDurationSamples_.load(std::memory_order_acquire),
-            looping_.load(std::memory_order_acquire),
-            prepared_.load(std::memory_order_acquire),
-            blockSize_.load(std::memory_order_acquire),
-            outputSampleRate_.load(std::memory_order_acquire));
-    }
-
-    [[nodiscard]] int launcherPlanState(int sceneIndex) noexcept;
-    [[nodiscard]] std::int64_t launcherPlanDurationSamples(
-        int sceneIndex) noexcept;
-    void setLauncherPlanPosition(int sceneIndex,
-                                 std::int64_t position) noexcept;
-    void renderLauncherPlan(const cydaw::audio::AudioSourceChannelInfo& output,
-                            int outputOffset,
-                            int sampleCount) noexcept;
-
-    void publishDeckRequest(const int sceneIndex,
-                            const bool launcher,
-                            const std::int64_t offset,
-                            const std::int64_t duration,
-                            const bool shouldLoop,
-                            const std::int64_t delay,
-                            const std::int64_t start = 0) noexcept
-    {
-        const auto writingGeneration = pendingGeneration_.fetch_add(
-            1, std::memory_order_acq_rel) + 1;
-        const auto standbyDeck = 1 - activeDeck_.load(std::memory_order_acquire);
-        if (!launcher || launcherPlanState(sceneIndex) == 0) {
-            decks_[static_cast<std::size_t>(standbyDeck)]->configure(
-                offset, duration, shouldLoop,
-                prepared_.load(std::memory_order_acquire),
-                blockSize_.load(std::memory_order_acquire),
-                outputSampleRate_.load(std::memory_order_acquire));
-        }
-        pendingDeck_.store(standbyDeck, std::memory_order_relaxed);
-        pendingKind_.store(launcher ? requestLauncher : requestArrangement,
-                           std::memory_order_relaxed);
-        pendingDurationSamples_.store(duration, std::memory_order_relaxed);
-        pendingDelaySamples_.store(delay, std::memory_order_relaxed);
-        pendingStartSamples_.store(start, std::memory_order_relaxed);
-        pendingLooping_.store(shouldLoop, std::memory_order_relaxed);
-        pendingScene_.store(launcher ? sceneIndex : -1, std::memory_order_release);
-        pendingGeneration_.store(writingGeneration + 1, std::memory_order_release);
-    }
-
-    void refreshPendingRequest() noexcept
-    {
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            const auto generation = pendingGeneration_.load(std::memory_order_acquire);
-            if ((generation & 1U) != 0U || generation == scheduledGeneration_)
-                return;
-            const auto kind = pendingKind_.load(std::memory_order_relaxed);
-            const auto deck = pendingDeck_.load(std::memory_order_relaxed);
-            const auto scene = pendingScene_.load(std::memory_order_acquire);
-            const auto duration = pendingDurationSamples_.load(std::memory_order_relaxed);
-            const auto delay = pendingDelaySamples_.load(std::memory_order_relaxed);
-            const auto start = pendingStartSamples_.load(
-                std::memory_order_relaxed);
-            const auto shouldLoop = pendingLooping_.load(std::memory_order_relaxed);
-            if (pendingGeneration_.load(std::memory_order_acquire) != generation)
+        std::vector<char> taken(before.size(), 0);
+        std::vector<Region> regions;
+        regions.reserve(prepared.size());
+        for (auto& [clip, source] : prepared) {
+            if (source.frames <= 0 || source.rate <= 0.0)
                 continue;
-            scheduledGeneration_ = generation;
-            scheduledKind_ = kind;
-            scheduledDeck_ = deck;
-            scheduledScene_ = scene;
-            scheduledDurationSamples_ = duration;
-            scheduledDelaySamples_ = delay;
-            scheduledStartSamples_ = start;
-            scheduledLooping_ = shouldLoop;
-            return;
+            const auto length = source.seconds();
+            const auto minimum = 1.0 / source.rate;
+            clip.startSeconds = std::max(0.0, clip.startSeconds);
+            clip.sourceOffsetSeconds = cydaw::base::limit(0.0, std::max(0.0, length - minimum), clip.sourceOffsetSeconds);
+            clip.sourceDurationSeconds = cydaw::base::limit(
+                minimum, std::max(minimum, length - clip.sourceOffsetSeconds),
+                clip.sourceDurationSeconds > 0.0 ? clip.sourceDurationSeconds : clip.durationSeconds);
+            clip.durationSeconds = cydaw::base::limit(0.001, 86'400.0, clip.durationSeconds);
+            clip.fadeInSeconds = cydaw::base::limit(0.0, clip.durationSeconds, clip.fadeInSeconds);
+            clip.fadeOutSeconds = cydaw::base::limit(0.0, clip.durationSeconds, clip.fadeOutSeconds);
+            clip.sourceLengthSeconds = length;
+            typename Deck::Reading reading { source, clip.sourceOffsetSeconds, clip.sourceDurationSeconds, clip.durationSeconds,
+                                             clip.stretchMode, clip.pitchSemitones, soundPitchCurve(clip, clip.durationSeconds) };
+            Region region;
+            for (std::size_t index = 0; index < before.size() && region.deck == nullptr; ++index)
+                if (taken[index] == 0 && before[index].deck->reading.same(reading)) {
+                    region.deck = before[index].deck;
+                    taken[index] = 1;
+                }
+            if (region.deck == nullptr) {
+                region.deck = std::make_shared<Deck>(std::move(reading), open_, readAheadThread_, channels_, offline_);
+                if (prepared_)
+                    region.deck->prepare(blockSize_, rate_);
+            }
+            region.startSeconds = clip.startSeconds;
+            region.gain = cydaw::audio::Decibels::decibelsToGain(clip.eventGainDb, -60.0f);
+            // What only the editor needs is not kept with what plays.
+            clip.takes.clear();
+            clip.versions.clear();
+            clip.events.clear();
+            region.clip = std::make_shared<const AudioTrackController::AudioClip>(std::move(clip));
+            regions.push_back(std::move(region));
         }
+        return regions;
     }
 
-    [[nodiscard]] bool activateScheduledDeck() noexcept
+    // What sounds at `at` (and begins just after) asked for; whether it has
+    // come.
+    [[nodiscard]] std::function<bool()> readyAt(const Plan& plan, const std::int64_t at) const
     {
-        if (scheduledKind_ == requestStop) {
-            if (pendingGeneration_.load(std::memory_order_acquire)
-                    != scheduledGeneration_)
-                return false;
-            launcherActive_.store(false, std::memory_order_release);
-            activeLauncherUsesPlan_.store(false, std::memory_order_release);
-            launcherStopped_.store(true, std::memory_order_release);
-            activeScene_.store(-1, std::memory_order_release);
-            pendingScene_.store(-1, std::memory_order_release);
-            pendingKind_.store(requestNone, std::memory_order_release);
-            scheduledKind_ = requestNone;
+        std::vector<std::pair<std::shared_ptr<Deck>, std::int64_t>> wanted;
+        if (!offline_ && prepared_)
+            for (const auto& region : plan.regions) {
+                if (region.start > at + blockSize_)
+                    break;
+                if (region.end() <= at)
+                    continue;
+                const auto from = std::max<std::int64_t>(0, at - region.start);
+                region.deck->setAwake(true);
+                region.deck->cue(jumpCue, from);
+                wanted.emplace_back(region.deck, from);
+            }
+        if (wanted.empty())
+            return {};
+        return [wanted = std::move(wanted), frames = std::max(1'024, blockSize_ * 2)] {
+            return std::ranges::all_of(wanted, [frames](const auto& deck) { return deck.first->holds(deck.second, frames); });
+        };
+    }
+    static void await(const std::function<bool()>& ready, const int milliseconds)
+    {
+        if (!ready)
+            return;
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+        while (!ready() && std::chrono::steady_clock::now() < end)
+            cydaw::base::Thread::sleep(1);
+    }
+    // The one before is let go of here (its decks close their files), once
+    // the block that reads it is over.
+    template <typename Published>
+    static void publish(cydaw::realtime::RtPublisher<Published>& publisher, std::type_identity_t<std::shared_ptr<const Published>> next)
+    {
+        publisher.store(std::move(next));
+        for (int tries = 0; tries < 50 && publisher.retiredCountApprox() != 0; ++tries) {
+            cydaw::base::Thread::sleep(1);
+            publisher.collect();
+        }
+    }
+    void layOutRange() noexcept
+    {
+        const auto session = std::max<std::int64_t>(1, secondsToFrames(sessionSeconds_, rate_));
+        const auto start = cydaw::base::limit<std::int64_t>(0, session - 1, secondsToFrames(loopStartSeconds_, rate_));
+        sessionFrames_.store(session, std::memory_order_release);
+        loopStart_.store(start, std::memory_order_release);
+        loopEnd_.store(cydaw::base::limit<std::int64_t>(start + 1, session, secondsToFrames(loopEndSeconds_, rate_)),
+                       std::memory_order_release);
+    }
+    void give(Order order)
+    {
+        order.number = asked_.load(std::memory_order_relaxed) + 1;
+        order.serial = gate_ != nullptr ? gate_->serial() : 0;
+        order.rate = publishedRate_.load(std::memory_order_acquire);
+        askedScene_.store(order.scene, std::memory_order_relaxed);
+        askedKind_.store(order.kind, std::memory_order_release);
+        order_.store(std::make_shared<const Order>(order));
+        asked_.store(order.number, std::memory_order_release);
+    }
+    [[nodiscard]] bool pending() const noexcept
+    {
+        return obeyed_.load(std::memory_order_acquire) != asked_.load(std::memory_order_acquire);
+    }
+
+    // ---- The audio thread's ----
+    // The song's, which every track shares; its own when it plays alone.
+    [[nodiscard]] cydaw::audio::LoopFrames loop() const noexcept
+    {
+        if (gate_ != nullptr)
+            return gate_->loop(publishedRate_.load(std::memory_order_relaxed));
+        const auto start = loopStart_.load(std::memory_order_relaxed);
+        return { looping_.load(std::memory_order_relaxed), start,
+                 std::max(start + 1, loopEnd_.load(std::memory_order_relaxed)) };
+    }
+    // Every deck where it will next be needed: under the playhead, at the
+    // start of what comes; of what is behind, where the loop comes back.
+    static void place(const Plan& plan, const std::int64_t at, const cydaw::audio::LoopFrames& loop) noexcept
+    {
+        for (const auto& region : plan.regions) {
+            const auto from = at < region.end() ? at : loop.on ? loop.start : std::int64_t {};
+            region.deck->source().setNextReadPosition(from < region.end() ? std::max<std::int64_t>(0, from - region.start) : 0);
+        }
+    }
+    // What is near is read ahead, and where the loop comes back; the rest
+    // gives its memory back.
+    void tend(const Plan& plan, const std::int64_t at) noexcept
+    {
+        const auto rate = static_cast<std::int64_t>(publishedRate_.load(std::memory_order_relaxed));
+        const auto ahead = 4 * rate;
+        const auto back = loop();
+        for (const auto& region : plan.regions) {
+            const auto near = region.start < at + ahead && region.end() > at - rate / 2;
+            const auto comesBack = back.on && region.start < back.start + ahead && region.end() > back.start;
+            region.deck->setAwake(near || (comesBack && at >= back.start && at > back.end - ahead));
+            region.deck->cue(loopCue, comesBack ? std::max<std::int64_t>(0, back.start - region.start) : -1);
+        }
+    }
+    void play(const State state, const int scene, const std::int64_t at) noexcept
+    {
+        state_ = state;
+        scene_ = scene;
+        nextReadPosition_.store(at, std::memory_order_release);
+        activeScene_.store(scene, std::memory_order_release);
+        silent_.store(state == State::silent, std::memory_order_release);
+        obeyed_.store(taken_, std::memory_order_release);
+        due_ = {};
+    }
+    // The session's clock counts the card's frames: with another card's, what
+    // waits is due at another frame.
+    void dueAt(const double rate) noexcept
+    {
+        if (due_.dueFrame >= 0 && due_.rate > 0.0 && rate > 0.0 && due_.rate != rate)
+            due_.dueFrame = std::llround(static_cast<double>(due_.dueFrame) * rate / due_.rate);
+        due_.rate = rate;
+    }
+    // Whether what is due can start: at once when it has its time (what is
+    // missing of it is silent, the rest in time), as soon as it has been read
+    // otherwise.
+    [[nodiscard]] bool ready(const Scenes& scenes) const noexcept
+    {
+        if (due_.kind != Order::Kind::launch || due_.dueFrame >= 0)
             return true;
-        }
-        const auto planState = scheduledKind_ == requestLauncher
-                                   ? launcherPlanState(scheduledScene_)
-                                   : 0;
-        if (scheduledKind_ == requestNone
-            || pendingGeneration_.load(std::memory_order_acquire)
-                   != scheduledGeneration_)
-            return false;
-        if ((planState != 0 && planState != 2)
-            || (planState == 0
-                && !decks_[static_cast<std::size_t>(scheduledDeck_)]->ready(
-                    blockSize_.load(std::memory_order_relaxed))))
-            return false;
-        activeDeck_.store(scheduledDeck_, std::memory_order_release);
-        auto initialPosition = scheduledStartSamples_;
-        if (planState == 2 && scheduledScene_ >= 0) {
-            const auto& plan = launcherPlans_[static_cast<std::size_t>(
-                scheduledScene_)];
-            if (plan != nullptr)
-                initialPosition = cydaw::base::limit<std::int64_t>(
-                    plan->playStartSamples,
-                    std::max(plan->playStartSamples,
-                             plan->playEndSamples - 1),
-                    initialPosition <= 0 ? plan->playStartSamples
-                                         : initialPosition);
-        } else {
-            initialPosition = cydaw::base::limit<std::int64_t>(
-                0, std::max<std::int64_t>(0,
-                                         scheduledDurationSamples_ - 1),
-                initialPosition);
-        }
-        nextReadPosition_.store(initialPosition,
-                                std::memory_order_relaxed);
-        if (scheduledKind_ == requestLauncher) {
-            launcherDurationSamples_.store(scheduledDurationSamples_,
-                                           std::memory_order_relaxed);
-            launcherLooping_.store(scheduledLooping_, std::memory_order_relaxed);
-            activeScene_.store(scheduledScene_, std::memory_order_release);
-            activeLauncherUsesPlan_.store(planState == 2,
-                                          std::memory_order_release);
-            if (planState == 2)
-                setLauncherPlanPosition(scheduledScene_, initialPosition);
-            launcherActive_.store(true, std::memory_order_release);
-            launcherStopped_.store(false, std::memory_order_release);
-        } else {
-            activeScene_.store(-1, std::memory_order_release);
-            activeLauncherUsesPlan_.store(false, std::memory_order_release);
-            launcherActive_.store(false, std::memory_order_release);
-        }
-        pendingScene_.store(-1, std::memory_order_release);
-        pendingKind_.store(requestNone, std::memory_order_release);
-        scheduledKind_ = requestNone;
+        const auto rate = publishedRate_.load(std::memory_order_relaxed);
+        const auto& plan = scenes[static_cast<std::size_t>(due_.scene)];
+        if (plan == nullptr || waited_ > static_cast<std::int64_t>(rate / 4.0))
+            return true;
+        const auto start = plan->startFrom(due_.startSeconds, rate);
+        for (const auto& region : plan->regions)
+            if (region.start <= start && region.end() > start
+                && !region.deck->holds(start - region.start, std::max(1, scratch_.getNumSamples())))
+                return false;
         return true;
     }
-
-    void renderArrangement(const cydaw::audio::AudioSourceChannelInfo& output,
-                           const int outputOffset,
-                           const int sampleCount)
+    // `late`: since when it should have started. It is then where it would
+    // have been, in time with the rest.
+    void obey(const Scenes& scenes, const std::int64_t late) noexcept
     {
-        if (sampleCount <= 0
-            || !arrangementPlanAvailable_.load(std::memory_order_acquire))
-            return;
-        arrangementCallbacksInFlight_.fetch_add(1);
-        if (!arrangementPlanAvailable_.load()
-            || arrangementPlan_ == nullptr
-            || arrangementScratch_.getNumSamples() <= 0) {
-            arrangementCallbacksInFlight_.fetch_sub(1, std::memory_order_release);
+        const auto order = due_;
+        const auto* plan = order.kind == Order::Kind::launch ? scenes[static_cast<std::size_t>(order.scene)].get() : nullptr;
+        if (plan == nullptr) {
+            play(State::silent, -1, nextReadPosition_.load(std::memory_order_relaxed));
             return;
         }
+        const auto start = plan->loop().wrapped(
+            plan->startFrom(order.startSeconds, publishedRate_.load(std::memory_order_relaxed)) + std::max<std::int64_t>(0, late));
+        activeDuration_.store(plan->duration, std::memory_order_release);
+        place(*plan, start, plan->loop());
+        for (const auto& region : plan->regions)
+            region.deck->cue(loopCue, plan->looping && region.end() > plan->loopStart && region.start < plan->loopEnd
+                                          ? std::max<std::int64_t>(0, plan->loopStart - region.start)
+                                          : -1);
+        play(State::launcher, order.scene, start);
+    }
 
-        const auto totalLength = sessionLengthSamples_.load(
-            std::memory_order_acquire);
-        if (totalLength <= 0) {
-            arrangementCallbacksInFlight_.fetch_sub(1, std::memory_order_release);
-            return;
+    // What sounds now gone over a few frames, under what takes its place.
+    void fadeOut(const Plan& arrangement, const Scenes& scenes, const bool audible, const cydaw::audio::AudioSourceChannelInfo& output,
+                 const int offset) noexcept
+    {
+        const auto at = nextReadPosition_.load(std::memory_order_relaxed);
+        const auto state = state_;
+        const auto scene = scene_;
+        const auto due = due_;
+        render(arrangement, scenes, audible, output, offset, std::min(fadeFrames, output.numSamples - offset), { 1.0f, 0.0f });
+        state_ = state;
+        scene_ = scene;
+        due_ = due;
+        nextReadPosition_.store(at, std::memory_order_relaxed);
+        jump_ = {};
+    }
+
+    void render(const Plan& arrangement, const Scenes& scenes, const bool audible, const cydaw::audio::AudioSourceChannelInfo& output,
+                const int offset, const int count, const Fade fade) noexcept
+    {
+        const Plan* plan = &arrangement;
+        auto repeats = loop();
+        auto from = std::int64_t {};
+        auto to = sessionFrames_.load(std::memory_order_relaxed);
+        if (state_ == State::launcher) {
+            plan = scenes[static_cast<std::size_t>(scene_)].get();
+            if (plan == nullptr) {
+                // Taken out of the launcher while it played. (What was asked
+                // for since still comes when it is due.)
+                state_ = State::silent;
+                scene_ = -1;
+                activeScene_.store(-1, std::memory_order_release);
+                silent_.store(true, std::memory_order_release);
+            } else {
+                repeats = plan->loop();
+                from = plan->playStart;
+                to = plan->playEnd;
+            }
         }
-
         auto position = nextReadPosition_.load(std::memory_order_relaxed);
-        auto destinationOffset = 0;
-        const auto shouldLoop = looping_.load(std::memory_order_relaxed);
-        const auto loopStart = cydaw::base::limit<std::int64_t>(
-            0, std::max<std::int64_t>(0, totalLength - 1),
-            loopStartSamples_.load(std::memory_order_relaxed));
-        const auto loopEnd = cydaw::base::limit<std::int64_t>(
-            loopStart + 1, totalLength,
-            loopEndSamples_.load(std::memory_order_relaxed));
-        const auto playbackEnd = shouldLoop ? loopEnd : totalLength;
-        const auto outputChannels = output.buffer != nullptr
-                                        ? output.buffer->getNumChannels()
-                                        : 0;
-        const auto channelCount = std::min(
-            outputChannels, arrangementScratch_.getNumChannels());
-        while (destinationOffset < sampleCount) {
-            if (position >= playbackEnd) {
-                if (!shouldLoop)
-                    break;
-                const auto loopLength = loopEnd - loopStart;
-                position = loopStart
-                           + (position - loopStart) % loopLength;
+        if (state_ == State::silent || (state_ == State::arrangement && !audible)) {
+            nextReadPosition_.store(position + count, std::memory_order_relaxed);
+            return;
+        }
+        position = std::max(position, from);
+        const auto room = std::min(scratch_.getNumSamples(), static_cast<int>(gains_.size()));
+        for (int done = 0; done < count;) {
+            if (repeats.on && position >= repeats.end) {
+                position = repeats.wrapped(position);
+                jump_ = { offset + done, position };
+                place(*plan, position, repeats);
             }
-            const auto remaining = sampleCount - destinationOffset;
-            const auto segmentSamples = static_cast<int>(std::min<std::int64_t>(
-                { static_cast<std::int64_t>(remaining),
-                  playbackEnd - position,
-                  arrangementScratch_.getNumSamples() }));
-            if (segmentSamples <= 0)
+            const auto left = (repeats.on ? repeats.end : to) - position;
+            if (left <= 0) {
+                position += count - done;
                 break;
-
-            for (auto& region : arrangementPlan_->regions) {
-                const auto regionStart = region->startSamples.load(
-                    std::memory_order_acquire);
-                const auto regionEnd = regionStart + region->durationSamples;
-                const auto overlapStart = std::max(position, regionStart);
-                const auto overlapEnd = std::min(position + segmentSamples,
-                                                 regionEnd);
-                if (overlapEnd <= overlapStart)
-                    continue;
-                const auto silenceBefore = static_cast<int>(overlapStart - position);
-                const auto samplesToRead = static_cast<int>(overlapEnd - overlapStart);
-                const auto relativePosition = overlapStart - regionStart;
-                if (region->deck.position() != relativePosition)
-                    region->deck.setPosition(relativePosition);
-                arrangementScratch_.clear();
-                region->deck.render({ &arrangementScratch_, 0, samplesToRead });
-                if (region->fadeInSamples > 0
-                    || region->fadeOutSamples > 0) {
-                    for (int sample = 0; sample < samplesToRead; ++sample) {
-                        const auto regionPosition = relativePosition + sample;
-                        auto fadeGain = 1.0f;
-                        if (region->fadeInSamples > 0
-                            && regionPosition < region->fadeInSamples) {
-                            const auto denominator = std::max<std::int64_t>(
-                                1, region->fadeInSamples - 1);
-                            fadeGain *= static_cast<float>(regionPosition)
-                                        / static_cast<float>(denominator);
-                        }
-                        const auto fadeOutStart = region->durationSamples
-                                                  - region->fadeOutSamples;
-                        if (region->fadeOutSamples > 0
-                            && regionPosition >= fadeOutStart) {
-                            const auto denominator = std::max<std::int64_t>(
-                                1, region->fadeOutSamples - 1);
-                            fadeGain *= static_cast<float>(
-                                            region->durationSamples - 1
-                                            - regionPosition)
-                                        / static_cast<float>(denominator);
-                        }
-                        const auto safeGain = cydaw::base::limit(0.0f, 1.0f,
-                                                          fadeGain);
-                        for (int channel = 0; channel < channelCount; ++channel)
-                            arrangementScratch_.getWritePointer(channel)[sample] *= safeGain;
-                    }
-                }
-                const auto eventGain = cydaw::audio::Decibels::decibelsToGain(
-                    region->clip.eventGainDb, -60.0f);
-                if (std::abs(eventGain - 1.0f) > 0.000001f)
-                    for (int channel = 0; channel < channelCount; ++channel)
-                        arrangementScratch_.applyGain(
-                            channel, 0, samplesToRead, eventGain);
-                if (!region->clip.automation.empty()) {
-                    for (int sample = 0; sample < samplesToRead; ++sample) {
-                        const auto localSeconds
-                            = static_cast<double>(relativePosition + sample)
-                              / sampleRate_;
-                        const auto automationGain
-                            = cydaw::audio::Decibels::decibelsToGain(
-                                automationValueAt(region->clip.automation,
-                                                  localSeconds),
-                                -60.0f);
-                        for (int channel = 0; channel < channelCount;
-                             ++channel)
-                            arrangementScratch_.getWritePointer(channel)[sample]
-                                *= automationGain;
-                    }
-                }
-                applySoundLanes(arrangementScratch_, channelCount, samplesToRead, relativePosition, sampleRate_, region->clip);
-                for (int channel = 0; channel < channelCount; ++channel)
-                    output.buffer->addFrom(
-                        channel,
-                        output.startSample + outputOffset + destinationOffset
-                            + silenceBefore,
-                        arrangementScratch_, channel, 0, samplesToRead);
             }
-            destinationOffset += segmentSamples;
-            position += segmentSamples;
+            const auto run = static_cast<int>(std::min<std::int64_t>({ count - done, left, std::max(1, room) }));
+            if (room > 0) {
+                const auto levelAt = [&](const int frame) {
+                    return fade.from + (fade.to - fade.from) * static_cast<float>(frame) / static_cast<float>(count);
+                };
+                mix(*plan, position, run, output, offset + done, fade.flat() ? fade : Fade { levelAt(done), levelAt(done + run) });
+            }
+            done += run;
+            position += run;
+        }
+        if (repeats.on && position >= repeats.end) {
+            position = repeats.wrapped(position);
+            jump_ = { offset + count, position };
+            place(*plan, position, repeats);
         }
         nextReadPosition_.store(position, std::memory_order_relaxed);
-        arrangementCallbacksInFlight_.fetch_sub(1, std::memory_order_release);
+        // A clip that plays once is over.
+        if (state_ == State::launcher && !repeats.on && position >= to) {
+            state_ = State::silent;
+            scene_ = -1;
+            activeScene_.store(-1, std::memory_order_release);
+            silent_.store(true, std::memory_order_release);
+        }
     }
 
-    void renderCurrent(const cydaw::audio::AudioSourceChannelInfo& output,
-                       const int outputOffset,
-                       const int sampleCount)
+    void mix(const Plan& plan, const std::int64_t at, const int count, const cydaw::audio::AudioSourceChannelInfo& output, const int offset,
+             const Fade fade) noexcept
     {
-        if (sampleCount <= 0)
-            return;
-        if (launcherStopped_.load(std::memory_order_acquire)
-            || (!launcherActive_.load(std::memory_order_acquire)
-                && !arrangementPlaybackEnabled_.load(
-                    std::memory_order_acquire))) {
-            auto position = nextReadPosition_.load(std::memory_order_relaxed);
-            const auto totalLength = std::max<std::int64_t>(
-                1, sessionLengthSamples_.load(std::memory_order_acquire));
-            position = std::min<std::int64_t>(
-                totalLength, position + sampleCount);
-            nextReadPosition_.store(position, std::memory_order_relaxed);
-            return;
-        }
-        const auto launcherActive = launcherActive_.load(std::memory_order_acquire);
-        if (launcherActive
-            && activeLauncherUsesPlan_.load(std::memory_order_acquire)) {
-            renderLauncherPlan(output, outputOffset, sampleCount);
-            return;
-        }
-        if (!launcherActive && arrangementPlan_ != nullptr) {
-            renderArrangement(output, outputOffset, sampleCount);
-            return;
-        }
-        const auto clipStart = launcherActive
-                                   ? std::int64_t {}
-                                   : clipStartSamples_.load(std::memory_order_acquire);
-        const auto clipDuration = launcherActive
-                                      ? launcherDurationSamples_.load(std::memory_order_relaxed)
-                                      : clipDurationSamples_.load(std::memory_order_acquire);
-        const auto shouldLoop = launcherActive
-                                    ? launcherLooping_.load(std::memory_order_relaxed)
-                                    : looping_.load(std::memory_order_relaxed);
-        const auto clipEnd = clipStart + clipDuration;
-        const auto totalLength = std::max<std::int64_t>(1, clipEnd);
-        auto position = nextReadPosition_.load(std::memory_order_relaxed);
-        auto destinationOffset = 0;
-        auto& deck = *decks_[static_cast<std::size_t>(
-            activeDeck_.load(std::memory_order_acquire))];
-
-        while (destinationOffset < sampleCount) {
-            if (position >= totalLength) {
-                if (!shouldLoop)
-                    break;
-                position = 0;
-            }
-            const auto remaining = sampleCount - destinationOffset;
-            const auto untilEnd = static_cast<int>(std::min<std::int64_t>(
-                remaining, totalLength - position));
-            const auto overlapStart = std::max(position, clipStart);
-            const auto overlapEnd = std::min(position + untilEnd, clipEnd);
-            if (overlapEnd > overlapStart) {
-                const auto silenceBefore = static_cast<int>(overlapStart - position);
-                const auto samplesToRead = static_cast<int>(overlapEnd - overlapStart);
-                const auto relativePosition = overlapStart - clipStart;
-                if (deck.position() != relativePosition)
-                    deck.setPosition(relativePosition);
-                deck.render({ output.buffer,
-                              output.startSample + outputOffset + destinationOffset
-                                  + silenceBefore,
-                              samplesToRead });
-            }
-            destinationOffset += untilEnd;
-            position += untilEnd;
-        }
-        nextReadPosition_.store(position, std::memory_order_relaxed);
-    }
-
-    std::array<std::unique_ptr<Deck>, 2> decks_;
-    const std::int64_t sourceLengthSamples_ {};
-    const double sampleRate_ {};
-    cydaw::audio::ReadAheadScheduler& readAheadThread_;
-    const int channels_ { 2 };
-    std::unique_ptr<ArrangementPlan> arrangementPlan_;
-    std::array<std::unique_ptr<LauncherPlan>,
-               AudioTrackController::maximumLauncherScenes> launcherPlans_;
-    cydaw::audio::SampleBuffer<float> arrangementScratch_;
-    std::atomic<bool> arrangementPlanAvailable_ { true };
-    std::atomic<int> arrangementCallbacksInFlight_ {};
-    std::atomic<bool> launcherPlansAvailable_ { true };
-    std::atomic<int> launcherCallbacksInFlight_ {};
-    std::atomic<std::int64_t> arrangementLengthSamples_ {};
-    std::atomic<std::int64_t> sessionLengthSamples_ { 1 };
-    std::atomic<std::int64_t> loopStartSamples_ {};
-    std::atomic<std::int64_t> loopEndSamples_ { 1 };
-    std::atomic<int> blockSize_ { 512 };
-    std::atomic<double> outputSampleRate_ { 48'000.0 };
-    std::atomic<bool> prepared_ {};
-    std::atomic<int> activeDeck_ {};
-    std::atomic<std::int64_t> nextReadPosition_ {};
-    std::atomic<std::int64_t> clipStartSamples_ {};
-    std::atomic<std::int64_t> sourceOffsetSamples_ {};
-    std::atomic<std::int64_t> clipDurationSamples_ {};
-    std::atomic<bool> looping_ {};
-    std::atomic<bool> launcherActive_ {};
-    std::atomic<bool> launcherStopped_ {};
-    std::atomic<bool> arrangementPlaybackEnabled_ { true };
-    std::atomic<bool> activeLauncherUsesPlan_ {};
-    std::atomic<std::int64_t> launcherDurationSamples_ { 1 };
-    std::atomic<bool> launcherLooping_ { true };
-    std::atomic<int> activeScene_ { -1 };
-    std::atomic<std::uint64_t> pendingGeneration_ {};
-    std::atomic<int> pendingKind_ { requestNone };
-    std::atomic<int> pendingDeck_ { 1 };
-    std::atomic<int> pendingScene_ { -1 };
-    std::atomic<std::int64_t> pendingDurationSamples_ { 1 };
-    std::atomic<std::int64_t> pendingDelaySamples_ {};
-    std::atomic<std::int64_t> pendingStartSamples_ {};
-    std::atomic<bool> pendingLooping_ { true };
-    std::uint64_t scheduledGeneration_ {};
-    int scheduledKind_ { requestNone };
-    int scheduledDeck_ { 1 };
-    int scheduledScene_ { -1 };
-    std::int64_t scheduledDurationSamples_ { 1 };
-    std::int64_t scheduledDelaySamples_ {};
-    std::int64_t scheduledStartSamples_ {};
-    bool scheduledLooping_ { true };
-};
-
-int ClipAudioSource::launcherPlanState(const int sceneIndex) noexcept
-{
-    if (sceneIndex < 0
-        || sceneIndex >= AudioTrackController::maximumLauncherScenes)
-        return 0;
-    if (!launcherPlansAvailable_.load(std::memory_order_acquire))
-        return 1;
-    launcherCallbacksInFlight_.fetch_add(1);
-    if (!launcherPlansAvailable_.load()) {
-        launcherCallbacksInFlight_.fetch_sub(1, std::memory_order_release);
-        return 1;
-    }
-    const auto& plan = launcherPlans_[static_cast<std::size_t>(sceneIndex)];
-    const auto state = plan == nullptr
-                           ? 0
-                           : std::all_of(
-                                 plan->regions.begin(), plan->regions.end(),
-                                 [this](const auto& region) {
-                                     return region->deck.ready(
-                                         blockSize_.load(
-                                             std::memory_order_relaxed));
-                                 })
-                                 ? 2
-                                 : 1;
-    launcherCallbacksInFlight_.fetch_sub(1, std::memory_order_release);
-    return state;
-}
-
-std::int64_t ClipAudioSource::launcherPlanDurationSamples(
-    const int sceneIndex) noexcept
-{
-    if (sceneIndex < 0
-        || sceneIndex >= AudioTrackController::maximumLauncherScenes
-        || !launcherPlansAvailable_.load(std::memory_order_acquire))
-        return 0;
-    launcherCallbacksInFlight_.fetch_add(1);
-    auto duration = std::int64_t {};
-    if (launcherPlansAvailable_.load()) {
-        const auto& plan = launcherPlans_[static_cast<std::size_t>(
-            sceneIndex)];
-        if (plan != nullptr)
-            duration = plan->durationSamples;
-    }
-    launcherCallbacksInFlight_.fetch_sub(1, std::memory_order_release);
-    return duration;
-}
-
-void ClipAudioSource::setLauncherPlanPosition(
-    const int sceneIndex, const std::int64_t position) noexcept
-{
-    if (sceneIndex < 0
-        || sceneIndex >= AudioTrackController::maximumLauncherScenes
-        || !launcherPlansAvailable_.load(std::memory_order_acquire))
-        return;
-    launcherCallbacksInFlight_.fetch_add(1);
-    if (launcherPlansAvailable_.load()) {
-        auto& plan = launcherPlans_[static_cast<std::size_t>(sceneIndex)];
-        if (plan != nullptr) {
-            const auto safe = cydaw::base::limit<std::int64_t>(
-                0, plan->durationSamples, position);
-            for (auto& region : plan->regions) {
-                const auto start = region->startSamples.load(
-                    std::memory_order_relaxed);
-                region->deck.setPosition(cydaw::base::limit<std::int64_t>(
-                    0, region->durationSamples, safe - start));
-            }
-        }
-    }
-    launcherCallbacksInFlight_.fetch_sub(1, std::memory_order_release);
-}
-
-void ClipAudioSource::renderLauncherPlan(
-    const cydaw::audio::AudioSourceChannelInfo& output, const int outputOffset,
-    const int sampleCount) noexcept
-{
-    if (sampleCount <= 0
-        || !launcherPlansAvailable_.load(std::memory_order_acquire))
-        return;
-    launcherCallbacksInFlight_.fetch_add(1);
-    if (!launcherPlansAvailable_.load()) {
-        launcherCallbacksInFlight_.fetch_sub(1, std::memory_order_release);
-        return;
-    }
-    const auto sceneIndex = activeScene_.load(std::memory_order_acquire);
-    if (sceneIndex < 0
-        || sceneIndex >= AudioTrackController::maximumLauncherScenes) {
-        launcherCallbacksInFlight_.fetch_sub(1, std::memory_order_release);
-        return;
-    }
-    auto& plan = launcherPlans_[static_cast<std::size_t>(sceneIndex)];
-    if (plan == nullptr) {
-        launcherCallbacksInFlight_.fetch_sub(1, std::memory_order_release);
-        return;
-    }
-
-    const auto playStart = cydaw::base::limit<std::int64_t>(
-        0, plan->durationSamples - 1, plan->playStartSamples);
-    const auto playEnd = cydaw::base::limit<std::int64_t>(
-        playStart + 1, plan->durationSamples, plan->playEndSamples);
-    const auto loopStart = cydaw::base::limit<std::int64_t>(
-        playStart, playEnd - 1, plan->loopStartSamples);
-    const auto loopEnd = cydaw::base::limit<std::int64_t>(
-        loopStart + 1, playEnd, plan->loopEndSamples);
-    auto position = nextReadPosition_.load(std::memory_order_relaxed);
-    if (position < playStart)
-        position = playStart;
-    auto written = 0;
-    while (written < sampleCount) {
-        const auto playbackEnd = plan->looping ? loopEnd : playEnd;
-        if (position >= playbackEnd) {
-            if (!plan->looping)
+        const auto channels = std::min(output.buffer->getNumChannels(), scratch_.getNumChannels());
+        const auto rate = publishedRate_.load(std::memory_order_relaxed);
+        for (const auto& region : plan.regions) {
+            if (region.start >= at + count)
                 break;
-            position = loopStart
-                       + (position - loopStart)
-                             % std::max<std::int64_t>(1,
-                                                     loopEnd - loopStart);
-        }
-        const auto count = static_cast<int>(std::min<std::int64_t>(
-            sampleCount - written, playbackEnd - position));
-        if (count <= 0)
-            break;
-        for (auto& region : plan->regions) {
-            const auto regionStart = region->startSamples.load(
-                std::memory_order_acquire);
-            const auto regionEnd = regionStart + region->durationSamples;
-            const auto overlapStart = std::max(position, regionStart);
-            const auto overlapEnd = std::min(position + count, regionEnd);
-            if (overlapEnd <= overlapStart)
+            const auto first = std::max(at, region.start);
+            const auto frames = static_cast<int>(std::min(at + count, region.end()) - first);
+            if (frames <= 0)
                 continue;
-            const auto silenceBefore = static_cast<int>(overlapStart
-                                                        - position);
-            const auto samplesToRead = static_cast<int>(overlapEnd
-                                                        - overlapStart);
-            const auto relative = overlapStart - regionStart;
-            if (region->deck.position() != relative)
-                region->deck.setPosition(relative);
-            arrangementScratch_.clear();
-            region->deck.render({ &arrangementScratch_, 0,
-                                  samplesToRead });
-            const auto channels = std::min(
-                output.buffer->getNumChannels(),
-                arrangementScratch_.getNumChannels());
-            if (region->fadeInSamples > 0
-                || region->fadeOutSamples > 0) {
-                for (int sample = 0; sample < samplesToRead; ++sample) {
-                    const auto regionPosition = relative + sample;
-                    auto fadeGain = 1.0f;
-                    if (region->fadeInSamples > 0
-                        && regionPosition < region->fadeInSamples) {
-                        const auto denominator = std::max<std::int64_t>(
-                            1, region->fadeInSamples - 1);
-                        fadeGain *= static_cast<float>(regionPosition)
-                                    / static_cast<float>(denominator);
-                    }
-                    const auto fadeOutStart = region->durationSamples
-                                              - region->fadeOutSamples;
-                    if (region->fadeOutSamples > 0
-                        && regionPosition >= fadeOutStart) {
-                        const auto denominator = std::max<std::int64_t>(
-                            1, region->fadeOutSamples - 1);
-                        fadeGain *= static_cast<float>(
-                                        region->durationSamples - 1
-                                        - regionPosition)
-                                    / static_cast<float>(denominator);
-                    }
-                    const auto safeGain = cydaw::base::limit(
-                        0.0f, 1.0f, fadeGain);
-                    for (int channel = 0; channel < channels; ++channel)
-                        arrangementScratch_.getWritePointer(channel)[sample]
-                            *= safeGain;
+            const auto relative = first - region.start;
+            auto& source = region.deck->source();
+            if (source.getNextReadPosition() != relative)
+                source.setNextReadPosition(relative);
+            scratch_.clear(0, frames);
+            source.getNextAudioBlock({ &scratch_, 0, frames });
+            applyEdges(region, relative, frames, channels);
+            if (std::abs(region.gain - 1.0f) > 1.0e-6f)
+                for (int channel = 0; channel < channels; ++channel)
+                    scratch_.applyGain(channel, 0, frames, region.gain);
+            if (!region.clip->automation.empty()) {
+                fillGains(gains_.data(), frames, [&](const int frame) {
+                    return automationValueAt(region.clip->automation, static_cast<double>(relative + frame) / rate);
+                });
+                for (int channel = 0; channel < channels; ++channel) {
+                    auto* const samples = scratch_.getWritePointer(channel);
+                    for (int frame = 0; frame < frames; ++frame)
+                        samples[frame] *= gains_[static_cast<std::size_t>(frame)];
                 }
             }
-            const auto eventGain = cydaw::audio::Decibels::decibelsToGain(
-                region->clip.eventGainDb, -60.0f);
-            if (std::abs(eventGain - 1.0f) > 0.000001f)
-                for (auto channel = 0; channel < channels; ++channel)
-                    arrangementScratch_.applyGain(
-                        channel, 0, samplesToRead, eventGain);
-            if (!region->clip.automation.empty()) {
-                for (int sample = 0; sample < samplesToRead; ++sample) {
-                    const auto localSeconds
-                        = static_cast<double>(relative + sample)
-                          / sampleRate_;
-                    const auto automationGain
-                        = cydaw::audio::Decibels::decibelsToGain(
-                            automationValueAt(region->clip.automation,
-                                              localSeconds),
-                            -60.0f);
-                    for (int channel = 0; channel < channels; ++channel)
-                        arrangementScratch_.getWritePointer(channel)[sample]
-                            *= automationGain;
-                }
+            applySoundLanes(scratch_, channels, frames, relative, rate, *region.clip);
+            if (!fade.flat()) {
+                const auto slope = (fade.to - fade.from) / static_cast<float>(count);
+                const auto from = fade.from + slope * static_cast<float>(first - at);
+                scratch_.applyGainRamp(0, frames, from, from + slope * static_cast<float>(frames));
             }
-            applySoundLanes(arrangementScratch_, channels, samplesToRead, relative, sampleRate_, region->clip);
-            for (auto channel = 0; channel < channels; ++channel)
-                output.buffer->addFrom(
-                    channel,
-                    output.startSample + outputOffset + written
-                        + silenceBefore,
-                    arrangementScratch_, channel, 0, samplesToRead);
+            for (int channel = 0; channel < channels; ++channel)
+                output.buffer->addFrom(channel, output.startSample + offset + static_cast<int>(first - at), scratch_, channel, 0, frames);
         }
-        position += count;
-        written += count;
     }
-    nextReadPosition_.store(position, std::memory_order_relaxed);
-    if (!plan->looping && position >= playEnd) {
-        launcherActive_.store(false, std::memory_order_release);
-        activeLauncherUsesPlan_.store(false, std::memory_order_release);
-        launcherStopped_.store(true, std::memory_order_release);
-        activeScene_.store(-1, std::memory_order_release);
+
+    // Its fades: only the frames within them.
+    void applyEdges(const Region& region, const std::int64_t relative, const int frames, const int channels) noexcept
+    {
+        const auto scale = [&](const std::int64_t from, const std::int64_t to, const auto& gainAt) {
+            const auto first = static_cast<int>(std::max<std::int64_t>(0, from - relative));
+            const auto last = static_cast<int>(std::min<std::int64_t>(frames, to - relative));
+            for (int frame = first; frame < last; ++frame) {
+                const auto gain = cydaw::base::limit(0.0f, 1.0f, gainAt(relative + frame));
+                for (int channel = 0; channel < channels; ++channel)
+                    scratch_.getWritePointer(channel)[frame] *= gain;
+            }
+        };
+        if (region.fadeIn > 0)
+            scale(0, region.fadeIn, [&](const std::int64_t frame) {
+                return static_cast<float>(frame) / static_cast<float>(std::max<std::int64_t>(1, region.fadeIn - 1));
+            });
+        if (region.fadeOut > 0)
+            scale(region.duration - region.fadeOut, region.duration, [&](const std::int64_t frame) {
+                return static_cast<float>(region.duration - 1 - frame) / static_cast<float>(std::max<std::int64_t>(1, region.fadeOut - 1));
+            });
     }
-    launcherCallbacksInFlight_.fetch_sub(1, std::memory_order_release);
-}
 
-cydaw::base::Result ClipAudioSource::setLauncherSceneSource(
-    const int sceneIndex,
-    std::unique_ptr<cydaw::audio::AudioFormatReader> reader,
-    const double sourceOffsetSeconds,
-    const double durationSeconds,
-    const bool shouldLoop)
-{
-    if (sceneIndex < 0
-        || sceneIndex >= AudioTrackController::maximumLauncherScenes
-        || reader == nullptr || reader->sampleRate <= 0.0
-        || reader->lengthInSamples <= 0)
-        return cydaw::base::Result::fail("Cannot open a launcher clip source reader");
+    cydaw::audio::ReadAheadScheduler& readAheadThread_;
+    const Opener open_;
+    const int channels_ { 2 };
+    // An offline render reads the files as it goes.
+    const bool offline_ {};
+    const cydaw::audio::TransportGate* gate_ {};
 
-    const auto sourceLengthSeconds = static_cast<double>(
-        reader->lengthInSamples) / reader->sampleRate;
-    const auto minimumDuration = 1.0 / reader->sampleRate;
-    const auto offset = cydaw::base::limit(
-        0.0, std::max(0.0, sourceLengthSeconds - minimumDuration),
-        sourceOffsetSeconds);
-    const auto duration = cydaw::base::limit(
-        minimumDuration,
-        std::max(minimumDuration, sourceLengthSeconds - offset),
-        durationSeconds);
-    AudioTrackController::AudioClip clip;
-    clip.startSeconds = 0.0;
-    clip.sourceOffsetSeconds = offset;
-    clip.durationSeconds = duration;
-    clip.sourceDurationSeconds = duration;
-    std::vector<PreparedArrangementRegion> regions;
-    regions.push_back({ std::move(clip), std::move(reader) });
-    return setLauncherSceneRegions(
-        sceneIndex, std::move(regions), duration, 0.0, duration,
-        0.0, duration, shouldLoop);
-}
+    // The control thread's.
+    std::mutex planLock_;
+    bool prepared_ {};
+    int blockSize_ { 512 };
+    double rate_ { 48'000.0 };
+    double sessionSeconds_ {};
+    double loopStartSeconds_ {};
+    double loopEndSeconds_ {};
 
-cydaw::base::Result ClipAudioSource::setLauncherSceneRegions(
-    const int sceneIndex,
-    std::vector<PreparedArrangementRegion> regions,
-    const double durationSeconds, const double playStartSeconds,
-    const double playEndSeconds, const double loopStartSeconds,
-    const double loopEndSeconds, const bool shouldLoop)
-{
-    if (sceneIndex < 0
-        || sceneIndex >= AudioTrackController::maximumLauncherScenes)
-        return cydaw::base::Result::fail("Invalid launcher scene");
+    // Shared.
+    cydaw::realtime::RtPublisher<Plan> arrangement_;
+    cydaw::realtime::RtPublisher<Scenes> scenes_;
+    cydaw::realtime::RtPublisher<Order> order_;
+    std::atomic<double> publishedRate_ { 48'000.0 };
+    std::atomic<double> contentSeconds_ {};
+    std::atomic<std::int64_t> sessionFrames_ { 1 };
+    std::atomic<std::int64_t> loopStart_ {};
+    std::atomic<std::int64_t> loopEnd_ { 1 };
+    std::atomic<bool> looping_ {};
+    std::atomic<bool> arrangementPlaybackEnabled_ { true };
+    std::atomic<std::uint64_t> asked_ {};
+    std::atomic<typename Order::Kind> askedKind_ { Order::Kind::none };
+    std::atomic<int> askedScene_ { -1 };
+    std::atomic<std::uint64_t> obeyed_ {};
+    std::atomic<int> activeScene_ { -1 };
+    std::atomic<bool> silent_ {};
+    std::atomic<std::int64_t> activeDuration_ { 1 };
+    std::atomic<std::int64_t> nextReadPosition_ {};
 
-    const auto replacingActiveScene
-        = activeScene_.load(std::memory_order_acquire) == sceneIndex;
-    const auto activePosition = nextReadPosition_.load(
-        std::memory_order_acquire);
-
-    auto next = std::make_unique<LauncherPlan>();
-    const auto duration = cydaw::base::limit(0.001, 86'400.0,
-                                       durationSeconds);
-    next->durationSamples = std::max<std::int64_t>(
-        1, secondsToSamples(duration));
-    next->playStartSamples = secondsToSamples(cydaw::base::limit(
-        0.0, std::max(0.0, duration - 0.001), playStartSeconds));
-    next->playEndSamples = cydaw::base::limit<std::int64_t>(
-        next->playStartSamples + 1, next->durationSamples,
-        secondsToSamples(playEndSeconds));
-    next->loopStartSamples = cydaw::base::limit<std::int64_t>(
-        next->playStartSamples, next->playEndSamples - 1,
-        secondsToSamples(loopStartSeconds));
-    next->loopEndSamples = cydaw::base::limit<std::int64_t>(
-        next->loopStartSamples + 1, next->playEndSamples,
-        secondsToSamples(loopEndSeconds));
-    next->looping = shouldLoop;
-    next->regions.reserve(regions.size());
-    const auto isPrepared = prepared_.load(std::memory_order_acquire);
-    const auto blockSize = blockSize_.load(std::memory_order_acquire);
-    const auto outputSampleRate = outputSampleRate_.load(
-        std::memory_order_acquire);
-    for (auto& preparedRegion : regions) {
-        if (preparedRegion.reader == nullptr
-            || preparedRegion.reader->sampleRate <= 0.0
-            || preparedRegion.reader->lengthInSamples <= 0)
-            return cydaw::base::Result::fail(
-                "Cannot open a launcher event source reader");
-        const auto sourceLength = static_cast<double>(
-            preparedRegion.reader->lengthInSamples)
-                                  / preparedRegion.reader->sampleRate;
-        const auto minimum = 1.0 / preparedRegion.reader->sampleRate;
-        const auto offset = cydaw::base::limit(
-            0.0, std::max(0.0, sourceLength - minimum),
-            preparedRegion.clip.sourceOffsetSeconds);
-        const auto sourceDuration = cydaw::base::limit(
-            minimum, std::max(minimum, sourceLength - offset),
-            preparedRegion.clip.sourceDurationSeconds);
-        const auto timelineDuration = cydaw::base::limit(
-            0.001, 86'400.0, preparedRegion.clip.durationSeconds);
-        const auto timelineSamples = std::max<std::int64_t>(
-            1, secondsToSamples(timelineDuration));
-        const auto start = secondsToSamples(
-            preparedRegion.clip.startSeconds);
-        const auto fadeIn = cydaw::base::limit<std::int64_t>(
-            0, timelineSamples,
-            secondsToSamples(preparedRegion.clip.fadeInSeconds));
-        const auto fadeOut = cydaw::base::limit<std::int64_t>(
-            0, timelineSamples,
-            secondsToSamples(preparedRegion.clip.fadeOutSeconds));
-        next->regions.push_back(std::make_unique<ArrangementRegion>(
-            std::move(preparedRegion.clip),
-            std::move(preparedRegion.reader), readAheadThread_, start,
-            offset, sourceDuration, timelineDuration, timelineSamples,
-            fadeIn, fadeOut, isPrepared, blockSize, outputSampleRate, channels_));
-    }
-    next->prepared = isPrepared;
-
-    launcherPlansAvailable_.store(false);
-    while (launcherCallbacksInFlight_.load() != 0)
-        std::this_thread::yield();
-    auto& slot = launcherPlans_[static_cast<std::size_t>(sceneIndex)];
-    auto retired = std::move(slot);
-    slot = std::move(next);
-    if (replacingActiveScene) {
-        nextReadPosition_.store(cydaw::base::limit<std::int64_t>(
-                                    slot->playStartSamples,
-                                    std::max(slot->playStartSamples,
-                                             slot->playEndSamples - 1),
-                                    activePosition),
-                                std::memory_order_release);
-        launcherDurationSamples_.store(slot->durationSamples,
-                                       std::memory_order_release);
-        launcherLooping_.store(shouldLoop, std::memory_order_release);
-        activeLauncherUsesPlan_.store(true, std::memory_order_release);
-    }
-    if (retired != nullptr)
-        retired->release();
-    retired.reset();
-    launcherPlansAvailable_.store(true, std::memory_order_release);
-    return cydaw::base::Result::ok();
-}
-
-void ClipAudioSource::clearLauncherSceneSource(const int sceneIndex)
-{
-    if (sceneIndex < 0
-        || sceneIndex >= AudioTrackController::maximumLauncherScenes)
-        return;
-    launcherPlansAvailable_.store(false);
-    while (launcherCallbacksInFlight_.load() != 0)
-        std::this_thread::yield();
-    auto& slot = launcherPlans_[static_cast<std::size_t>(sceneIndex)];
-    auto retired = std::move(slot);
-    if (retired != nullptr)
-        retired->release();
-    retired.reset();
-    launcherPlansAvailable_.store(true, std::memory_order_release);
-}
-
-cydaw::base::Result ClipAudioSource::setArrangementRegions(
-    std::vector<PreparedArrangementRegion> regions)
-{
-    if (regions.size() > AudioTrackController::maximumAudioClipsPerTrack * 4)
-        return cydaw::base::Result::fail("The audio clip limit for this track was exceeded");
-
-    auto next = std::make_unique<ArrangementPlan>();
-    next->regions.reserve(regions.size());
-    const auto isPrepared = prepared_.load(std::memory_order_acquire);
-    const auto blockSize = blockSize_.load(std::memory_order_acquire);
-    const auto outputSampleRate = outputSampleRate_.load(std::memory_order_acquire);
-    auto totalLength = std::int64_t {};
-    for (auto& preparedRegion : regions) {
-        if (preparedRegion.reader == nullptr
-            || preparedRegion.reader->sampleRate <= 0.0
-            || preparedRegion.reader->lengthInSamples <= 0)
-            return cydaw::base::Result::fail("Cannot open an audio clip source reader");
-        const auto sourceLengthSeconds = static_cast<double>(
-            preparedRegion.reader->lengthInSamples)
-                                         / preparedRegion.reader->sampleRate;
-        const auto minimumDuration = 1.0 / preparedRegion.reader->sampleRate;
-        const auto offsetSeconds = cydaw::base::limit(
-            0.0, std::max(0.0, sourceLengthSeconds - minimumDuration),
-            preparedRegion.clip.sourceOffsetSeconds);
-        const auto sourceDurationSeconds = cydaw::base::limit(
-            minimumDuration,
-            std::max(minimumDuration, sourceLengthSeconds - offsetSeconds),
-            preparedRegion.clip.sourceDurationSeconds > 0.0
-                ? preparedRegion.clip.sourceDurationSeconds
-                : preparedRegion.clip.durationSeconds);
-        const auto durationSeconds = cydaw::base::limit(
-            0.001, 86'400.0, preparedRegion.clip.durationSeconds);
-        const auto duration = std::max<std::int64_t>(
-            1, secondsToSamples(durationSeconds));
-        const auto fadeInSeconds = cydaw::base::limit(
-            0.0, durationSeconds, preparedRegion.clip.fadeInSeconds);
-        const auto fadeOutSeconds = cydaw::base::limit(
-            0.0, durationSeconds, preparedRegion.clip.fadeOutSeconds);
-        const auto fadeIn = cydaw::base::limit<std::int64_t>(
-            0, duration, secondsToSamples(fadeInSeconds));
-        const auto fadeOut = cydaw::base::limit<std::int64_t>(
-            0, duration, secondsToSamples(fadeOutSeconds));
-        const auto start = secondsToSamples(preparedRegion.clip.startSeconds);
-        preparedRegion.clip.startSeconds = static_cast<double>(start) / sampleRate_;
-        preparedRegion.clip.sourceOffsetSeconds = offsetSeconds;
-        preparedRegion.clip.sourceDurationSeconds = sourceDurationSeconds;
-        preparedRegion.clip.durationSeconds = static_cast<double>(duration)
-                                               / sampleRate_;
-        preparedRegion.clip.fadeInSeconds = static_cast<double>(fadeIn)
-                                             / sampleRate_;
-        preparedRegion.clip.fadeOutSeconds = static_cast<double>(fadeOut)
-                                              / sampleRate_;
-        preparedRegion.clip.sourceLengthSeconds = sourceLengthSeconds;
-        totalLength = std::max(totalLength, start + duration);
-        next->regions.push_back(std::make_unique<ArrangementRegion>(
-            std::move(preparedRegion.clip), std::move(preparedRegion.reader),
-            readAheadThread_, start, offsetSeconds, sourceDurationSeconds,
-            durationSeconds, duration, fadeIn, fadeOut, isPrepared,
-            blockSize, outputSampleRate, channels_));
-    }
-    next->prepared = isPrepared;
-
-    arrangementPlanAvailable_.store(false);
-    while (arrangementCallbacksInFlight_.load() != 0)
-        std::this_thread::yield();
-    auto retired = std::move(arrangementPlan_);
-    arrangementPlan_ = std::move(next);
-    arrangementLengthSamples_.store(totalLength, std::memory_order_release);
-    sessionLengthSamples_.store(
-        std::max(totalLength,
-                 sessionLengthSamples_.load(std::memory_order_relaxed)),
-        std::memory_order_release);
-    if (arrangementPlan_ != nullptr && !arrangementPlan_->regions.empty()) {
-        const auto& first = *arrangementPlan_->regions.front();
-        clipStartSamples_.store(first.startSamples.load(std::memory_order_relaxed),
-                                std::memory_order_release);
-        sourceOffsetSamples_.store(secondsToSamples(
-                                       first.clip.sourceOffsetSeconds),
-                                   std::memory_order_release);
-        clipDurationSamples_.store(first.durationSamples,
-                                   std::memory_order_release);
-    }
-    arrangementPlanAvailable_.store(true, std::memory_order_release);
-    if (retired != nullptr)
-        retired->release();
-    retired.reset();
-    return cydaw::base::Result::ok();
-}
-
-bool ClipAudioSource::moveArrangementRegion(const std::uint64_t regionId,
-                                            const double startSeconds) noexcept
-{
-    if (!arrangementPlanAvailable_.load(std::memory_order_acquire)
-        || arrangementPlan_ == nullptr)
-        return false;
-    const auto start = secondsToSamples(startSeconds);
-    auto moved = false;
-    auto totalLength = std::int64_t {};
-    for (auto& region : arrangementPlan_->regions) {
-        if (region->clip.id == regionId) {
-            region->startSamples.store(start, std::memory_order_release);
-            moved = true;
-        }
-        totalLength = std::max(
-            totalLength,
-            region->startSamples.load(std::memory_order_acquire)
-                + region->durationSamples);
-    }
-    if (moved)
-        arrangementLengthSamples_.store(totalLength, std::memory_order_release);
-    return moved;
-}
+    // The audio thread's.
+    State state_ { State::arrangement };
+    int scene_ { -1 };
+    Order due_;
+    std::uint64_t taken_ {};
+    std::int64_t waited_ {};
+    int untilTended_ {};
+    bool wasAudible_ { true };
+    // Whether the last block, the one under way were heard.
+    bool sounding_ {};
+    bool rendered_ {};
+    Jump jump_;
+    cydaw::audio::SampleBuffer<float> scratch_;
+    std::vector<float> gains_;
+};
 
 class GraphSynthSound final : public cydaw::audio::VoiceSound {
 public:
@@ -3837,6 +3503,32 @@ struct VoiceModulationState {
     std::array<float, capacity> minimums {};
     std::array<float, capacity> maximums {};
     std::array<bool, capacity> logarithmic {};
+    // The plan as they leave it, made once for every voice; it shares the
+    // plan's tables, so it lives only within the block's borrow (release()).
+    cydaw::engine::PolySynthGraphPlan playing;
+
+    [[nodiscard]] const cydaw::engine::PolySynthGraphPlan& apply(const cydaw::engine::PolySynthGraphPlan& plan) noexcept
+    {
+        playing = plan;
+        for (std::size_t index = 0; index < count; ++index) {
+            if (!std::isfinite(values[index]))
+                continue;
+            if (depths[index] != 0.0f)
+                cydaw::engine::modulatePolyVoice(playing, targets[index], values[index], depths[index], indices[index],
+                                                 minimums[index], maximums[index], logarithmic[index]);
+            else
+                cydaw::engine::applyPolyVoiceModulation(playing, targets[index], values[index], indices[index]);
+        }
+        return playing;
+    }
+    void release() noexcept
+    {
+        playing.wavetable = {};
+        playing.soundModel = {};
+        playing.sampler = {};
+        playing.prismTables = {};
+        playing.midiEffects = {};
+    }
 };
 
 namespace {
@@ -3847,7 +3539,7 @@ namespace {
 struct GlideKinds {
     std::array<bool, cydaw::engine::prism::parameterCount> prism {};
     std::array<bool, cydaw::engine::kick::parameterCount> kick {};
-    std::array<std::array<bool, cydaw::engine::synth::valueCapacity>, 5> synth {};
+    std::array<std::array<bool, cydaw::engine::synth::valueCapacity>, cydaw::engine::synth::modelCount> synth {};
     std::array<bool, cydaw::engine::drum::valueCount> drum {};
     std::array<bool, 16> sampler {};
 };
@@ -3863,7 +3555,7 @@ const GlideKinds& glideKinds()
             made.kick[static_cast<std::size_t>(index)] = !engine::kick::parameter(index).choices.empty();
         for (auto& jumps : made.synth)
             jumps.fill(true);
-        for (int model = 1; model < 5; ++model) {
+        for (int model = 1; model < engine::synth::modelCount; ++model) {
             const auto which = static_cast<engine::synth::Model>(model);
             auto& jumps = made.synth[static_cast<std::size_t>(model)];
             const auto count = std::min(engine::synth::parameterCount(which), engine::synth::valueCapacity);
@@ -4035,6 +3727,7 @@ public:
         playing_.soundModel = {};
         playing_.sampler = {};
         playing_.prismTables = {};
+        playing_.midiEffects = {};
     }
 
 private:
@@ -4125,12 +3818,10 @@ public:
     {
         // A note starts from the automated values too (what an envelope or
         // a unison reads once, at its start).
-        const auto started = withPlan([&](const auto& current) {
-            return withModulation(current, [&](const auto& plan) {
-                return legato ? voice_.retarget(plan, midiNoteNumber, velocity, std::max(1.0, getSampleRate()))
-                              : voice_.startNote(plan, midiNoteNumber, velocity, std::max(1.0, getSampleRate()), glideFrom,
-                                                 softAttack);
-            });
+        const auto started = withPlan([&](const auto& plan) {
+            return legato ? voice_.retarget(plan, midiNoteNumber, velocity, std::max(1.0, getSampleRate()))
+                          : voice_.startNote(plan, midiNoteNumber, velocity, std::max(1.0, getSampleRate()), glideFrom,
+                                             softAttack);
         });
         legato = false;
         glideFrom = -1.0;
@@ -4154,9 +3845,18 @@ public:
         // Off the audio thread: sizes the string's delay line and builds the
         // wavetable bank before any note can ask for either; and the room a
         // panned note is rendered in.
-        voice_.prepare(std::max(1.0, rate));
+        const auto plan = graph_.current();
+        voice_.prepare(std::max(1.0, rate), plan != nullptr ? plan->synthModel : cydaw::engine::synth::Model::none);
         if (scratch_.getNumSamples() == 0)
             scratch_.setSize(2, 2'048);
+    }
+
+    // Control thread: the synth a plan about to be published plays (each
+    // voice keeps the engines of those it was asked for, no other).
+    void makeReady(const cydaw::engine::synth::Model model)
+    {
+        if (model != cydaw::engine::synth::Model::none)
+            voice_.prepareModel(model);
     }
 
     void stopNote(float, const bool allowTailOff) override
@@ -4218,10 +3918,8 @@ public:
             for (auto done = 0; done < numSamples && rendered;) {
                 const auto count = std::min(numSamples - done, scratch_.getNumSamples());
                 scratch_.clear(0, count);
-                rendered = withPlan([&](const auto& current) {
-                    return withModulation(current, [&](const auto& plan) {
-                        return voice_.render(plan, scratch_.getArrayOfWritePointers(), 2, 0, count, std::max(1.0, getSampleRate()));
-                    });
+                rendered = withPlan([&](const auto& plan) {
+                    return voice_.render(plan, scratch_.getArrayOfWritePointers(), 2, 0, count, std::max(1.0, getSampleRate()));
                 });
                 const auto* left = scratch_.getReadPointer(0);
                 const auto* right = scratch_.getReadPointer(1);
@@ -4239,11 +3937,9 @@ public:
                 clearCurrentNote();
             return;
         }
-        const auto rendered = withPlan([&](const auto& current) {
-            return withModulation(current, [&](const auto& plan) {
-                return voice_.render(plan, output.getArrayOfWritePointers(), output.getNumChannels(), startSample, numSamples,
-                                     std::max(1.0, getSampleRate()));
-            });
+        const auto rendered = withPlan([&](const auto& plan) {
+            return voice_.render(plan, output.getArrayOfWritePointers(), output.getNumChannels(), startSample, numSamples,
+                                 std::max(1.0, getSampleRate()));
         });
         if (!rendered)
             clearCurrentNote();
@@ -4259,29 +3955,6 @@ private:
             return use(**heard_);
         const auto graph = graph_.read();
         return use(graph != nullptr ? *graph : silentPlan());
-    }
-
-    // The plan as the lanes and the cables leave it this block, handed to
-    // `use`; the plan itself when nothing moves it.
-    template <typename Use>
-    bool withModulation(const cydaw::engine::PolySynthGraphPlan& plan, Use&& use)
-    {
-        if (modulation_.count == 0)
-            return use(plan);
-        auto modulated = plan;
-        for (std::size_t index = 0; index < modulation_.count; ++index) {
-            if (!std::isfinite(modulation_.values[index]))
-                continue;
-            if (modulation_.depths[index] != 0.0f)
-                cydaw::engine::modulatePolyVoice(modulated, modulation_.targets[index], modulation_.values[index],
-                                                 modulation_.depths[index], modulation_.indices[index],
-                                                 modulation_.minimums[index], modulation_.maximums[index],
-                                                 modulation_.logarithmic[index]);
-            else
-                cydaw::engine::applyPolyVoiceModulation(modulated, modulation_.targets[index], modulation_.values[index],
-                                                        modulation_.indices[index]);
-        }
-        return use(modulated);
     }
 
     // What a voice plays when no plan has been published: nothing.
@@ -4322,15 +3995,17 @@ struct AudioTrackController::MidiOutQueue {
     struct Event {
         std::array<std::uint8_t, 3> bytes {};
         std::uint8_t size {};
+        std::uint64_t at {}; // when its frame is made, on the monotonic clock
     };
     cydaw::realtime::SpscRing<Event, 1'024> ring;
+    std::optional<Event> next; // the outputs' thread's: waiting for its time
     // The device it goes to (set by the outputs' thread's owner); none:
     // nothing is queued.
     std::atomic<cydaw::midi::Output*> device {};
 };
 
 // The tracks' MIDI outputs: each device opened once, a thread sending what
-// the tracks queued (a millisecond apart at most).
+// the tracks queued, each at its time (within a millisecond).
 class AudioTrackController::MidiOutputHub final : cydaw::base::Thread {
 public:
     explicit MidiOutputHub(std::atomic<std::uint32_t>& sent) : cydaw::base::Thread("CyDAW MIDI out"), sent_(sent) { startThread(); }
@@ -4340,6 +4015,12 @@ public:
         const cydaw::base::ScopedLock hold(lock_);
         for (auto& [queue, identifier] : queues_)
             queue->device.store(nullptr, std::memory_order_release);
+    }
+    // How long after it is made a sound leaves the sound card: the notes
+    // leave with it.
+    void setDelay(const double seconds) noexcept
+    {
+        delay_.store(static_cast<std::uint64_t>(std::clamp(seconds, 0.0, 10.0) * 1.0e9), std::memory_order_relaxed);
     }
     // Every track's queue and the device it sends to (empty: none).
     void setQueues(std::vector<std::pair<std::shared_ptr<MidiOutQueue>, cydaw::base::Text>> queues)
@@ -4370,9 +4051,19 @@ private:
         while (!threadShouldExit()) {
             {
                 const cydaw::base::ScopedLock hold(lock_);
+                const auto delay = delay_.load(std::memory_order_relaxed);
                 for (auto& [queue, identifier] : queues_) {
-                    MidiOutQueue::Event event;
-                    while (queue->ring.tryPop(event)) {
+                    for (;;) {
+                        if (!queue->next) {
+                            MidiOutQueue::Event popped;
+                            if (!queue->ring.tryPop(popped))
+                                break;
+                            queue->next = popped;
+                        }
+                        // (Half a millisecond early rather than a whole one late.)
+                        if (queue->next->at + delay > cydaw::midi::monotonicNanoseconds() + 500'000)
+                            break;
+                        const auto event = *std::exchange(queue->next, std::nullopt);
                         auto* device = queue->device.load(std::memory_order_acquire);
                         if (device == nullptr || event.size == 0)
                             continue;
@@ -4386,6 +4077,7 @@ private:
     }
 
     std::atomic<std::uint32_t>& sent_;
+    std::atomic<std::uint64_t> delay_ {};
     cydaw::base::CriticalSection lock_;
     std::vector<std::pair<std::shared_ptr<MidiOutQueue>, cydaw::base::Text>> queues_;
     std::map<cydaw::base::Text, std::unique_ptr<cydaw::midi::Output>> devices_;
@@ -4436,11 +4128,51 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
         // where its pitch bend and gain move it alone, as MPE does.
         int channel { 1 };
         std::shared_ptr<const NoteCurves> curves;
-        // How likely it plays each time it comes; whether it was left out
-        // this time (the audio thread's alone, once published).
+        // How likely it plays each time it comes.
         float chance { 1.0f };
-        mutable bool silenced {};
     };
+
+    // What it plays: the notes of the track's arrangement, or a clip's (the
+    // launcher's, the editor's), and where they end and come back.
+    struct Range {
+        // The song's: it stops, and loops, as every track does.
+        bool song {};
+        double endSeconds { 0.000001 };
+        double loopStartSeconds {};
+        double loopEndSeconds { 0.000001 };
+        bool looping {};
+        // Written in beats: how long one is. Another while it plays (the
+        // tempo changed), it goes on from the same beat. 0: in seconds.
+        double beatSeconds {};
+        [[nodiscard]] bool operator==(const Range&) const = default;
+    };
+    struct Part {
+        std::shared_ptr<const std::vector<ScheduledNote>> notes { std::make_shared<const std::vector<ScheduledNote>>() }; // by their start
+        Range range;
+        std::uint64_t number {};
+    };
+    // One part in the place of another: now, or at a frame of the session's
+    // clock.
+    struct Order {
+        std::size_t slot {};
+        std::int64_t dueFrame { -1 };
+        double rate {}; // the clock's, when that was said
+        // Where in the part; not a number: wherever the transport is.
+        double startSeconds { std::numeric_limits<double>::quiet_NaN() };
+        // The part's beat when that was said.
+        double beatSeconds {};
+        // The same clip at another tempo: it goes on from the beat it is
+        // on, its notes held, playing or not as it was.
+        bool carriesOn {};
+        // Whether it plays from then on (what is due now: as the transport's
+        // own order says).
+        bool play {};
+        // Nothing played before: silent until then.
+        bool quiet {};
+        std::uint64_t number {};
+        std::uint64_t serial {};
+    };
+    static constexpr std::size_t slots = GainPanAudioSource::automationSlots;
 
     // A curve's value at a time of its note (0..1), between its points
     // (each way bent as its first point says).
@@ -4481,12 +4213,27 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
             return plan != nullptr ? PlanSynthesiser::noteInfoOf(*plan, note, velocity, synthesiser.context.sampler)
                                    : PlanSynthesiser::NoteInfo {};
         };
-        sequence.store(std::make_shared<const std::vector<ScheduledNote>>());
+        for (auto& part : parts)
+            part.store(std::make_shared<const Part>());
+    }
+
+    // The session it belongs to, and its track's fader (its automation comes
+    // with the part it plays).
+    void follow(const cydaw::audio::TransportGate& session, GainPanAudioSource& trackFader) noexcept
+    {
+        gate = &session;
+        fader = &trackFader;
+        control.setGate(&session);
     }
 
     void prepareToPlay(const int samplesPerBlockExpected,
                        const double sampleRate) override
     {
+        // Where it is, on the new rate.
+        frame = std::llround(control.position() * std::max(1.0, sampleRate));
+        dueAt(sampleRate);
+        // Every compiled effect chain takes pieces of this at most.
+        effectFrames = std::max(1, samplesPerBlockExpected);
         synthesiser.setCurrentPlaybackSampleRate(sampleRate);
         blockSize.store(std::max(1, samplesPerBlockExpected),
                         std::memory_order_release);
@@ -4501,11 +4248,14 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
             collector.reset(sampleRate);
         blockMidi_.ensureSize(16'384);
         incomingMidi_.ensureSize(4'096);
+        liveChannels.reset();
     }
 
     void releaseResources() override
     {
         synthesiser.allNotesOff(0, false);
+        heldCount = 0;
+        needsChase.store(true, std::memory_order_release);
         if (liveInput.load(std::memory_order_acquire))
             collector.reset(44'100.0);
     }
@@ -4515,24 +4265,17 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
         output.clearActiveBufferRegion();
         if (output.buffer == nullptr || output.numSamples <= 0)
             return;
-        if (frozen.load(std::memory_order_acquire))
-            return;
-
-        if (owner.modeTimelineEnabled_.load(std::memory_order_acquire)) {
-            const auto at = owner.modePosition_.load(std::memory_order_relaxed);
-            const auto previous = positionSeconds.load(std::memory_order_relaxed);
-            const auto active=owner.modeMidiPlaying_.load(std::memory_order_relaxed);
-            if (playing.load(std::memory_order_relaxed)!=active || std::abs(at-previous) > 2.0 / std::max(1.0, synthesiser.getSampleRate())) {
-                needsAllNotesOff.store(true, std::memory_order_relaxed);
-                needsChase.store(active, std::memory_order_relaxed);
-            }
-            positionSeconds.store(at, std::memory_order_relaxed);
-            playing.store(active, std::memory_order_relaxed);
-        }
         // Kept from block to block (their room made in prepareToPlay): none
         // allocated on the audio thread for the notes it carries.
         auto& midi = blockMidi_;
         midi.clear();
+        if (frozen.load(std::memory_order_acquire)) {
+            // It keeps its place, unheard.
+            takeOrders();
+            playNotes(midi, output.numSamples);
+            midi.clear();
+            return;
+        }
         // Reset old voices before accepting the first new key on this block.
         // A panic queued after that key at the same sample would silence it.
         if (needsAllNotesOff.exchange(false, std::memory_order_acq_rel)) {
@@ -4541,23 +4284,26 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
             for (auto& held : liveHeld)
                 held.reset();
             liveSustain.reset();
+            heldCount = 0;
         }
-        // Where this block starts, for the automation of the effects.
-        const auto automationSeconds = positionSeconds.load(std::memory_order_relaxed);
+        takeOrders();
         // The notes heard live, apart from the clips', for the lights.
         auto liveNoteOns = 0;
-        if (liveInput.load(std::memory_order_acquire)) {
+        // (One track at a time takes what comes in: while another is picked,
+        // two rendered side by side may both be the live one.)
+        if (liveInput.load(std::memory_order_acquire) && !owner.liveInputTaken_.test_and_set(std::memory_order_acquire)) {
             auto& incoming = incomingMidi_;
-            if (midi.isEmpty()) {
-                collector.removeNextBlockOfMessages(midi, output.numSamples);
-            } else {
-                collector.removeNextBlockOfMessages(incoming, output.numSamples);
-                midi.addEvents(incoming, 0, output.numSamples, 0);
-            }
-            if (auto* extra = hardware.load(std::memory_order_acquire)) {
-                extra->removeNextBlockOfMessages(incoming, output.numSamples);
-                midi.addEvents(incoming, 0, output.numSamples, 0);
-            }
+            const auto hear = [&](cydaw::midi::MessageCollector& from) {
+                from.removeNextBlockOfMessages(incoming, output.numSamples);
+                // (A plug-in's channels are its own affair.)
+                if (hosted)
+                    midi.addEvents(incoming, 0, output.numSamples, 0);
+                else
+                    liveChannels.add(incoming, midi);
+            };
+            hear(collector);
+            if (auto* extra = hardware.load(std::memory_order_acquire))
+                hear(*extra);
             keyboard.processNextMidiBuffer(midi, 0, output.numSamples, true);
             // What the keyboard holds down, to let go of it alone later.
             for (const auto metadata : midi) {
@@ -4578,29 +4324,7 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
                 else if (message.isAllNotesOff() || message.isAllSoundOff())
                     liveHeld[channel].reset();
             }
-            const auto rate = std::max(1.0, synthesiser.getSampleRate());
-            const auto blockPosition = positionSeconds.load(
-                std::memory_order_acquire);
-            const auto shouldWrap = looping.load(std::memory_order_relaxed);
-            const auto loopStart = loopStartSeconds.load(
-                std::memory_order_relaxed);
-            const auto loopEnd = loopEndSeconds.load(std::memory_order_relaxed);
-            for (const auto metadata : midi) {
-                const auto message = metadata.getMessage();
-                if (!message.isNoteOnOrOff())
-                    continue;
-                auto timelineSeconds = blockPosition
-                                       + static_cast<double>(
-                                             metadata.samplePosition)
-                                             / rate;
-                if (shouldWrap && loopEnd > loopStart
-                    && timelineSeconds >= loopEnd)
-                    timelineSeconds = loopStart
-                                      + std::fmod(timelineSeconds - loopStart,
-                                                  loopEnd - loopStart);
-                (void) owner.enqueueMidiRecordingMessage(message,
-                                                         timelineSeconds);
-            }
+            owner.liveInputTaken_.clear(std::memory_order_release);
         }
 
         if (needsLiveNotesOff.exchange(false, std::memory_order_acq_rel)) {
@@ -4615,194 +4339,13 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
             liveSustain.reset();
         }
 
-        if (playing.load(std::memory_order_acquire)) {
-            const auto notes = sequence.read();
-            const auto rate = std::max(1.0, synthesiser.getSampleRate());
-            const auto sequenceEnd = sequenceLengthSeconds.load(
-                std::memory_order_acquire);
-            const auto sessionEnd = std::max(
-                sequenceEnd,
-                transportLengthSeconds.load(std::memory_order_acquire));
-            const auto loopStart = cydaw::base::limit(
-                0.0, std::max(0.0, sessionEnd - 0.000001),
-                loopStartSeconds.load(std::memory_order_relaxed));
-            const auto loopEnd = cydaw::base::limit(
-                loopStart + 0.000001, std::max(loopStart + 0.000001,
-                                               sessionEnd),
-                loopEndSeconds.load(std::memory_order_relaxed));
-            const auto shouldLoop = looping.load(std::memory_order_relaxed)
-                                    && loopEnd > loopStart;
-            auto position = positionSeconds.load(std::memory_order_relaxed);
-            auto destinationOffset = 0;
-            auto remaining = output.numSamples;
-            auto chase = needsChase.exchange(false, std::memory_order_acq_rel);
-
-            // A note's expression at a time, as its channel carries it: its
-            // pitch bend (24 semitones each way, 14 bits) and its gain (CC 11
-            // then 43, 14 bits over -48..+12 dB).
-            const auto bendAt = [](const ScheduledNote& note, const double time) {
-                const auto position = (time - note.startSeconds) / std::max(1.0e-6, note.endSeconds - note.startSeconds);
-                return cydaw::base::limit(0, 16'383, static_cast<int>(std::lround(8'192.0 + curveAt(note.curves->pitch, position) / 24.0 * 8'192.0)));
-            };
-            const auto gainAt = [](const ScheduledNote& note, const double time) {
-                const auto position = (time - note.startSeconds) / std::max(1.0e-6, note.endSeconds - note.startSeconds);
-                return cydaw::base::limit(0, 16'383, static_cast<int>(std::lround((curveAt(note.curves->gain, position) + 48.0) / 60.0 * 16'383.0)));
-            };
-            const auto sendBend = [&midi](const ScheduledNote& note, const int value, const int at) {
-                midi.addEvent(cydaw::midi::Message::pitchWheel(note.channel, value), at);
-            };
-            const auto sendGain = [&midi](const ScheduledNote& note, const int value, const int at) {
-                midi.addEvent(cydaw::midi::Message::controllerEvent(note.channel, 43, value & 127), at);
-                midi.addEvent(cydaw::midi::Message::controllerEvent(note.channel, 11, value >> 7), at);
-            };
-            // Its timbre (CC 74), pressure (the channel's) and pan (CC 10),
-            // 0..127: what the curve says, its rest when it has none.
-            const auto partAt = [](const std::vector<NoteExpressionPoint>& points, const ScheduledNote& note, const double time,
-                                   const double rest, const double low, const double high) {
-                const auto position = (time - note.startSeconds) / std::max(1.0e-6, note.endSeconds - note.startSeconds);
-                const auto value = points.empty() ? rest : curveAt(points, position);
-                return cydaw::base::limit(0, 127, static_cast<int>(std::lround((value - low) / (high - low) * 127.0)));
-            };
-            const auto timbreAt = [&partAt](const ScheduledNote& note, const double time) {
-                return partAt(note.curves->timbre, note, time, 0.5, 0.0, 1.0);
-            };
-            const auto pressureAt = [&partAt](const ScheduledNote& note, const double time) {
-                return partAt(note.curves->pressure, note, time, 0.0, 0.0, 1.0);
-            };
-            const auto panAt = [&partAt](const ScheduledNote& note, const double time) {
-                return partAt(note.curves->pan, note, time, 0.0, -1.0, 1.0);
-            };
-            // Bend and timbre before the note-on (the voice starts on them),
-            // gain, pressure and pan after it (its voice there to take them).
-            const auto addExpression = [&](const ScheduledNote& note, const double time, const int at, const bool beforeNote) {
-                if (beforeNote) {
-                    sendBend(note, bendAt(note, time), at);
-                    midi.addEvent(cydaw::midi::Message::controllerEvent(note.channel, 74, timbreAt(note, time)), at);
-                } else {
-                    sendGain(note, gainAt(note, time), at);
-                    midi.addEvent(cydaw::midi::Message::channelPressureChange(note.channel, pressureAt(note, time)), at);
-                    midi.addEvent(cydaw::midi::Message::controllerEvent(note.channel, 10, panAt(note, time)), at);
-                }
-            };
-            // A note with a chance plays this time or not: rolled as it comes.
-            const auto roll = [this](const ScheduledNote& note) {
-                if (note.chance >= 1.0f) {
-                    note.silenced = false;
-                    return;
-                }
-                chanceSeed ^= chanceSeed << 13;
-                chanceSeed ^= chanceSeed >> 17;
-                chanceSeed ^= chanceSeed << 5;
-                note.silenced = static_cast<float>(chanceSeed & 0xffffffu) / 16'777'216.0f >= note.chance;
-            };
-            const auto addEvents = [&](const double start, const int count, const int offset, const bool shouldChase) {
-                const auto end = start + static_cast<double>(count) / rate;
-                if (shouldChase) {
-                    for (int channel = 1; channel <= 16; ++channel)
-                        midi.addEvent(cydaw::midi::Message::allNotesOff(channel), offset);
-                    for (const auto& note : *notes)
-                        if (note.startSeconds < start && note.endSeconds > start) {
-                            roll(note);
-                            if (note.silenced)
-                                continue;
-                            if (note.curves != nullptr)
-                                addExpression(note, start, offset, true);
-                            midi.addEvent(cydaw::midi::Message::noteOn(note.channel, note.noteNumber, note.velocity), offset);
-                            if (note.curves != nullptr)
-                                addExpression(note, start, offset, false);
-                        }
-                }
-
-                for (const auto& note : *notes) {
-                    if (note.startSeconds >= start && note.startSeconds < end)
-                        roll(note);
-                    if (note.silenced)
-                        continue;
-                    if (note.startSeconds >= start && note.startSeconds < end) {
-                        const auto eventOffset = offset + cydaw::base::limit(
-                            0, count - 1, static_cast<int>(std::llround((note.startSeconds - start) * rate)));
-                        // The bend before the note (the voice starts on it),
-                        // the gain once it is there.
-                        if (note.curves != nullptr)
-                            addExpression(note, note.startSeconds, eventOffset, true);
-                        midi.addEvent(cydaw::midi::Message::noteOn(note.channel, note.noteNumber, note.velocity), eventOffset);
-                        if (note.curves != nullptr)
-                            addExpression(note, note.startSeconds, eventOffset, false);
-                    }
-                    // Along it: every 64 samples of the timeline, what changed.
-                    if (note.curves != nullptr && note.startSeconds < end && note.endSeconds > start) {
-                        const auto tick = 64.0 / rate;
-                        for (auto step = std::ceil(start / tick); step * tick < end; step += 1.0) {
-                            const auto time = step * tick;
-                            if (time <= note.startSeconds || time >= note.endSeconds)
-                                continue;
-                            const auto before = std::max(note.startSeconds, time - tick);
-                            const auto at = offset + cydaw::base::limit(0, count - 1, static_cast<int>(std::llround((time - start) * rate)));
-                            if (!note.curves->pitch.empty())
-                                if (const auto value = bendAt(note, time); value != bendAt(note, before))
-                                    sendBend(note, value, at);
-                            if (!note.curves->gain.empty())
-                                if (const auto value = gainAt(note, time); value != gainAt(note, before))
-                                    sendGain(note, value, at);
-                            if (!note.curves->timbre.empty())
-                                if (const auto value = timbreAt(note, time); value != timbreAt(note, before))
-                                    midi.addEvent(cydaw::midi::Message::controllerEvent(note.channel, 74, value), at);
-                            if (!note.curves->pressure.empty())
-                                if (const auto value = pressureAt(note, time); value != pressureAt(note, before))
-                                    midi.addEvent(cydaw::midi::Message::channelPressureChange(note.channel, value), at);
-                            if (!note.curves->pan.empty())
-                                if (const auto value = panAt(note, time); value != panAt(note, before))
-                                    midi.addEvent(cydaw::midi::Message::controllerEvent(note.channel, 10, value), at);
-                        }
-                    }
-                    if (note.endSeconds >= start && note.endSeconds < end) {
-                        const auto eventOffset = offset + cydaw::base::limit(
-                            0, count - 1, static_cast<int>(std::llround((note.endSeconds - start) * rate)));
-                        midi.addEvent(cydaw::midi::Message::noteOff(note.channel, note.noteNumber), eventOffset);
-                    }
-                }
-            };
-
-            while (remaining > 0) {
-                if (shouldLoop && position >= loopEnd) {
-                    position = loopStart
-                               + std::fmod(position - loopStart,
-                                           loopEnd - loopStart);
-                    chase = true;
-                }
-
-                if (!shouldLoop && position >= sessionEnd) {
-                    playing.store(false, std::memory_order_release);
-                    for (int channel = 1; channel <= 16; ++channel)
-                        midi.addEvent(cydaw::midi::Message::allNotesOff(channel),
-                                      destinationOffset);
-                    break;
-                }
-
-                auto segment = remaining;
-                const auto playbackEnd = shouldLoop ? loopEnd : sessionEnd;
-                const auto samplesToEnd = cydaw::base::maximum(
-                    1, static_cast<int>(std::ceil(
-                           (playbackEnd - position) * rate)));
-                segment = std::min(segment, samplesToEnd);
-                addEvents(position, segment, destinationOffset, chase);
-                chase = false;
-                position += static_cast<double>(segment) / rate;
-                destinationOffset += segment;
-                remaining -= segment;
-
-                if (shouldLoop && position >= loopEnd && remaining > 0) {
-                    for (int channel = 1; channel <= 16; ++channel)
-                        midi.addEvent(cydaw::midi::Message::allNotesOff(channel), destinationOffset);
-                    position = loopStart;
-                    chase = true;
-                }
-            }
-            positionSeconds.store(position, std::memory_order_relaxed);
-        }
-        readVoiceModulations(automationSeconds);
+        playNotes(midi, output.numSamples);
+        // Where this block lies, for its lanes; on the song, for what follows
+        // the beat (a launched clip has a time of its own).
+        const auto song = gate != nullptr && !owner.modeTimelineEnabled_.load(std::memory_order_acquire) ? gate->songBehind(0) : timeline;
+        readVoiceModulations(timeline.start);
         synthesiser.advance(static_cast<double>(output.numSamples) / std::max(1.0, synthesiser.getSampleRate()),
-                            NativeDspRuntime::sessionTempo());
+                            NativeDspRuntime::sessionTempo(), nullptr, song.moving() ? song.start : -1.0);
         auto instrumentPlays = false;
         {
             // The block's one borrow of the plan: the voices, the voicing
@@ -4825,25 +4368,32 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
                 cydaw::engine::MidiEffectClock clock;
                 clock.sampleRate = std::max(1.0, synthesiser.getSampleRate());
                 clock.beatsPerMinute = NativeDspRuntime::sessionTempo();
-                clock.playing = playing.load(std::memory_order_relaxed) && NativeDspRuntime::sessionPlaying();
-                clock.quarterNotes = std::max(0.0, automationSeconds) * clock.beatsPerMinute / 60.0;
-                midiEffects.apply(midi, 0, output.numSamples, published != nullptr ? published->midiEffects.get() : nullptr, clock);
+                clock.playing = running && NativeDspRuntime::sessionPlaying();
+                cydaw::audio::overPieces(song, output.numSamples, output.numSamples, [&](const int offset, const int count, const double seconds) {
+                    clock.quarterNotes = cydaw::engine::SessionClock::beatAt(seconds, clock.beatsPerMinute);
+                    midiEffects.apply(midi, offset, count, published != nullptr ? published->midiEffects.get() : nullptr, clock);
+                });
             }
             // Its MIDI output: the notes as its voices hear them.
-            if (outQueue->device.load(std::memory_order_acquire) != nullptr)
+            if (outQueue->device.load(std::memory_order_acquire) != nullptr) {
+                const auto* const anchor = cydaw::midi::AudioClockScope::current();
+                const auto made = anchor != nullptr ? anchor->monotonicNanoseconds : cydaw::midi::monotonicNanoseconds();
+                const auto frame = 1.0e9 / std::max(1.0, synthesiser.getSampleRate());
                 for (const auto metadata : midi)
                     if (metadata.numBytes > 0 && metadata.numBytes <= 3) {
                         MidiOutQueue::Event event;
                         std::copy_n(metadata.data, metadata.numBytes, event.bytes.begin());
                         event.size = static_cast<std::uint8_t>(metadata.numBytes);
+                        event.at = made + static_cast<std::uint64_t>(std::max(0, metadata.samplePosition) * frame);
                         (void) outQueue->ring.tryPush(event);
                     }
+            }
             if (hosted) {
                 instrumentPlays = true;
                 hosted->renderedSamples = 0;
                 if (output.numSamples <= hosted->audio.getNumSamples()) {
                     hosted->audio.clear(0, output.numSamples);
-                    (void) hosted->host.processBlock(hosted->audio, 0, output.numSamples, automationSeconds,
+                    (void) hosted->host.processBlock(hosted->audio, 0, output.numSamples, song.start,
                         NativeDspRuntime::sessionTempo(), NativeDspRuntime::sessionPlaying(), &midi);
                     hosted->renderedSamples = output.numSamples;
                     const auto& main = hosted->ports[hosted->main];
@@ -4853,7 +4403,7 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
                 }
             } else {
                 renderVoices(published.get(), *output.buffer, midi, output.startSample, output.numSamples);
-                renderPads(published.get(), midi, output, automationSeconds);
+                renderPads(published.get(), midi, output, timeline.start, song.moving() ? song.start : -1.0);
             }
             // What the notes say, for the modulators (as the voices heard them).
             followNotes(midi);
@@ -4874,15 +4424,392 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
         };
         if (instrumentPlays)
             mixRouted();
-        effects.setExtraInputs(routedInputs.data() + 1, RoutedInputReceiver::maximumBuses - 1);
         effects.setControlNotes(controlNotes);
         // The region was cleared at the top of this block and only this
         // track's voices have written to it, so what follows the instrument
         // can be processed in place. No scratch buffer, no allocation.
-        (void) effects.process(*output.buffer, output.startSample,
-                               output.numSamples, automationSeconds);
+        trail.follow(timeline, output.numSamples);
+        cydaw::audio::overPieces(trail.behind(voicesDelay.delaySamples() + instrumentLatencySamples()), output.numSamples, effectFrames,
+                                 [&](const int offset, const int count, const double seconds) {
+                                     effects.setExtraInputs(routedInputs.data() + 1, RoutedInputReceiver::maximumBuses - 1, offset);
+                                     (void) effects.process(*output.buffer, output.startSample + offset, count, seconds);
+                                 });
         if (!instrumentPlays)
             mixRouted();
+    }
+
+    // ---- What its clips play (the audio thread) ----
+    // A note of a clip that sounds: until when, and which of the part's it is.
+    struct HeldNote {
+        int channel { 1 };
+        int note {};
+        std::int64_t start {};
+        std::int64_t end {};
+        std::size_t index {};
+    };
+
+    [[nodiscard]] cydaw::audio::LoopFrames loopOf(const Part& part, const double rate) const noexcept
+    {
+        if (owner.modeTimelineEnabled_.load(std::memory_order_acquire))
+            return {};
+        const auto& range = part.range;
+        if (range.song)
+            return gate != nullptr ? gate->loop(rate) : cydaw::audio::LoopFrames {};
+        return cydaw::audio::LoopFrames::of(range.looping, range.loopStartSeconds, std::min(range.loopEndSeconds, range.endSeconds), rate);
+    }
+
+    // At the start of a block: what was asked since the last one.
+    void takeOrders() noexcept
+    {
+        const auto rate = std::max(1.0, synthesiser.getSampleRate());
+        if (needsChase.exchange(false, std::memory_order_acq_rel))
+            chase = true;
+        if (owner.modeTimelineEnabled_.load(std::memory_order_acquire)) {
+            // A mode's session says where it is.
+            const auto at = static_cast<std::int64_t>(std::llround(owner.modeBlock_.start * rate));
+            const auto plays = owner.modeMidiPlaying_.load(std::memory_order_relaxed);
+            if (plays != running || std::abs(at - frame) > 2) {
+                letGo = true;
+                frame = at;
+            }
+            running = plays;
+            return;
+        }
+        if (const auto order = orders.read(); order != nullptr && order->number != takenOrder
+                                              && (gate == nullptr || gate->admits(order->serial))) {
+            takenOrder = order->number;
+            due = *order.get();
+            dueAt(rate);
+            letGo = letGo || due.quiet;
+            if (due.dueFrame < 0)
+                obey(rate, 0);
+        }
+        double seconds {};
+        if (control.takeSeek(seconds)) {
+            letGo = true;
+            frame = std::llround(seconds * rate);
+        }
+        const auto was = running;
+        running = control.takeOrder(was);
+        if (was != running)
+            letGo = true;
+    }
+
+    // What waits, on the clock of another card.
+    void dueAt(const double rate) noexcept
+    {
+        if (due.dueFrame >= 0 && due.rate > 0.0 && rate > 0.0 && due.rate != rate)
+            due.dueFrame = std::llround(static_cast<double>(due.dueFrame) * rate / due.rate);
+        due.rate = rate;
+    }
+
+    // What was due takes its place, `late` frames after its time (it is then
+    // where it would have been).
+    void obey(const double rate, const std::int64_t late) noexcept
+    {
+        slot = due.slot;
+        playedSlot.store(slot, std::memory_order_release);
+        letGo = letGo || !due.carriesOn;
+        if (fader != nullptr)
+            fader->selectAutomation(slot);
+        {
+            const auto part = parts[slot].read();
+            const auto before = std::exchange(partBeat, part->range.beatSeconds);
+            if (due.carriesOn) {
+                if (before > 0.0 && partBeat > 0.0)
+                    frame = std::llround(static_cast<double>(frame - std::max<std::int64_t>(0, late)) * partBeat / before)
+                            + std::max<std::int64_t>(0, late);
+            } else if (std::isfinite(due.startSeconds)) {
+                const auto scale = partBeat > 0.0 && due.beatSeconds > 0.0 ? partBeat / due.beatSeconds : 1.0;
+                frame = loopOf(*part, rate).wrapped(std::llround(due.startSeconds * scale * rate) + std::max<std::int64_t>(0, late));
+            }
+        }
+        if (due.dueFrame >= 0 && !due.carriesOn) {
+            running = due.play;
+            if (!running)
+                control.ended();
+        }
+        due = {};
+        obeyedOrder.store(takenOrder, std::memory_order_release);
+    }
+
+    // The notes of the part over this block, into `midi`; where the block
+    // lies on the part's timeline.
+    void playNotes(cydaw::midi::EventBuffer& midi, const int frames) noexcept
+    {
+        const auto rate = std::max(1.0, synthesiser.getSampleRate());
+        const auto secondsAt = [rate](const std::int64_t at) { return static_cast<double>(at) / rate; };
+        const auto quiet = [this] { return due.number != 0 && due.quiet; };
+        timeline = { secondsAt(frame), running && !quiet() ? 1.0 / rate : 0.0 };
+        const auto jumped = [&](const int offset) {
+            if (offset == 0) {
+                timeline.start = secondsAt(frame);
+            } else {
+                timeline.wrapAt = offset;
+                timeline.wrapTo = secondsAt(frame);
+            }
+            timeline.step = running && !quiet() ? 1.0 / rate : timeline.step;
+        };
+        for (int done = 0; done < frames;) {
+            auto count = frames - done;
+            if (due.number != 0) {
+                const auto wait = gate != nullptr ? due.dueFrame - (gate->clockFrame() + done) : 0;
+                if (wait <= 0) {
+                    obey(rate, -wait);
+                    jumped(done);
+                } else {
+                    count = static_cast<int>(std::min<std::int64_t>(count, wait));
+                }
+            }
+            if (std::exchange(letGo, false)) {
+                release(midi, done);
+                chase = true;
+            }
+            if (!running || quiet()) {
+                // Still: the voices ring, the place does not move.
+                done += count;
+                continue;
+            }
+            const auto part = parts[slot].read();
+            if (const auto beat = part->range.beatSeconds; beat != partBeat) {
+                if (beat > 0.0 && partBeat > 0.0) {
+                    frame = std::llround(static_cast<double>(frame) * beat / partBeat);
+                    jumped(done);
+                }
+                partBeat = beat;
+            }
+            const auto loop = loopOf(*part, rate);
+            if (loop.on && frame >= loop.end) {
+                frame = loop.wrapped(frame);
+                jumped(done);
+                release(midi, done);
+                chase = true;
+            }
+            const auto end = loop.on ? loop.end
+                             : part->range.song || owner.modeTimelineEnabled_.load(std::memory_order_acquire)
+                                 ? std::numeric_limits<std::int64_t>::max()
+                                 : static_cast<std::int64_t>(std::llround(part->range.endSeconds * rate));
+            if (frame >= end) {
+                // A clip that plays once is over.
+                release(midi, done);
+                running = false;
+                control.ended();
+                continue;
+            }
+            count = static_cast<int>(std::min<std::int64_t>(count, end - frame));
+            if (part->number != std::exchange(partNumber, part->number))
+                reconcile(*part, midi, done, rate);
+            addNotes(*part, midi, done, count, rate);
+            frame += count;
+            done += count;
+        }
+        control.publish(secondsAt([&] {
+            const auto part = parts[slot].read();
+            return loopOf(*part, rate).wrapped(frame);
+        }()));
+    }
+
+    [[nodiscard]] static std::int64_t startOf(const ScheduledNote& note, const double rate) noexcept
+    {
+        return std::llround(note.startSeconds * rate);
+    }
+    [[nodiscard]] static std::int64_t endOf(const ScheduledNote& note, const double rate) noexcept
+    {
+        return std::max<std::int64_t>(startOf(note, rate) + 1, std::llround(note.endSeconds * rate));
+    }
+
+    void endNote(const HeldNote& held, cydaw::midi::EventBuffer& midi, const int at) noexcept
+    {
+        // The same key held on the keyboard goes on.
+        if (!liveHeld[static_cast<std::size_t>(held.channel - 1)].test(static_cast<std::size_t>(held.note)))
+            midi.addEvent(cydaw::midi::Message::noteOff(held.channel, held.note), at);
+    }
+    // Only what its clips play is let go: what the keyboard holds goes on.
+    void release(cydaw::midi::EventBuffer& midi, const int at) noexcept
+    {
+        for (std::size_t index = 0; index < heldCount; ++index)
+            endNote(heldNotes[index], midi, at);
+        heldCount = 0;
+        // Stopped, with nothing played live: nothing may hang.
+        if (!running && !liveSustain.any() && std::ranges::none_of(liveHeld, [](const auto& keys) { return keys.any(); }))
+            for (int channel = 1; channel <= 16; ++channel)
+                midi.addEvent(cydaw::midi::Message::allNotesOff(channel), at);
+    }
+    void forget(const std::size_t index) noexcept { heldNotes[index] = heldNotes[--heldCount]; }
+
+    // The notes changed under it (an edit): what sounds and is still there
+    // goes on, the rest is let go.
+    void reconcile(const Part& part, cydaw::midi::EventBuffer& midi, const int at, const double rate) noexcept
+    {
+        for (std::size_t index = 0; index < heldCount;) {
+            auto& held = heldNotes[index];
+            auto found = false;
+            for (std::size_t place = 0; place < part.notes->size() && !found; ++place) {
+                const auto& note = (*part.notes)[place];
+                const auto start = startOf(note, rate);
+                if (start > frame)
+                    break;
+                if (note.noteNumber != held.note || note.channel != held.channel || endOf(note, rate) <= frame)
+                    continue;
+                held.start = start;
+                held.end = endOf(note, rate);
+                held.index = place;
+                found = true;
+            }
+            if (found) {
+                ++index;
+            } else {
+                endNote(held, midi, at);
+                forget(index);
+            }
+        }
+        chase = true;
+        edited = true;
+    }
+
+    // A note with a chance plays this time or not: rolled as it comes.
+    [[nodiscard]] bool roll(const ScheduledNote& note) noexcept
+    {
+        if (note.chance >= 1.0f)
+            return true;
+        chanceSeed ^= chanceSeed << 13;
+        chanceSeed ^= chanceSeed >> 17;
+        chanceSeed ^= chanceSeed << 5;
+        return static_cast<float>(chanceSeed & 0xffffffu) / 16'777'216.0f < note.chance;
+    }
+
+    // A note's expression at a time, as its channel carries it: its pitch
+    // bend (24 semitones each way, 14 bits), its gain (CC 11 then 43, 14 bits
+    // over -48..+12 dB), its timbre (CC 74), its pressure (the channel's) and
+    // its pan (CC 10), 0..127: what the curve says, its rest when it has none.
+    struct Expression {
+        int bend {}, gain {}, timbre {}, pressure {}, pan {};
+    };
+    [[nodiscard]] static Expression expressionOf(const ScheduledNote& note, const HeldNote& held, const std::int64_t at) noexcept
+    {
+        const auto position = static_cast<double>(at - held.start) / static_cast<double>(std::max<std::int64_t>(1, held.end - held.start));
+        const auto part = [position](const std::vector<NoteExpressionPoint>& points, const double rest, const double low, const double high) {
+            const auto value = points.empty() ? rest : curveAt(points, position);
+            return cydaw::base::limit(0, 127, static_cast<int>(std::lround((value - low) / (high - low) * 127.0)));
+        };
+        const auto& curves = *note.curves;
+        return { cydaw::base::limit(0, 16'383, static_cast<int>(std::lround(8'192.0 + curveAt(curves.pitch, position) / 24.0 * 8'192.0))),
+                 cydaw::base::limit(0, 16'383, static_cast<int>(std::lround((curveAt(curves.gain, position) + 48.0) / 60.0 * 16'383.0))),
+                 part(curves.timbre, 0.5, 0.0, 1.0), part(curves.pressure, 0.0, 0.0, 1.0), part(curves.pan, 0.0, -1.0, 1.0) };
+    }
+    static void sendGain(cydaw::midi::EventBuffer& midi, const int channel, const int value, const int at) noexcept
+    {
+        midi.addEvent(cydaw::midi::Message::controllerEvent(channel, 43, value & 127), at);
+        midi.addEvent(cydaw::midi::Message::controllerEvent(channel, 11, value >> 7), at);
+    }
+
+    // `note` begins to sound at `from` (its start, or where playback came in
+    // the middle of it).
+    void strike(const ScheduledNote& note, const std::size_t index, const std::int64_t from, cydaw::midi::EventBuffer& midi, const int at,
+                const double rate) noexcept
+    {
+        // The same key again: the one before ends here.
+        for (std::size_t other = 0; other < heldCount; ++other)
+            if (heldNotes[other].note == note.noteNumber && heldNotes[other].channel == note.channel) {
+                endNote(heldNotes[other], midi, at);
+                forget(other);
+                break;
+            }
+        if (heldCount == heldNotes.size())
+            return;
+        const auto& held = heldNotes[heldCount++] = { note.channel, note.noteNumber, startOf(note, rate), endOf(note, rate), index };
+        // Bend and timbre before the note-on (the voice starts on them),
+        // gain, pressure and pan after it (its voice there to take them).
+        const auto expression = note.curves != nullptr ? expressionOf(note, held, from) : Expression {};
+        if (note.curves != nullptr) {
+            midi.addEvent(cydaw::midi::Message::pitchWheel(note.channel, expression.bend), at);
+            midi.addEvent(cydaw::midi::Message::controllerEvent(note.channel, 74, expression.timbre), at);
+        }
+        midi.addEvent(cydaw::midi::Message::noteOn(note.channel, note.noteNumber, note.velocity), at);
+        if (note.curves != nullptr) {
+            sendGain(midi, note.channel, expression.gain, at);
+            midi.addEvent(cydaw::midi::Message::channelPressureChange(note.channel, expression.pressure), at);
+            midi.addEvent(cydaw::midi::Message::controllerEvent(note.channel, 10, expression.pan), at);
+        }
+    }
+
+    // Along a note, from `from` to `to`: every 64 frames of the timeline,
+    // what changed.
+    static void express(const ScheduledNote& note, const HeldNote& held, const std::int64_t from, const std::int64_t to,
+                        cydaw::midi::EventBuffer& midi, const std::int64_t blockStart, const int offset) noexcept
+    {
+        if (note.curves == nullptr)
+            return;
+        constexpr std::int64_t tick = 64;
+        for (auto at = std::max((from + tick - 1) / tick * tick, held.start + 1); at < to; at = (at / tick + 1) * tick) {
+            if (at % tick != 0)
+                continue;
+            const auto before = expressionOf(note, held, std::max(held.start, at - tick));
+            const auto now = expressionOf(note, held, at);
+            const auto place = offset + static_cast<int>(at - blockStart);
+            if (now.bend != before.bend)
+                midi.addEvent(cydaw::midi::Message::pitchWheel(note.channel, now.bend), place);
+            if (now.gain != before.gain)
+                sendGain(midi, note.channel, now.gain, place);
+            if (now.timbre != before.timbre)
+                midi.addEvent(cydaw::midi::Message::controllerEvent(note.channel, 74, now.timbre), place);
+            if (now.pressure != before.pressure)
+                midi.addEvent(cydaw::midi::Message::channelPressureChange(note.channel, now.pressure), place);
+            if (now.pan != before.pan)
+                midi.addEvent(cydaw::midi::Message::controllerEvent(note.channel, 10, now.pan), place);
+        }
+    }
+
+    // `count` frames of the part from `frame`, at `offset` of the block.
+    void addNotes(const Part& part, cydaw::midi::EventBuffer& midi, const int offset, const int count, const double rate) noexcept
+    {
+        const auto& notes = *part.notes;
+        const auto from = frame;
+        const auto to = frame + count;
+        const auto placeOf = [&](const std::int64_t at) { return offset + static_cast<int>(at - from); };
+        const auto first = static_cast<std::size_t>(
+            std::ranges::partition_point(notes, [&](const auto& note) { return startOf(note, rate) < from; }) - notes.begin());
+        // Come in the middle of notes: they sound from here. After an edit,
+        // only those that always play.
+        if (std::exchange(chase, false)) {
+            const auto afterEdit = std::exchange(edited, false);
+            for (std::size_t index = 0; index < first; ++index) {
+                const auto& note = notes[index];
+                if (endOf(note, rate) <= from
+                    || std::any_of(heldNotes.begin(), heldNotes.begin() + static_cast<std::ptrdiff_t>(heldCount),
+                                   [index](const auto& held) { return held.index == index; })
+                    || (afterEdit && note.chance < 1.0f) || !roll(note))
+                    continue;
+                strike(note, index, from, midi, offset, rate);
+            }
+        }
+        for (std::size_t index = 0; index < heldCount;) {
+            const auto held = heldNotes[index];
+            express(notes[held.index], held, from, std::min(to, held.end), midi, from, offset);
+            if (held.end < to) {
+                endNote(held, midi, placeOf(std::max(from, held.end)));
+                forget(index);
+            } else {
+                ++index;
+            }
+        }
+        for (auto index = first; index < notes.size(); ++index) {
+            const auto& note = notes[index];
+            const auto start = startOf(note, rate);
+            if (start >= to)
+                break;
+            if (!roll(note))
+                continue;
+            strike(note, index, start, midi, placeOf(start), rate);
+            if (heldCount == 0 || heldNotes[heldCount - 1].index != index)
+                continue;
+            const auto held = heldNotes[heldCount - 1];
+            express(note, held, start, std::min(to, held.end), midi, from, offset);
+            if (held.end < to) {
+                endNote(held, midi, placeOf(held.end));
+                --heldCount;
+            }
+        }
     }
 
     // Everything the graph places after the instrument. Compiled here, on the
@@ -4927,8 +4854,8 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
 
     cydaw::base::Result setEffectGraph(const cydaw::engine::NativeDspGraph& graph)
     {
-        effects.prepare(sampleRateHz.load(std::memory_order_acquire),
-                        blockSize.load(std::memory_order_acquire), 2);
+        effects.configure(sampleRateHz.load(std::memory_order_acquire),
+                          blockSize.load(std::memory_order_acquire), 2);
         return hosted ? effects.setGraph(hostEffects(graph)) : effects.setGraph(graph);
     }
 
@@ -4942,44 +4869,61 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
     [[nodiscard]] int instrumentLatencySamples() const noexcept { return hosted ? hosted->host.latencySamples() : 0; }
     [[nodiscard]] int effectLatencySamples() const noexcept { return effects.latencySamples() + instrumentLatencySamples(); }
 
-    void setSequence(std::shared_ptr<const std::vector<ScheduledNote>> notes,
-                     const double lengthSeconds)
+    // ---- What it plays (the control thread) ----
+    // The part it plays, or will once its order is due, as it is now.
+    void setPart(std::shared_ptr<const std::vector<ScheduledNote>> notes, const Range& range)
     {
-        sequence.store(std::move(notes));
-        sequenceLengthSeconds.store(std::max(0.0, lengthSeconds), std::memory_order_release);
-        needsChase.store(true, std::memory_order_release);
+        auto next = std::make_shared<Part>();
+        next->notes = std::move(notes);
+        next->range = range;
+        next->number = ++partCount;
+        parts[wanted].store(std::move(next));
     }
-
-    void setTransportRange(const double sessionLength,
-                           const double loopStart,
-                           const double loopEnd) noexcept
+    // Only where it ends and loops.
+    void setRange(const Range& range)
     {
-        const auto safeLength = std::max(0.000001, sessionLength);
-        const auto safeStart = cydaw::base::limit(
-            0.0, std::max(0.0, safeLength - 0.000001), loopStart);
-        transportLengthSeconds.store(safeLength, std::memory_order_release);
-        loopStartSeconds.store(safeStart, std::memory_order_release);
-        loopEndSeconds.store(cydaw::base::limit(
-                                 safeStart + 0.000001, safeLength, loopEnd),
-                             std::memory_order_release);
+        const auto current = parts[wanted].current();
+        if (!(current->range == range))
+            setPart(current->notes, range);
     }
-
-    void setPlaying(const bool shouldPlay) noexcept
+    // What setPart gives next is another part, not an edit of this one: it
+    // takes its place when its order says.
+    void beginPart() noexcept
     {
-        playing.store(shouldPlay, std::memory_order_release);
-        if (shouldPlay)
-            needsChase.store(true, std::memory_order_release);
-        else
-            needsAllNotesOff.store(true, std::memory_order_release);
+        const auto played = playedSlot.load(std::memory_order_acquire);
+        for (std::size_t candidate = 0; candidate < slots; ++candidate)
+            if (candidate != played && candidate != wanted) {
+                wanted = candidate;
+                return;
+            }
     }
-
-    void setPosition(const double seconds) noexcept
+    void give(const std::int64_t dueFrame, const double startSeconds, const bool play, const bool quiet, const bool carriesOn = false)
     {
-        positionSeconds.store(std::max(0.0, seconds), std::memory_order_release);
-        needsChase.store(true, std::memory_order_release);
+        auto order = std::make_shared<Order>();
+        order->slot = wanted;
+        order->dueFrame = dueFrame;
+        order->rate = sampleRateHz.load(std::memory_order_acquire);
+        order->startSeconds = startSeconds;
+        order->beatSeconds = parts[wanted].current()->range.beatSeconds;
+        order->play = play;
+        order->quiet = quiet;
+        order->carriesOn = carriesOn;
+        order->number = askedOrder.load(std::memory_order_relaxed) + 1;
+        order->serial = gate != nullptr ? gate->serial() : 0;
+        askedOrder.store(order->number, std::memory_order_release);
+        orders.store(std::move(order));
     }
+    [[nodiscard]] bool orderPending() const noexcept
+    {
+        return obeyedOrder.load(std::memory_order_acquire) != askedOrder.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::size_t wantedSlot() const noexcept { return wanted; }
+    void setPlaying(const bool shouldPlay) noexcept { control.play(shouldPlay); }
+    void setPosition(const double seconds) noexcept { control.seek(seconds); }
+    void join() noexcept { control.join(); }
+    [[nodiscard]] bool isPlaying() const noexcept { return control.plays(); }
+    [[nodiscard]] double position() const noexcept { return control.position(); }
 
-    void setLooping(const bool shouldLoop) noexcept { looping.store(shouldLoop, std::memory_order_release); }
     void setLiveInput(const bool shouldAcceptInput) noexcept
     {
         if (liveInput.exchange(shouldAcceptInput, std::memory_order_acq_rel) == shouldAcceptInput)
@@ -4989,9 +4933,6 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
         if (!shouldAcceptInput)
             needsLiveNotesOff.store(true, std::memory_order_release);
     }
-    [[nodiscard]] bool isPlaying() const noexcept { return playing.load(std::memory_order_acquire); }
-    [[nodiscard]] double position() const noexcept { return positionSeconds.load(std::memory_order_acquire); }
-    [[nodiscard]] double length() const noexcept { return sequenceLengthSeconds.load(std::memory_order_acquire); }
 
     void setInstrumentGraph(cydaw::engine::PolySynthGraphPlan graph)
     {
@@ -5008,8 +4949,19 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
         graph.releaseSeconds = cydaw::base::limit(0.0001f, 10.0f, graph.releaseSeconds);
         graph.filterCutoffHz = cydaw::base::limit(20.0f, 20'000.0f,
                                             graph.filterCutoffHz);
+        const auto model = graph.synthModel;
+        makeVoicesReady(synthesiser, model);
         instrumentGraph.store(
-            std::make_shared<const cydaw::engine::PolySynthGraphPlan>(graph));
+            std::make_shared<const cydaw::engine::PolySynthGraphPlan>(std::move(graph)));
+        // (The sound card may have been opened meanwhile, for the plan before.)
+        makeVoicesReady(synthesiser, model);
+    }
+
+    static void makeVoicesReady(PlanSynthesiser& voices, const cydaw::engine::synth::Model model)
+    {
+        for (int index = 0; index < voices.getNumVoices(); ++index)
+            if (auto* voice = dynamic_cast<GraphSynthVoice*>(voices.getVoice(index)))
+                voice->makeReady(model);
     }
 
     [[nodiscard]] cydaw::engine::PolySynthGraphPlan instrumentPlan() const
@@ -5070,18 +5022,23 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
     void renderVoices(const cydaw::engine::PolySynthGraphPlan* plan, cydaw::audio::SampleBuffer<float>& buffer, const cydaw::midi::EventBuffer& midi,
                       const int start, const int count) noexcept
     {
+        // As the lanes and the cables leave it: once for all the voices.
+        const auto moved = [this](const cydaw::engine::PolySynthGraphPlan& played) {
+            return voiceModulation.count == 0 ? &played : &voiceModulation.apply(played);
+        };
         if (plan == nullptr || !glide.begin(*plan)) {
-            heardPlan = plan;
+            heardPlan = plan != nullptr ? moved(*plan) : nullptr;
             synthesiser.renderNextBlock(buffer, midi, start, count);
         } else {
             const auto rate = std::max(1.0, synthesiser.getSampleRate());
             for (int done = 0; done < count; done += 32) {
                 const auto frames = std::min(32, count - done);
-                heardPlan = &glide.step(*plan, frames, rate);
+                heardPlan = moved(glide.step(*plan, frames, rate));
                 synthesiser.renderNextBlock(buffer, midi, start + done, frames);
             }
             glide.end();
         }
+        voiceModulation.release();
         heardPlan = nullptr;
     }
 
@@ -5217,6 +5174,8 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
         std::atomic<int> velocityLow { 1 };
         std::atomic<int> velocityHigh { 127 };
         std::atomic<float> peak {};     // for its meter
+        // The levels it was last heard at (audio thread; negative: not yet).
+        std::array<float, 2> heard { -1.0f, -1.0f };
     };
     static constexpr std::size_t maximumPads = AudioTrackController::maximumRackPads;
     // An Instrument Selector's choice (audio thread): the layer a new note
@@ -5252,8 +5211,9 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
 
     // The pads' sound, added into the block (before the track's effects):
     // as the track's instrument card has them hear its notes (`trackPlan`).
+    // `songSeconds`: where the song is, below 0 while it stands.
     void renderPads(const cydaw::engine::PolySynthGraphPlan* trackPlan, const cydaw::midi::EventBuffer& midi, const cydaw::audio::AudioSourceChannelInfo& output,
-                    const double timelineSeconds) noexcept
+                    const double timelineSeconds, const double songSeconds) noexcept
     {
         namespace container = cydaw::engine::instrument_container;
         std::array<RackPad*, maximumPads> playing {};
@@ -5410,7 +5370,7 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
             if (frames > pad->buffer.getNumSamples())
                 continue;
             const auto plan = pad->plan.read();
-            pad->synthesiser.advance(static_cast<double>(frames) / rate, NativeDspRuntime::sessionTempo(), plan.get());
+            pad->synthesiser.advance(static_cast<double>(frames) / rate, NativeDspRuntime::sessionTempo(), plan.get(), songSeconds);
             pad->buffer.clear(0, frames);
             pad->synthesiser.renderNextBlock(pad->buffer, pad->notes, 0, frames);
             (void) pad->effects.process(pad->buffer, 0, frames, timelineSeconds);
@@ -5420,16 +5380,24 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
             const auto pan = std::clamp(pad->pan.load(std::memory_order_relaxed), -1.0f, 1.0f);
             const auto left = gain * std::min(1.0f, 1.0f - pan);
             const auto right = gain * std::min(1.0f, 1.0f + pan);
+            // A level just changed glides from the one heard, over the block.
+            const auto add = [&](const int channel, const float level) {
+                auto& heard = pad->heard[static_cast<std::size_t>(channel)];
+                const auto before = std::exchange(heard, level);
+                if (before >= 0.0f && before != level) {
+                    pad->buffer.applyGainRamp(channel, 0, frames, before, level);
+                    output.buffer->addFrom(channel, output.startSample, pad->buffer, channel, 0, frames, 1.0f);
+                    return pad->buffer.getMagnitude(channel, 0, frames);
+                }
+                output.buffer->addFrom(channel, output.startSample, pad->buffer, channel, 0, frames, level);
+                return pad->buffer.getMagnitude(channel, 0, frames) * level;
+            };
             auto peak = 0.0f;
             const auto channels = output.buffer->getNumChannels();
-            if (channels > 0) {
-                output.buffer->addFrom(0, output.startSample, pad->buffer, 0, 0, frames, left);
-                peak = std::max(peak, pad->buffer.getMagnitude(0, 0, frames) * left);
-            }
-            if (channels > 1) {
-                output.buffer->addFrom(1, output.startSample, pad->buffer, 1, 0, frames, right);
-                peak = std::max(peak, pad->buffer.getMagnitude(1, 0, frames) * right);
-            }
+            if (channels > 0)
+                peak = std::max(peak, add(0, left));
+            if (channels > 1)
+                peak = std::max(peak, add(1, right));
             const auto falling = pad->peak.load(std::memory_order_relaxed) * std::pow(0.5f, static_cast<float>(frames) / static_cast<float>(rate * 0.15));
             pad->peak.store(std::max(peak, falling), std::memory_order_relaxed);
         }
@@ -5442,15 +5410,40 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
     cydaw::midi::MessageCollector& collector;
     cydaw::midi::EventBuffer blockMidi_;
     cydaw::midi::EventBuffer incomingMidi_;
+    cydaw::midi::LiveChannels liveChannels;
     cydaw::midi::KeyboardState& keyboard;
-    cydaw::realtime::RtPublisher<std::vector<ScheduledNote>> sequence;
-    std::atomic<double> sequenceLengthSeconds {};
-    std::atomic<double> transportLengthSeconds { 0.000001 };
-    std::atomic<double> loopStartSeconds {};
-    std::atomic<double> loopEndSeconds { 0.000001 };
-    std::atomic<double> positionSeconds {};
-    std::atomic<bool> playing {};
-    std::atomic<bool> looping {};
+    const cydaw::audio::TransportGate* gate {};
+    GainPanAudioSource* fader {};
+    cydaw::audio::TransportControl control;
+    std::array<cydaw::realtime::RtPublisher<Part>, slots> parts;
+    cydaw::realtime::RtPublisher<Order> orders;
+    std::atomic<std::uint64_t> askedOrder {};
+    std::atomic<std::uint64_t> obeyedOrder {};
+    std::atomic<std::size_t> playedSlot {};
+    // The control thread's: the slot of the part it gave last, how many it
+    // made.
+    std::size_t wanted {};
+    std::uint64_t partCount {};
+    // The audio thread's: which part it plays and where, what waits, the
+    // notes its clips hold.
+    std::size_t slot {};
+    std::int64_t frame {};
+    bool running {};
+    bool letGo {};
+    bool chase {};
+    bool edited {};
+    Order due;
+    std::uint64_t takenOrder {};
+    std::uint64_t partNumber {};
+    double partBeat {}; // of the part played, as it was written
+    std::array<HeldNote, 256> heldNotes {};
+    std::size_t heldCount {};
+    int effectFrames { 512 };
+    // Where the block it has just played lies, and the blocks before.
+    cydaw::audio::BlockTimeline timeline;
+    cydaw::audio::TimelineTrail trail;
+    // Asked by who changed its instrument: the notes it is in the middle of
+    // again.
     std::atomic<bool> needsChase {};
     // The notes' chance: a roll each time one comes (the audio thread's).
     std::uint32_t chanceSeed { 0x9e3779b9u };
@@ -5476,9 +5469,11 @@ struct AudioTrackController::MidiPlaybackTrack final {
                       cydaw::midi::KeyboardState& keyboard)
         : id(trackId), name(std::move(trackName)),
           synth(controller, collector, keyboard),
-          gainPanSource(synth, synth.positionSeconds),
+          gainPanSource(synth, synth.timeline),
           latencySource(gainPanSource)
     {
+        synth.follow(controller.gate_, gainPanSource);
+        gainPanSource.setGate(&controller.gate_);
     }
 
     std::uint64_t id {};
@@ -5496,10 +5491,32 @@ struct AudioTrackController::MidiPlaybackTrack final {
     // saved and queried without asking the audio thread.
     cydaw::engine::NativeDspGraph effectGraph;
     std::uint64_t nextAutomationId { 1 };
-    std::atomic<int> activeLauncherScene { -1 };
-    std::atomic<std::uint64_t> activeEditorClipId {};
-    std::atomic<double> launcherStartSeconds {};
-    std::atomic<double> launcherEndSeconds {};
+    // The launcher's clip it plays, or will once its boundary comes
+    // (`before`: what plays until then), and the clip its editor plays.
+    struct Launched {
+        int scene { -1 };
+        std::uint64_t clipId {};
+        double startSeconds {};
+        double endSeconds {};
+        double bpm {}; // the tempo its times are at
+    };
+    Launched launched;
+    Launched before;
+    // What is asked for is only the same clip at the tempo to come.
+    bool retuned {};
+    std::uint64_t editorClipId {};
+
+    // What plays now, and what is asked for (scene -2: a stop).
+    [[nodiscard]] const Launched& current() const noexcept { return synth.orderPending() ? before : launched; }
+    void ask(const Launched& next)
+    {
+        if (!synth.orderPending())
+            before = launched;
+        launched = next;
+        retuned = false;
+    }
+    // The end of its arrangement's last note.
+    double contentSeconds {};
     std::vector<MidiClip> clips;
     MidiSynthEngine synth;
     GainPanAudioSource gainPanSource;
@@ -5861,8 +5878,8 @@ double AudioTrackController::simulationSeconds() const noexcept
 
 cydaw::base::Result AudioTrackController::setSimulationEffect(const cydaw::engine::NativeDspGraph& graph, const bool monoOutput)
 {
-    simulation_->effect.prepare(simulation_->sampleRateHz.load(std::memory_order_acquire),
-                                simulation_->blockSize.load(std::memory_order_acquire), 2);
+    simulation_->effect.configure(simulation_->sampleRateHz.load(std::memory_order_acquire),
+                                  simulation_->blockSize.load(std::memory_order_acquire), 2);
     const auto result = simulation_->effect.setGraph(graph);
     simulation_->monoOutput.store(monoOutput, std::memory_order_release);
     simulation_->instrument.store(false, std::memory_order_release);
@@ -5938,9 +5955,8 @@ void AudioTrackController::publishSimulationPattern()
                                cydaw::base::limit(0.01f, 1.0f, note.velocity) });
     const auto length = simulationPatternBeats_ * beat;
     auto& synth = simulation_->synth;
-    synth.setSequence(std::move(scheduled), length);
-    synth.setTransportRange(length, 0.0, length);
-    synth.setLooping(true);
+    std::ranges::stable_sort(*scheduled, {}, &MidiSynthEngine::ScheduledNote::startSeconds);
+    synth.setPart(std::move(scheduled), { .endSeconds = length, .loopEndSeconds = length, .looping = true, .beatSeconds = beat });
 }
 
 bool AudioTrackController::simulationTakesMidi() const noexcept
@@ -6116,6 +6132,7 @@ void AudioTrackController::controllerMidiMessage(const cydaw::midi::Message& mes
 {
     if(message.isNoteOn())key_latency::queued(message.getNoteNumber());
     midiInCount_.fetch_add(1,std::memory_order_relaxed);
+    recordLiveNote(message);
     midiCollector_.addMessageToQueue(message);
 }
 
@@ -6133,6 +6150,14 @@ void AudioTrackController::computerKeyboardNote(const int note, const float velo
     // route changed).
     if (on && route != nullptr && !route->keyboard)
         return;
+    screenKeyboardNote(note, velocity, on);
+}
+
+void AudioTrackController::screenKeyboardNote(const int note, const float velocity, const bool on)
+{
+    const auto key = cydaw::base::limit(0, 127, note);
+    recordLiveNote(on ? cydaw::midi::Message::noteOn(1, key, cydaw::base::limit(0.0f, 1.0f, velocity))
+                      : cydaw::midi::Message::noteOff(1, key));
     if (on)
         midiKeyboardState_.noteOn(1, cydaw::base::limit(0, 127, note), cydaw::base::limit(0.0f, 1.0f, velocity));
     else
@@ -6176,6 +6201,7 @@ void AudioTrackController::GatedMidiInput::handleIncomingMidiMessage(cydaw::midi
     }
     if (route != nullptr && !route->all && std::find(route->devices.begin(), route->devices.end(), identifier) == route->devices.end())
         return;
+    owner_.recordLiveNote(message);
     owner_.midiCollector_.addMessageToQueue(message);
 }
 
@@ -6226,361 +6252,25 @@ std::vector<std::pair<std::uint64_t, float>> AudioTrackController::simulationCon
                                                                    : simulation_->effect.controlValues();
 }
 
-cydaw::base::Result AudioTrackController::selfTestNoteExpression()
-{
-    AudioTrackController controller;
-    controller.clearMidiTracks();
-    const auto trackId = controller.addMidiTrack("Expression");
-    if (const auto tracks = controller.midiTracks(); !tracks.empty())
-        for (const auto& clip : tracks.front().clips)
-            (void) controller.removeMidiClip(trackId, clip.id);
-    auto* track = controller.findMidiTrack(trackId);
-    if (track == nullptr)
-        return cydaw::base::Result::fail("no MIDI track");
-    auto graph = track->synth.instrumentPlan();
-    graph.enabled = true;
-    graph.waveform = cydaw::engine::PolyOscillatorWaveform::sine;
-    graph.attackSeconds = 0.0001f;
-    graph.decaySeconds = 0.0001f;
-    graph.sustainLevel = 1.0f;
-    graph.releaseSeconds = 0.01f;
-    graph.oscillatorLevel = 0.2f;
-    track->synth.setInstrumentGraph(graph);
-    track->synth.prepareToPlay(512, 48'000.0);
-
-    // The energy of a frequency in a mono run of samples.
-    const auto energyAt = [](const std::vector<float>& samples, const double frequency) {
-        const auto omega = 2.0 * cydaw::base::MathConstants<double>::pi * frequency / 48'000.0;
-        const auto coefficient = 2.0 * std::cos(omega);
-        double previous {};
-        double before {};
-        for (const auto sample : samples) {
-            const auto now = static_cast<double>(sample) + coefficient * previous - before;
-            before = previous;
-            previous = now;
-        }
-        return std::sqrt(std::max(0.0, previous * previous + before * before - coefficient * previous * before))
-               / static_cast<double>(samples.size());
-    };
-    // A clip of two notes heard from its start: A3 plain, A4 with curves.
-    const auto render = [&](const std::vector<NoteExpressionPoint>& pitch, const std::vector<NoteExpressionPoint>& gain,
-                            const bool withPlain) {
-        const auto clipId = controller.addMidiClip(trackId, "Expression", 0.0, 8.0, false, 0xff4fd3ae);
-        if (withPlain)
-            (void) controller.addMidiNote(trackId, clipId, 57, 0.0, 4.0, 0.8f);
-        const auto noteId = controller.addMidiNote(trackId, clipId, 69, 0.0, 4.0, 0.8f);
-        (void) controller.setMidiNoteExpression(trackId, clipId, noteId, pitch, gain);
-        std::vector<float> samples;
-        if (controller.startMidiClipPreview(trackId, clipId, 0)) {
-            cydaw::audio::SampleBuffer<float> block(2, 512);
-            for (int index = 0; index < 60; ++index) {
-                block.clear();
-                track->synth.getNextAudioBlock({ &block, 0, block.getNumSamples() });
-                // Past the attack: a quarter second in.
-                if (index >= 24)
-                    samples.insert(samples.end(), block.getReadPointer(0), block.getReadPointer(0) + block.getNumSamples());
-            }
-            (void) controller.stopMidiClipPreview(trackId);
-        }
-        (void) controller.removeMidiClip(trackId, clipId);
-        return samples;
-    };
-    const auto plain = render({}, {}, false);
-    const auto octave = render({ { 0.0f, 12.0f }, { 1.0f, 12.0f } }, {}, true);
-    const auto quiet = render({}, { { 0.0f, -12.0f }, { 1.0f, -12.0f } }, false);
-    track->synth.releaseResources();
-    if (plain.empty() || octave.empty() || quiet.empty())
-        return cydaw::base::Result::fail("the clip did not play");
-    const auto plainA4 = energyAt(plain, 440.0);
-    if (plainA4 < 1.0e-3)
-        return cydaw::base::Result::fail("a plain A4 is silent");
-    // Bent an octave up: A5, and the A3 beside it untouched (its own channel).
-    const auto bentA5 = energyAt(octave, 880.0);
-    const auto bentA4 = energyAt(octave, 440.0);
-    const auto keptA3 = energyAt(octave, 220.0);
-    if (bentA5 < plainA4 * 0.5 || bentA4 > plainA4 * 0.1 || keptA3 < plainA4 * 0.5)
-        return cydaw::base::Result::fail("pitch curve: A5 " + cydaw::base::Text(bentA5 / plainA4, 3) + ", A4 " + cydaw::base::Text(bentA4 / plainA4, 3)
-                                  + ", A3 " + cydaw::base::Text(keptA3 / plainA4, 3) + " of a plain note");
-    // -12 dB: a quarter of the level.
-    const auto ratio = energyAt(quiet, 440.0) / plainA4;
-    if (std::abs(ratio - 0.251) > 0.04)
-        return cydaw::base::Result::fail("gain curve: " + cydaw::base::Text(ratio, 3) + " of a plain note, not 0.25");
-    // A copy keeps the curves; the order of points is kept, values bounded.
-    const auto clipId = controller.addMidiClip(trackId, "Copies", 0.0, 4.0, false, 0xff4fd3ae);
-    const auto noteId = controller.addMidiNote(trackId, clipId, 60, 0.0, 1.0, 0.8f);
-    (void) controller.setMidiNoteExpression(trackId, clipId, noteId, { { 0.8f, 1.0f }, { 0.2f, 99.0f } }, { { 0.5f, -3.0f } });
-    MidiNote stored;
-    if (const auto tracks = controller.midiTracks(); !tracks.empty())
-        for (const auto& clip : tracks.front().clips)
-            for (const auto& note : clip.notes)
-                if (note.id == noteId)
-                    stored = note;
-    if (stored.pitch.size() != 2 || stored.pitch[0].position != 0.2f || stored.pitch[0].value != 24.0f || stored.gain.size() != 1)
-        return cydaw::base::Result::fail("expression points were not tidied");
-    const auto copyId = controller.copyMidiNote(trackId, clipId, stored, 2.0);
-    for (const auto& clip : controller.midiTracks().front().clips)
-        for (const auto& note : clip.notes)
-            if (note.id == copyId && (note.pitch != stored.pitch || note.gain != stored.gain))
-                return cydaw::base::Result::fail("a copied note lost its expression");
-    // A bent way, as a glide arrives: quick first, on the key at its end,
-    // never past it; the bend kept on the note, bounded.
-    const std::vector<NoteExpressionPoint> glide { { 0.0f, 0.0f, 0.55f }, { 1.0f, 12.0f } };
-    const auto halfway = NoteExpressionPoint::valueAt(glide, 0.5f);
-    if (halfway < 9.0f || halfway > 11.0f || std::abs(NoteExpressionPoint::valueAt(glide, 1.0f) - 12.0f) > 1.0e-4f)
-        return cydaw::base::Result::fail("a bent glide is at " + cydaw::base::Text(halfway, 2) + " halfway, not about 10");
-    auto previous = 0.0f;
-    for (auto step = 0; step <= 100; ++step) {
-        const auto value = NoteExpressionPoint::valueAt(glide, static_cast<float>(step) / 100.0f);
-        if (value < previous - 1.0e-5f || value > 12.0f + 1.0e-5f)
-            return cydaw::base::Result::fail("a bent glide goes back or past its key");
-        previous = value;
-    }
-    (void) controller.setMidiNoteExpression(trackId, clipId, noteId, { { 0.0f, 0.0f, 3.0f }, { 1.0f, 5.0f } }, {});
-    for (const auto& clip : controller.midiTracks().front().clips)
-        for (const auto& note : clip.notes)
-            if (note.id == noteId && (note.pitch.size() != 2 || note.pitch[0].bend != 1.0f))
-                return cydaw::base::Result::fail("a note's bend was not kept within -1..1");
-    return cydaw::base::Result::ok();
-}
-
-cydaw::base::Result AudioTrackController::selfTestLegatoVoicing()
-{
-    AudioTrackController controller;
-    controller.clearMidiTracks();
-    const auto trackId = controller.addMidiTrack("Legato");
-    if (const auto tracks = controller.midiTracks(); !tracks.empty())
-        for (const auto& clip : tracks.front().clips)
-            (void) controller.removeMidiClip(trackId, clip.id);
-    auto* track = controller.findMidiTrack(trackId);
-    if (track == nullptr)
-        return cydaw::base::Result::fail("no MIDI track");
-    constexpr auto rate = 48'000.0;
-    const auto energyAt = [](const std::vector<float>& samples, const double frequency, const double from, const double to) {
-        const auto first = static_cast<std::size_t>(from * rate);
-        const auto last = std::min(samples.size(), static_cast<std::size_t>(to * rate));
-        const auto omega = 2.0 * cydaw::base::MathConstants<double>::pi * frequency / rate;
-        const auto coefficient = 2.0 * std::cos(omega);
-        double previous {};
-        double before {};
-        for (auto index = first; index < last; ++index) {
-            const auto now = static_cast<double>(samples[index]) + coefficient * previous - before;
-            before = previous;
-            previous = now;
-        }
-        return std::sqrt(std::max(0.0, previous * previous + before * before - coefficient * previous * before))
-               / static_cast<double>(std::max<std::size_t>(1, last - first));
-    };
-    // C4 for two beats, G4 from the second beat on (120 BPM: half a second
-    // a beat): the two overlap for a second.
-    const auto render = [&](const int mode, const float glideSeconds) {
-        auto graph = track->synth.instrumentPlan();
-        graph.enabled = true;
-        graph.waveform = cydaw::engine::PolyOscillatorWaveform::sine;
-        graph.attackSeconds = 0.0001f;
-        graph.decaySeconds = 0.0001f;
-        graph.sustainLevel = 1.0f;
-        graph.releaseSeconds = 0.01f;
-        graph.oscillatorLevel = 0.2f;
-        graph.voiceMode = mode;
-        graph.glideSeconds = glideSeconds;
-        track->synth.setInstrumentGraph(graph);
-        track->synth.prepareToPlay(512, rate);
-        const auto clipId = controller.addMidiClip(trackId, "Line", 0.0, 8.0, false, 0xff4fd3ae);
-        (void) controller.addMidiNote(trackId, clipId, 60, 0.0, 3.0, 0.8f);
-        (void) controller.addMidiNote(trackId, clipId, 67, 1.0, 3.0, 0.8f);
-        std::vector<float> samples;
-        if (controller.startMidiClipPreview(trackId, clipId, 0)) {
-            cydaw::audio::SampleBuffer<float> block(2, 512);
-            for (int index = 0; index < 150; ++index) {
-                block.clear();
-                track->synth.getNextAudioBlock({ &block, 0, block.getNumSamples() });
-                samples.insert(samples.end(), block.getReadPointer(0), block.getReadPointer(0) + block.getNumSamples());
-            }
-            (void) controller.stopMidiClipPreview(trackId);
-        }
-        (void) controller.removeMidiClip(trackId, clipId);
-        track->synth.releaseResources();
-        return samples;
-    };
-    constexpr auto c4 = 261.626;
-    constexpr auto g4 = 391.995;
-    const auto poly = render(0, 0.0f);
-    const auto legato = render(2, 0.25f);
-    if (poly.size() < static_cast<std::size_t>(1.5 * rate) || legato.size() < static_cast<std::size_t>(1.5 * rate))
-        return cydaw::base::Result::fail("the clip did not play");
-    // Poly: a chord while they overlap.
-    const auto polyC = energyAt(poly, c4, 0.9, 1.4);
-    const auto polyG = energyAt(poly, g4, 0.9, 1.4);
-    if (polyC < 1.0e-3 || polyG < 1.0e-3)
-        return cydaw::base::Result::fail("poly: the two notes do not sound together");
-    // Legato: the first gave way, the second sounds alone…
-    const auto legatoC = energyAt(legato, c4, 0.9, 1.4);
-    const auto legatoG = energyAt(legato, g4, 0.9, 1.4);
-    if (legatoC > polyC * 0.05 || legatoG < polyG * 0.7)
-        return cydaw::base::Result::fail("legato: C4 " + cydaw::base::Text(legatoC / polyC, 3) + ", G4 " + cydaw::base::Text(legatoG / polyG, 3)
-                                  + " of poly while the notes overlap");
-    // …having slid up to it: not there yet at its start.
-    const auto sliding = energyAt(legato, g4, 0.5, 0.6);
-    const auto arrived = energyAt(legato, g4, 1.0, 1.1);
-    if (sliding > arrived * 0.5)
-        return cydaw::base::Result::fail("legato: no glide (G4 at the start " + cydaw::base::Text(sliding / arrived, 3) + " of later)");
-    return cydaw::base::Result::ok();
-}
-
-cydaw::base::Result AudioTrackController::selfTestPolySynthGraph()
-{
-    constexpr auto sampleRate = 48'000.0;
-    constexpr auto sampleCount = 4'800;
-    const auto render = [](const cydaw::engine::PolySynthGraphPlan& plan,
-                           const std::vector<int>& notes) {
-        cydaw::realtime::RtPublisher<cydaw::engine::PolySynthGraphPlan> graph;
-        graph.store(
-            std::make_shared<const cydaw::engine::PolySynthGraphPlan>(plan));
-        PlanSynthesiser synthesiser;
-        const VoiceModulationState unmodulated;
-        for (int voice = 0; voice < 16; ++voice)
-            synthesiser.addVoice(new GraphSynthVoice(graph, unmodulated));
-        synthesiser.addSound(new GraphSynthSound());
-        synthesiser.setCurrentPlaybackSampleRate(sampleRate);
-        cydaw::midi::EventBuffer midi;
-        for (const auto note : notes) {
-            midi.addEvent(cydaw::midi::Message::noteOn(1, note, 0.75f), 0);
-            midi.addEvent(cydaw::midi::Message::noteOff(1, note), sampleCount / 2);
-        }
-        cydaw::audio::SampleBuffer<float> output(2, sampleCount);
-        output.clear();
-        synthesiser.renderNextBlock(output, midi, 0, sampleCount);
-        return output;
-    };
-
-    cydaw::engine::PolySynthGraphPlan sinePlan;
-    sinePlan.enabled = true;
-    sinePlan.oscillatorLevel = 0.10f;
-    sinePlan.attackSeconds = 0.0001f;
-    sinePlan.decaySeconds = 0.0001f;
-    sinePlan.sustainLevel = 1.0f;
-    sinePlan.releaseSeconds = 0.03f;
-    sinePlan.filterCutoffHz = 20'000.0f;
-    auto squarePlan = sinePlan;
-    squarePlan.waveform = cydaw::engine::PolyOscillatorWaveform::square;
-
-    const auto sine = render(sinePlan, { 60 });
-    const auto square = render(squarePlan, { 60 });
-    const auto chord = render(squarePlan,
-                              { 48, 52, 55, 60, 64, 67, 72, 76 });
-    const auto sineRms = sine.getRMSLevel(0, 256, 1'800);
-    const auto chordRms = chord.getRMSLevel(0, 256, 1'800);
-    const auto releaseStart = square.getRMSLevel(0, sampleCount / 2, 240);
-    const auto releaseEnd = square.getRMSLevel(0, sampleCount - 480, 480);
-    double waveformDifference = 0.0;
-    for (int sample = 256; sample < 2'056; ++sample)
-        waveformDifference += std::abs(
-            static_cast<double>(sine.getSample(0, sample)
-                                - square.getSample(0, sample)));
-    waveformDifference /= 1'800.0;
-
-    if (sineRms <= 0.01f || chordRms <= sineRms
-        || waveformDifference <= 0.01
-        || releaseStart <= 0.0001f || releaseEnd >= releaseStart * 0.1f)
-        return cydaw::base::Result::fail(
-            "Poly synth graph did not render waveform, polyphony and ADSR release correctly.");
-
-    // Every mode the waveform enum offers has to make a sound here, not only
-    // in the graph editor's preview. This switch had four cases while the enum
-    // had six, so a wavetable or string instrument was silent in the DAW and
-    // nothing said so.
-    for (auto mode = 0; mode <= static_cast<int>(
-                            cydaw::engine::PolyOscillatorWaveform::string);
-         ++mode) {
-        auto plan = sinePlan;
-        plan.waveform = static_cast<cydaw::engine::PolyOscillatorWaveform>(
-            mode);
-        const auto rendered = render(plan, { 60 });
-        if (rendered.getRMSLevel(0, 480, 3'600) <= 0.001f)
-            return cydaw::base::Result::fail(
-                "Poly synth voice rendered silence for waveform "
-                + cydaw::base::Text(mode));
-    }
-
-    // Prisme's voicing: its voice limit, mono, legato (one voice however many
-    // keys are held), the pitch it slides from.
-    {
-        namespace prism = cydaw::engine::prism;
-        auto plan = sinePlan;
-        plan.waveform = cydaw::engine::PolyOscillatorWaveform::prism;
-        plan.prismValues = prism::defaultValues();
-        plan.prismTables = prism::resolveTables(plan.prismValues);
-        const auto voicesAfter = [&plan](const std::vector<int>& notes, const int mode, const int limit, const float glide,
-                                         double* pitch) {
-            auto voicing = plan;
-            voicing.prismValues[static_cast<std::size_t>(prism::voiceBase + prism::voiceMode)] = static_cast<float>(mode);
-            voicing.prismValues[static_cast<std::size_t>(prism::voiceBase + prism::voiceCount)] = static_cast<float>(limit);
-            voicing.prismValues[static_cast<std::size_t>(prism::voiceBase + prism::voiceGlide)] = glide;
-            cydaw::realtime::RtPublisher<cydaw::engine::PolySynthGraphPlan> graph;
-            graph.store(std::make_shared<const cydaw::engine::PolySynthGraphPlan>(voicing));
-            PlanSynthesiser synthesiser;
-            const VoiceModulationState unmodulated;
-            for (int voice = 0; voice < 16; ++voice)
-                synthesiser.addVoice(new GraphSynthVoice(graph, unmodulated, &synthesiser.context));
-            synthesiser.addSound(new GraphSynthSound());
-            synthesiser.voicing = [&graph] {
-                const auto current = graph.read();
-                return current != nullptr ? PlanSynthesiser::voicingOf(*current) : PlanSynthesiser::Voicing {};
-            };
-            synthesiser.setCurrentPlaybackSampleRate(sampleRate);
-            cydaw::midi::EventBuffer midi;
-            auto at = 0;
-            for (const auto note : notes) {
-                midi.addEvent(cydaw::midi::Message::noteOn(1, note, 0.8f), at);
-                at += 480;
-            }
-            cydaw::audio::SampleBuffer<float> output(2, sampleCount);
-            output.clear();
-            synthesiser.renderNextBlock(output, midi, 0, sampleCount);
-            auto active = 0;
-            for (int index = 0; index < synthesiser.getNumVoices(); ++index)
-                if (auto* voice = synthesiser.getVoice(index); voice->isVoiceActive()) {
-                    ++active;
-                    if (pitch != nullptr)
-                        *pitch = dynamic_cast<GraphSynthVoice*>(voice)->voicePitch();
-                }
-            return active;
-        };
-        if (voicesAfter({ 60, 64, 67, 72 }, 0, 16, 0.0f, nullptr) != 4)
-            return cydaw::base::Result::fail("Prisme in poly did not play four held notes");
-        if (const auto limited = voicesAfter({ 60, 64, 67, 72 }, 0, 2, 0.0f, nullptr); limited != 2)
-            return cydaw::base::Result::fail("Prisme's voice limit did not hold (" + cydaw::base::Text(limited) + " voices)");
-        if (voicesAfter({ 60, 64, 67 }, 1, 16, 0.0f, nullptr) != 1)
-            return cydaw::base::Result::fail("Prisme in mono played more than one voice");
-        auto pitch = 0.0;
-        if (voicesAfter({ 48, 60 }, 2, 16, 1.0f, &pitch) != 1 || !(pitch > 48.0 && pitch < 60.0))
-            return cydaw::base::Result::fail("Prisme in legato did not slide on one voice (" + cydaw::base::Text(pitch) + ")");
-    }
-    return cydaw::base::Result::ok();
-}
-
 struct AudioTrackController::PlaybackTrack final {
-    struct ClipAudioEditState {
-        AudioClip clip;
-    };
-
-    // A rebuild deferred by an arrangement batch, owed at its end.
+    // Rebuilds deferred by an arrangement batch, owed at its end.
     bool arrangementPlanPending {};
+    bool launcherPlansPending {};
+    // The files its clips and its scenes play, not found at the last rebuild.
+    std::vector<cydaw::base::File> missingArrangement;
+    std::vector<cydaw::base::File> missingLauncher;
 
-    PlaybackTrack(std::unique_ptr<cydaw::audio::AudioFormatReader> firstReader,
-                  std::unique_ptr<cydaw::audio::AudioFormatReader> secondReader,
-                  cydaw::base::File sourceFile,
-                  cydaw::audio::ReadAheadScheduler& readAheadThread,
-                  const int channels = 2)
-        : gainPanSource(transportSource), latencySource(gainPanSource), file(std::move(sourceFile)),
-          channelCount(cydaw::engine::clampTrackChannels(channels))
+    // `transportGate`: the session's; none: it plays on its own (a preview).
+    PlaybackTrack(cydaw::base::File sourceFile, cydaw::audio::ReadAheadScheduler& readAheadThread, ClipAudioSource::Opener open,
+                  const cydaw::audio::TransportGate* const transportGate, const int channels = 2)
+        : gainPanSource(transportSource), latencySource(gainPanSource), file(std::move(sourceFile)), readAhead(readAheadThread),
+          opener(std::move(open)), gate(transportGate)
     {
-        gainPanSource.setChannelCount(channelCount);
-        latencySource.setChannelCount(channelCount);
-        clipSource = std::make_unique<ClipAudioSource>(
-            std::move(firstReader), std::move(secondReader), readAheadThread, channelCount);
-        transportSource.setSource(clipSource.get(), 0, nullptr,
-                                  clipSource->sampleRate(), cydaw::engine::maximumTrackChannels);
+        transportSource.setGate(gate);
+        gainPanSource.setGate(gate);
+        // A stop or a jump cuts nothing short.
+        transportSource.setFadeFrames(128);
+        setChannels(channels);
     }
 
     ~PlaybackTrack()
@@ -6589,30 +6279,18 @@ struct AudioTrackController::PlaybackTrack final {
         transportSource.setSource(nullptr);
     }
 
-    void replaceSource(std::unique_ptr<cydaw::audio::AudioFormatReader> firstReader,
-                       std::unique_ptr<cydaw::audio::AudioFormatReader> secondReader,
-                       cydaw::base::File sourceFile,
-                       cydaw::audio::ReadAheadScheduler& readAheadThread)
+    // Its format, and a source of that width (its clips are to be given
+    // again). Out of the mixer.
+    void setChannels(const int channels)
     {
-        const auto wasPlaying = transportSource.isPlaying();
-        const auto position = transportSource.getCurrentPosition();
-        const auto clipStart = clipSource->clipStartSeconds();
-        const auto sourceOffset = clipSource->sourceOffsetSeconds();
-        const auto clipDuration = clipSource->clipDurationSeconds();
-        const auto shouldLoop = clipSource->isLooping();
-        transportSource.stop();
+        channelCount = cydaw::engine::clampTrackChannels(channels);
+        gainPanSource.setChannelCount(channelCount);
+        latencySource.setChannelCount(channelCount);
         transportSource.setSource(nullptr);
-        clipSource = std::make_unique<ClipAudioSource>(
-            std::move(firstReader), std::move(secondReader), readAheadThread, channelCount);
-        clipSource->setLooping(shouldLoop);
-        clipSource->setClipRange(clipStart, sourceOffset, clipDuration);
-        transportSource.setSource(clipSource.get(), 0, nullptr,
-                                  clipSource->sampleRate(), cydaw::engine::maximumTrackChannels);
-        transportSource.setPosition(cydaw::base::limit(
-            0.0, clipSource->arrangementLengthSeconds(), position));
-        if (wasPlaying)
-            transportSource.start();
-        file = std::move(sourceFile);
+        clipSource = std::make_unique<ClipAudioSource>(readAhead, opener, channelCount);
+        clipSource->setGate(gate);
+        // The source lays its clips out at the output's own rate.
+        transportSource.setSource(clipSource.get(), 0, nullptr, 0.0, cydaw::engine::maximumTrackChannels);
     }
 
     cydaw::audio::AudioTransportSource transportSource;
@@ -6620,6 +6298,9 @@ struct AudioTrackController::PlaybackTrack final {
     LatencyCompensatingAudioSource latencySource;
     std::unique_ptr<ClipAudioSource> clipSource;
     cydaw::base::File file;
+    cydaw::audio::ReadAheadScheduler& readAhead;
+    ClipAudioSource::Opener opener;
+    const cydaw::audio::TransportGate* gate {};
     // Its format: 1 mono to 8 (7.1).
     int channelCount { 2 };
     cydaw::engine::NativeDspGraph nativeDspGraph;
@@ -6641,10 +6322,6 @@ struct AudioTrackController::PlaybackTrack final {
     std::uint64_t nextPluginAutomationId { 1 };
     std::vector<AudioClip> audioClips;
     std::vector<LauncherClip> launcherClips;
-    std::vector<cydaw::base::File> audioEditUndoSources;
-    std::vector<cydaw::base::File> audioEditRedoSources;
-    std::vector<ClipAudioEditState> clipAudioEditUndoStates;
-    std::vector<ClipAudioEditState> clipAudioEditRedoStates;
     std::vector<std::vector<AudioClip>> arrangementEditUndoStates;
     std::vector<std::vector<AudioClip>> arrangementEditRedoStates;
 };
@@ -6739,6 +6416,7 @@ AudioTrackController::AudioTrackController()
     auditionMixer_.addInputSource(&loopAudition_, false);
     virtualBusRouter_.setDirectOutputs(&mixerSource_);
     recorder_.setRouter(&virtualBusRouter_);
+    recorder_.setTimeline(&masterOutput_.block());
     sourcePlayer_.setSource(&virtualBusRouter_);
 }
 
@@ -6779,9 +6457,11 @@ cydaw::base::Text AudioTrackController::initialiseAudio(
         deviceManager_.closeAudioDevice();
         error = deviceManager_.initialise(0, 2, nullptr, true);
     }
+    // The last added is called first: what comes in, the mix, then the take
+    // (it is placed where the block that was just rendered lies).
+    deviceManager_.addAudioCallback(&recorder_);
     deviceManager_.addAudioCallback(&sourcePlayer_);
     deviceManager_.addAudioCallback(&virtualBusRouter_);
-    deviceManager_.addAudioCallback(&recorder_);
     deviceManager_.addMidiInputDeviceCallback({}, &gatedMidiInput_);
     return error;
 }
@@ -6790,19 +6470,15 @@ cydaw::base::Result AudioTrackController::addAudioTrack(
     const cydaw::base::File& file, std::size_t* const newTrackIndex,
     const double initialClipStartSeconds)
 {
-    auto firstReader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-        formatManager_.createReaderFor(file));
-    auto secondReader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-        formatManager_.createReaderFor(file));
-    if (firstReader == nullptr || secondReader == nullptr)
+    const auto facts = sourceFacts(file, ++sourcePass_);
+    if (!facts)
         return cydaw::base::Result::fail(tr("error.openAudio", "file", file.getFileName()));
 
     // A stereo track, unless the file has more channels (a quad or 5.1
     // recording keeps them); a mono file spreads on it.
-    const auto fileChannels = static_cast<int>(firstReader->numChannels);
     auto track = std::make_unique<PlaybackTrack>(
-        std::move(firstReader), std::move(secondReader), file, readAheadThread_,
-        fileChannels > 2 ? cydaw::engine::clampTrackChannels(fileChannels) : 2);
+        file, readAheadThread_, [this](const cydaw::base::File& source) { return openSource(source); }, &gate_,
+        facts->channels > 2 ? cydaw::engine::clampTrackChannels(facts->channels) : 2);
     track->inputBusId = virtualBusRouter_.defaultInputBusId();
     static constexpr std::array<std::uint32_t, 8> clipColours {
         0xffff9b2f, 0xff66b5ff, 0xffd67cf2, 0xff74c96b,
@@ -6811,10 +6487,9 @@ cydaw::base::Result AudioTrackController::addAudioTrack(
     track->audioClips.push_back({
         nextAudioClipId_++, file.getFileNameWithoutExtension(),
         std::max(0.0, initialClipStartSeconds), 0.0,
-        track->clipSource->sourceLengthSeconds(),
-        track->clipSource->sourceLengthSeconds(),
+        facts->seconds(), facts->seconds(),
         clipColours[tracks_.size() % clipColours.size()], file,
-        track->clipSource->sourceLengthSeconds() });
+        facts->seconds() });
     track->audioClips.back().playEndSeconds =
         track->audioClips.back().durationSeconds;
     track->audioClips.back().loopEndSeconds =
@@ -6823,12 +6498,12 @@ cydaw::base::Result AudioTrackController::addAudioTrack(
     const auto arrangementResult = rebuildArrangementPlan(*track);
     if (arrangementResult.failed())
         return arrangementResult;
-    track->clipSource->setLooping(looping_);
     track->clipSource->setArrangementPlaybackEnabled(
         arrangementPlaybackEnabled_.load(std::memory_order_acquire));
     mixerSource_.addInputSource(&track->latencySource, false);
     tracks_.push_back(std::move(track));
     refreshTransportRanges();
+    joinSession(*tracks_.back());
     if (!defaultNativeDspGraph_.nodes.empty()) {
         const auto graphResult = tracks_.back()->gainPanSource.setNativeDspGraph(
             defaultNativeDspGraph_);
@@ -6844,7 +6519,7 @@ cydaw::base::Result AudioTrackController::addAudioTrack(
 void AudioTrackController::setModeTrackSource(const std::size_t index, cydaw::audio::AudioSource* source)
 {
     if (auto* track = findTrack(index)) {
-        track->gainPanSource.setExternalTimeline(&modeEndPosition_);
+        track->gainPanSource.setExternalTimeline(&modeBlock_);
         track->gainPanSource.setExternalInput(source);
     }
 }
@@ -6862,19 +6537,17 @@ cydaw::base::Result AudioTrackController::addEmptyAudioTrack(
     std::size_t* const newTrackIndex)
 {
     auto track = std::make_unique<PlaybackTrack>(
-        std::make_unique<EmptyAudioFormatReader>(),
-        std::make_unique<EmptyAudioFormatReader>(), cydaw::base::File {},
-        readAheadThread_);
+        cydaw::base::File {}, readAheadThread_, [this](const cydaw::base::File& source) { return openSource(source); }, &gate_);
     track->inputBusId = virtualBusRouter_.defaultInputBusId();
     const auto arrangementResult = rebuildArrangementPlan(*track);
     if (arrangementResult.failed())
         return arrangementResult;
-    track->clipSource->setLooping(looping_);
     track->clipSource->setArrangementPlaybackEnabled(
         arrangementPlaybackEnabled_.load(std::memory_order_acquire));
     mixerSource_.addInputSource(&track->latencySource, false);
     tracks_.push_back(std::move(track));
     refreshTransportRanges();
+    joinSession(*tracks_.back());
     if (!defaultNativeDspGraph_.nodes.empty()) {
         const auto graphResult = tracks_.back()->gainPanSource.setNativeDspGraph(
             defaultNativeDspGraph_);
@@ -7069,9 +6742,7 @@ cydaw::base::Result AudioTrackController::startAudioClipPreview(
     stopSamplePreview();
     stopAudioClipPreview();
     auto preview = std::make_unique<PlaybackTrack>(
-        std::make_unique<EmptyAudioFormatReader>(),
-        std::make_unique<EmptyAudioFormatReader>(), cydaw::base::File {},
-        readAheadThread_);
+        cydaw::base::File {}, readAheadThread_, [this](const cydaw::base::File& source) { return openSource(source); }, nullptr);
     auto clip = *clipValue;
     normaliseAudioClipTimeline(clip);
     clip.startSeconds = 0.0;
@@ -7090,6 +6761,7 @@ cydaw::base::Result AudioTrackController::startAudioClipPreview(
         localStartSeconds));
     auditionMixer_.addInputSource(&preview->latencySource, false);
     clipPreviewTrack_ = std::move(preview);
+    await({ clipPreviewTrack_->clipSource->aboutToPlay(clipPreviewTrack_->transportSource.getCurrentPosition()) }, 100);
     clipPreviewTrack_->transportSource.start();
     return cydaw::base::Result::ok();
 }
@@ -7106,19 +6778,12 @@ cydaw::base::Result AudioTrackController::refreshAudioClipPreview(
     auto clip = *clipValue;
     normaliseAudioClipTimeline(clip);
     clip.startSeconds = 0.0;
-    const auto position = clipPreviewTrack_->transportSource
-                              .getCurrentPosition();
-    const auto wasPlaying = clipPreviewTrack_->transportSource.isPlaying();
-    if (wasPlaying)
-        clipPreviewTrack_->transportSource.stop();
     auto previous = clipPreviewTrack_->audioClips;
     clipPreviewTrack_->audioClips = { std::move(clip) };
     if (const auto result = rebuildArrangementPlan(*clipPreviewTrack_);
         result.failed()) {
         clipPreviewTrack_->audioClips = std::move(previous);
         (void) rebuildArrangementPlan(*clipPreviewTrack_);
-        if (wasPlaying)
-            clipPreviewTrack_->transportSource.start();
         return result;
     }
 
@@ -7127,10 +6792,10 @@ cydaw::base::Result AudioTrackController::refreshAudioClipPreview(
         bounds.playEndSeconds, bounds.loopStartSeconds,
         bounds.loopEndSeconds);
     clipPreviewTrack_->clipSource->setLooping(bounds.looping);
-    clipPreviewTrack_->transportSource.setPosition(cydaw::base::limit(
-        bounds.playStartSeconds, bounds.playEndSeconds, position));
-    if (wasPlaying)
-        clipPreviewTrack_->transportSource.start();
+    // Where it is, unless the edit left it out.
+    const auto position = clipPreviewTrack_->transportSource.getCurrentPosition();
+    if (const auto within = cydaw::base::limit(bounds.playStartSeconds, bounds.playEndSeconds, position); within != position)
+        clipPreviewTrack_->transportSource.setPosition(within);
     return cydaw::base::Result::ok();
 }
 
@@ -7156,12 +6821,133 @@ double AudioTrackController::audioClipPreviewPositionSeconds() const noexcept
                : 0.0;
 }
 
+std::unique_ptr<cydaw::audio::AudioFormatReader> AudioTrackController::openSource(const cydaw::base::File& file)
+{
+    if (!file.existsAsFile())
+        return {};
+    auto reader = std::unique_ptr<cydaw::audio::AudioFormatReader>(formatManager_.createReaderFor(file));
+    if (reader == nullptr || reader->sampleRate <= 0.0 || reader->lengthInSamples <= 0)
+        return {};
+    return reader;
+}
+
+std::optional<AudioTrackController::SourceFacts> AudioTrackController::sourceFacts(const cydaw::base::File& file, const std::uint64_t pass)
+{
+    if (file == cydaw::base::File {})
+        return {};
+    auto& known = knownSources_[file.getFullPathName()];
+    if (known.pass == pass)
+        return known.facts;
+    known.pass = pass;
+    if (!file.existsAsFile()) {
+        known.facts.reset();
+        return {};
+    }
+    const auto modified = static_cast<std::int64_t>(file.getLastModificationTime().toMilliseconds());
+    const auto size = static_cast<std::int64_t>(file.getSize());
+    if (known.facts && known.facts->modified == modified && known.facts->size == size)
+        return known.facts;
+    known.facts.reset();
+    if (const auto reader = openSource(file))
+        known.facts = SourceFacts { file, reader->lengthInSamples, reader->sampleRate,
+                                    static_cast<int>(reader->numChannels), modified, size };
+    return known.facts;
+}
+
+std::vector<cydaw::base::File> AudioTrackController::missingAudioFiles() const
+{
+    std::vector<cydaw::base::File> files;
+    const auto add = [&files](const cydaw::base::File& file) {
+        if (std::ranges::find(files, file) == files.end())
+            files.push_back(file);
+    };
+    for (const auto& track : tracks_) {
+        std::ranges::for_each(track->missingArrangement, add);
+        std::ranges::for_each(track->missingLauncher, add);
+    }
+    return files;
+}
+
+bool AudioTrackController::isAudioMissing(const cydaw::base::File& file) const
+{
+    return std::ranges::any_of(tracks_, [&file](const auto& track) {
+        return std::ranges::find(track->missingArrangement, file) != track->missingArrangement.end()
+               || std::ranges::find(track->missingLauncher, file) != track->missingLauncher.end();
+    });
+}
+
+std::size_t AudioTrackController::relinkAudio(const cydaw::base::File& from, const cydaw::base::File& to)
+{
+    if (from == to || from == cydaw::base::File {} || openSource(to) == nullptr)
+        return 0;
+    std::size_t changed {};
+    const auto relink = [&](cydaw::base::File& file, double* const length = nullptr) {
+        if (file != from)
+            return;
+        file = to;
+        if (length != nullptr)
+            *length = 0.0; // read again with the new file
+        ++changed;
+    };
+    const auto relinkClips = [&](std::vector<AudioClip>& clips) {
+        for (auto& clip : clips) {
+            relink(clip.sourceFile, &clip.sourceLengthSeconds);
+            for (auto& take : clip.takes)
+                relink(take.sourceFile, &take.sourceLengthSeconds);
+            for (auto& event : clip.events)
+                relink(event.sourceFile, &event.sourceLengthSeconds);
+            for (auto& version : clip.versions)
+                relink(version.file);
+        }
+    };
+    // The edit history first: an undo must not bring the lost path back.
+    for (auto* const states : { &arrangementSessionUndoStates_, &arrangementSessionRedoStates_ })
+        for (auto& state : *states)
+            for (auto& track : state.tracks)
+                relinkClips(track.clips);
+    for (auto& track : tracks_) {
+        for (auto* const states : { &track->arrangementEditUndoStates, &track->arrangementEditRedoStates })
+            for (auto& state : *states)
+                relinkClips(state);
+        const auto before = changed;
+        relink(track->file);
+        relinkClips(track->audioClips);
+        for (auto& clip : track->launcherClips) {
+            relink(clip.sourceFile);
+            for (auto& event : clip.events)
+                relink(event.sourceFile, &event.sourceLengthSeconds);
+        }
+        if (changed != before) {
+            (void) rebuildArrangementPlan(*track);
+            (void) rebuildLauncherPlans(*track);
+        }
+    }
+    return changed;
+}
+
+void AudioTrackController::retryMissingAudio()
+{
+    for (auto& track : tracks_) {
+        if (!track->missingArrangement.empty())
+            (void) rebuildArrangementPlan(*track);
+        if (!track->missingLauncher.empty())
+            (void) rebuildLauncherPlans(*track);
+    }
+}
+
 cydaw::base::Result AudioTrackController::rebuildArrangementPlan(PlaybackTrack& track)
 {
     if (arrangementBatchDepth_ > 0) {
         track.arrangementPlanPending = true;
         return cydaw::base::Result::ok();
     }
+    // Files gone since: their clips stay, silent (missingAudioFiles).
+    const auto pass = ++sourcePass_;
+    std::vector<cydaw::base::File> missing;
+    const auto noteMissing = [&missing](const cydaw::base::File& file) {
+        if (std::ranges::find(missing, file) == missing.end())
+            missing.push_back(file);
+    };
     std::vector<PreparedArrangementRegion> prepared;
     std::size_t renderClipCount {};
     for (const auto& clip : track.audioClips) {
@@ -7240,15 +7026,17 @@ cydaw::base::Result AudioTrackController::rebuildArrangementPlan(PlaybackTrack& 
         if (activeTake.sourceFile == cydaw::base::File {})
             activeTake.sourceFile = clip.sourceFile;
         clip.sourceFile = activeTake.sourceFile;
-        auto reader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-            formatManager_.createReaderFor(clip.sourceFile));
-        if (reader == nullptr || reader->sampleRate <= 0.0
-            || reader->lengthInSamples <= 0)
-            return cydaw::base::Result::fail(tr("error.openAudio", "file",
-                                         clip.sourceFile.getFileName()));
-        const auto sourceLength = static_cast<double>(reader->lengthInSamples)
-                                  / reader->sampleRate;
-        const auto minimumDuration = 1.0 / reader->sampleRate;
+        const auto facts = sourceFacts(clip.sourceFile, pass);
+        if (!facts)
+            noteMissing(clip.sourceFile);
+        // A missing file is taken to be as long as what the clip plays of it.
+        const auto sourceLength = facts
+                                      ? facts->seconds()
+                                      : std::max({ 0.001, clip.sourceLengthSeconds,
+                                                   std::max(0.0, clip.sourceOffsetSeconds)
+                                                       + (clip.sourceDurationSeconds > 0.0 ? clip.sourceDurationSeconds
+                                                                                           : clip.durationSeconds) });
+        const auto minimumDuration = 1.0 / (facts ? facts->rate : 48'000.0);
         clip.startSeconds = std::max(0.0, clip.startSeconds);
         clip.sourceOffsetSeconds = cydaw::base::limit(
             0.0, std::max(0.0, sourceLength - minimumDuration),
@@ -7301,7 +7089,6 @@ cydaw::base::Result AudioTrackController::rebuildArrangementPlan(PlaybackTrack& 
             previousTimeline = marker.timelineSeconds;
         }
         warpPoints.push_back({ sourceEnd, clip.durationSeconds });
-        reader.reset();
 
         // The passages it plays: its comp's (each from a take, meeting the
         // next with a short crossfade), or the active take throughout.
@@ -7363,24 +7150,31 @@ cydaw::base::Result AudioTrackController::rebuildArrangementPlan(PlaybackTrack& 
                 segment.fadeOutSeconds = to >= passage.to - 1.0e-9 ? passage.fadeOut : 0.0;
                 shiftAutomation(segment.automation, -from);
                 shiftLanes(segment.soundLanes, -from);
-                auto segmentReader = std::unique_ptr<cydaw::audio::AudioFormatReader>(formatManager_.createReaderFor(file));
-                if (segmentReader == nullptr)
-                    return cydaw::base::Result::fail(tr("error.openAudio", "file", file.getFileName()));
-                prepared.push_back({ std::move(segment), std::move(segmentReader) });
+                const auto read = sourceFacts(file, pass);
+                if (!read) {
+                    noteMissing(file);
+                    break;
+                }
+                prepared.push_back({ std::move(segment), *read });
             }
         }
     }
-    const auto result = track.clipSource->setArrangementRegions(
-        std::move(prepared));
-    if (result.wasOk())
-        refreshTransportRanges();
-    return result;
+    track.clipSource->setArrangement(std::move(prepared), track.transportSource.isPlaying());
+    track.missingArrangement = std::move(missing);
+    refreshTransportRanges();
+    return cydaw::base::Result::ok();
 }
 
 cydaw::base::Result AudioTrackController::rebuildLauncherPlans(PlaybackTrack& track)
 {
-    for (int sceneIndex = 0; sceneIndex < maximumLauncherScenes; ++sceneIndex)
-        track.clipSource->clearLauncherSceneSource(sceneIndex);
+    if (arrangementBatchDepth_ > 0) {
+        track.launcherPlansPending = true;
+        return cydaw::base::Result::ok();
+    }
+    const auto pass = ++sourcePass_;
+    std::vector<cydaw::base::File> missing;
+    std::vector<PreparedLauncherScene> scenes;
+    scenes.reserve(track.launcherClips.size());
     for (auto& clip : track.launcherClips) {
         if (clip.sourceFile == cydaw::base::File {})
             clip.sourceFile = track.file;
@@ -7394,13 +7188,12 @@ cydaw::base::Result AudioTrackController::rebuildLauncherPlans(PlaybackTrack& tr
                 clip.sourceFile, 0.0 });
         std::vector<PreparedArrangementRegion> prepared;
         for (const auto& event : events) {
-            auto reader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-                formatManager_.createReaderFor(event.sourceFile));
-            if (reader == nullptr || reader->sampleRate <= 0.0
-                || reader->lengthInSamples <= 0)
-                return cydaw::base::Result::fail(tr(
-                    "error.openAudio", "file",
-                    event.sourceFile.getFileName()));
+            const auto facts = sourceFacts(event.sourceFile, pass);
+            if (!facts) {
+                if (std::ranges::find(missing, event.sourceFile) == missing.end())
+                    missing.push_back(event.sourceFile);
+                continue;
+            }
             AudioClip render;
             render.id = event.id;
             render.name = event.name;
@@ -7423,8 +7216,7 @@ cydaw::base::Result AudioTrackController::rebuildLauncherPlans(PlaybackTrack& tr
             shiftAutomation(render.automation, -event.startSeconds);
             // Raw: never stretched, its points (if any) left aside.
             if (event.stretchMarkers.empty() || event.stretchMode == StretchMode::raw) {
-                prepared.push_back({ std::move(render),
-                                     std::move(reader) });
+                prepared.push_back({ std::move(render), *facts });
                 continue;
             }
             struct WarpPoint { double source; double timeline; };
@@ -7460,23 +7252,14 @@ cydaw::base::Result AudioTrackController::rebuildLauncherPlans(PlaybackTrack& tr
                 shiftAutomation(segment.automation,
                                 -points[index - 1].timeline);
                 shiftLanes(segment.soundLanes, -points[index - 1].timeline);
-                auto segmentReader = index == 1
-                                         ? std::move(reader)
-                                         : std::unique_ptr<
-                                               cydaw::audio::AudioFormatReader>(
-                                               formatManager_.createReaderFor(
-                                                   event.sourceFile));
-                prepared.push_back({ std::move(segment),
-                                     std::move(segmentReader) });
+                prepared.push_back({ std::move(segment), *facts });
             }
         }
-        const auto result = track.clipSource->setLauncherSceneRegions(
-            clip.sceneIndex, std::move(prepared), clip.durationSeconds,
-            clip.playStartSeconds, clip.playEndSeconds,
-            clip.loopStartSeconds, clip.loopEndSeconds, clip.looping);
-        if (result.failed())
-            return result;
+        scenes.push_back({ clip.sceneIndex, std::move(prepared), clip.durationSeconds, clip.playStartSeconds, clip.playEndSeconds,
+                           clip.loopStartSeconds, clip.loopEndSeconds, clip.looping });
     }
+    track.clipSource->setScenes(std::move(scenes), track.transportSource.isPlaying());
+    track.missingLauncher = std::move(missing);
     return cydaw::base::Result::ok();
 }
 
@@ -7508,6 +7291,7 @@ void AudioTrackController::recordArrangementEdit(
             ArrangementSessionState state;
             state.tracks.push_back({ trackIndex, previous });
             arrangementSessionUndoStates_.push_back(std::move(state));
+            ++arrangementEditSteps_;
             if (arrangementSessionUndoStates_.size() > maximumHistorySize)
                 arrangementSessionUndoStates_.erase(
                     arrangementSessionUndoStates_.begin());
@@ -7560,526 +7344,13 @@ bool AudioTrackController::restoreArrangementEditState(
     const std::vector<AudioClip>& state)
 {
     const auto previous = track.audioClips;
-    const auto wasPlaying = track.transportSource.isPlaying();
-    const auto currentPosition = track.transportSource.getCurrentPosition();
-    if (wasPlaying)
-        track.transportSource.stop();
     track.audioClips = state;
     if (rebuildArrangementPlan(track).failed()) {
         track.audioClips = previous;
         (void) rebuildArrangementPlan(track);
-        if (wasPlaying)
-            track.transportSource.start();
         return false;
     }
-    const auto trackLength = track.clipSource->arrangementLengthSeconds();
-    const auto sessionLength = transportLength();
-    track.transportSource.setPosition(
-        cydaw::base::limit(0.0, sessionLength, currentPosition));
-    if (wasPlaying && currentPosition < sessionLength)
-        track.transportSource.start();
-    for (auto& point : track.automation)
-        point.timeSeconds = std::min(point.timeSeconds, trackLength);
-    for (auto& lane : track.pluginAutomation)
-        for (auto& point : lane.points)
-            point.timeSeconds = std::min(point.timeSeconds, trackLength);
-    publishTrackAutomation(track);
-    publishTrackPluginAutomation(track);
     return true;
-}
-
-cydaw::base::Result AudioTrackController::selfTestDoubleDeckLauncher(
-    const cydaw::base::File& sourceFile,
-    const cydaw::base::File& alternateSourceFile)
-{
-    cydaw::audio::AudioFormatManager formats;
-    cydaw::integration::registerCyAudioCoreReaders(formats);
-    auto firstReader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-        formats.createReaderFor(sourceFile));
-    auto secondReader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-        formats.createReaderFor(sourceFile));
-    auto expectedReader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-        formats.createReaderFor(sourceFile));
-    const auto alternate = alternateSourceFile.existsAsFile()
-                               ? alternateSourceFile
-                               : sourceFile;
-    auto launcherReader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-        formats.createReaderFor(alternate));
-    auto launcherExpected = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-        formats.createReaderFor(alternate));
-    if (firstReader == nullptr || secondReader == nullptr || expectedReader == nullptr
-        || launcherReader == nullptr || launcherExpected == nullptr
-        || firstReader->sampleRate <= 0.0 || firstReader->lengthInSamples <= 0)
-        return cydaw::base::Result::fail("Cannot open double-deck self-test audio");
-
-    const auto sampleRate = firstReader->sampleRate;
-    const auto firstOffsetSamples = cydaw::base::limit<std::int64_t>(
-        0, firstReader->lengthInSamples - 1,
-        static_cast<std::int64_t>(std::llround(sampleRate * 0.101)));
-    const auto secondOffsetSamples = cydaw::base::limit<std::int64_t>(
-        0, firstReader->lengthInSamples - 1,
-        static_cast<std::int64_t>(std::llround(sampleRate * 0.207)));
-    constexpr int blockSize = 64;
-    cydaw::audio::ReadAheadScheduler readAheadThread("CyDAW double-deck self-test");
-    readAheadThread.startThread(cydaw::base::Thread::Priority::normal);
-    auto result = cydaw::base::Result::ok();
-    {
-        ClipAudioSource source(std::move(firstReader), std::move(secondReader),
-                               readAheadThread);
-        source.prepareToPlay(blockSize, sampleRate);
-        source.scheduleLauncherClip(
-            3, static_cast<double>(firstOffsetSamples) / sampleRate,
-            0.05, true, 16.0 / sampleRate);
-        for (int attempt = 0;
-             attempt < 500 && !source.pendingDeckHasReadAhead(); ++attempt)
-            cydaw::base::Thread::sleep(2);
-        if (!source.pendingDeckHasReadAhead()) {
-            result = cydaw::base::Result::fail("Standby deck did not prefetch");
-        } else {
-            cydaw::audio::SampleBuffer<float> rendered(2, blockSize);
-            source.getNextAudioBlock({ &rendered, 0, blockSize });
-            cydaw::audio::SampleBuffer<float> expected(2, 2);
-            expected.clear();
-            (void) expectedReader->read(&expected, 0, 1, 5,
-                                        true, true);
-            (void) expectedReader->read(&expected, 1, 1, firstOffsetSamples,
-                                        true, true);
-            if (source.activeLauncherScene() != 3
-                || std::abs(rendered.getSample(0, 5) - expected.getSample(0, 0))
-                       > 0.000001f
-                || std::abs(rendered.getSample(0, 16) - expected.getSample(0, 1))
-                       > 0.000001f) {
-                result = cydaw::base::Result::fail(
-                    "First deck did not activate at the requested sample");
-            } else {
-                source.scheduleLauncherClip(
-                    5, static_cast<double>(secondOffsetSamples) / sampleRate,
-                    0.05, true, 0.0);
-                for (int attempt = 0;
-                     attempt < 500 && !source.pendingDeckHasReadAhead(); ++attempt)
-                    cydaw::base::Thread::sleep(2);
-                rendered.clear();
-                source.getNextAudioBlock({ &rendered, 0, blockSize });
-                expected.clear();
-                (void) expectedReader->read(&expected, 0, 1,
-                                            secondOffsetSamples, true, true);
-                if (source.activeLauncherScene() != 5
-                    || std::abs(rendered.getSample(0, 0)
-                                - expected.getSample(0, 0)) > 0.000001f)
-                    result = cydaw::base::Result::fail(
-                        "Second deck did not replace the active deck exactly");
-            }
-        }
-        if (result.wasOk()) {
-            const auto alternateOffset = 0.113;
-            const auto alternateOffsetSamples = cydaw::base::limit<std::int64_t>(
-                0, launcherExpected->lengthInSamples - 1,
-                static_cast<std::int64_t>(std::llround(
-                    launcherExpected->sampleRate * alternateOffset)));
-            const auto planResult = source.setLauncherSceneSource(
-                7, std::move(launcherReader), alternateOffset, 0.05, true);
-            source.scheduleLauncherClip(7, 0.0, 0.05, true, 0.0);
-            for (int attempt = 0;
-                 attempt < 500 && !source.pendingDeckHasReadAhead(); ++attempt)
-                cydaw::base::Thread::sleep(2);
-            cydaw::audio::SampleBuffer<float> rendered(2, blockSize);
-            rendered.clear();
-            source.getNextAudioBlock({ &rendered, 0, blockSize });
-            cydaw::audio::SampleBuffer<float> expected(2, 1);
-            expected.clear();
-            (void) launcherExpected->read(
-                &expected, 0, 1, alternateOffsetSamples, true, true);
-            if (planResult.failed()
-                || source.activeLauncherScene() != 7
-                || std::abs(rendered.getSample(0, 0)
-                            - expected.getSample(0, 0)) > 0.001f)
-                result = cydaw::base::Result::fail(
-                    "An independent launcher source did not prefetch or render: "
-                    + planResult.getErrorMessage()
-                    + " scene=" + cydaw::base::Text(source.activeLauncherScene())
-                    + " rendered=" + cydaw::base::Text(
-                          rendered.getSample(0, 0), 6)
-                    + " expected=" + cydaw::base::Text(
-                          expected.getSample(0, 0), 6));
-        }
-        source.releaseResources();
-    }
-    readAheadThread.stopThread(3'000);
-    return result;
-}
-
-cydaw::base::Result AudioTrackController::selfTestLauncherTimeline(
-    const cydaw::base::File& eventSourceFile)
-{
-    cydaw::audio::AudioFormatManager formats;
-    cydaw::integration::registerCyAudioCoreReaders(formats);
-    auto eventReader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-        formats.createReaderFor(eventSourceFile));
-    auto expectedReader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-        formats.createReaderFor(eventSourceFile));
-    if (eventReader == nullptr || expectedReader == nullptr
-        || eventReader->sampleRate <= 0.0
-        || eventReader->lengthInSamples <= 0)
-        return cydaw::base::Result::fail(
-            "Cannot open launcher timeline self-test audio");
-
-    constexpr int blockSize = 64;
-    constexpr double timelineDuration = 0.25;
-    cydaw::audio::ReadAheadScheduler readAheadThread(
-        "CyDAW launcher timeline self-test");
-    readAheadThread.startThread(cydaw::base::Thread::Priority::normal);
-    auto result = cydaw::base::Result::ok();
-    {
-        ClipAudioSource source(
-            std::make_unique<EmptyAudioFormatReader>(),
-            std::make_unique<EmptyAudioFormatReader>(), readAheadThread);
-        AudioClip event;
-        event.id = 1;
-        event.name = "Timeline event";
-        event.startSeconds = 0.0;
-        event.sourceOffsetSeconds = 0.0;
-        event.durationSeconds = 0.05;
-        event.sourceDurationSeconds = 0.05;
-        event.fadeInSeconds = 0.01;
-        event.fadeOutSeconds = 0.01;
-        event.colour = 0xff4fd3ae;
-        std::vector<PreparedArrangementRegion> regions;
-        regions.push_back({ std::move(event), std::move(eventReader) });
-        source.prepareToPlay(blockSize, 48'000.0);
-        result = source.setLauncherSceneRegions(
-            6, std::move(regions), timelineDuration, 0.0,
-            timelineDuration, 0.0, timelineDuration, false);
-        for (int attempt = 0;
-             result.wasOk() && attempt < 500
-             && !source.pendingDeckHasReadAhead(); ++attempt) {
-            source.scheduleLauncherClip(6, 0.0, 0.05, false, 0.0);
-            cydaw::base::Thread::sleep(2);
-        }
-        if (result.wasOk()) {
-            source.scheduleLauncherClip(6, 0.0, 0.05, false, 0.0);
-            for (int attempt = 0;
-                 attempt < 500 && !source.pendingDeckHasReadAhead(); ++attempt)
-                cydaw::base::Thread::sleep(2);
-            const auto eventSamples = static_cast<int>(std::llround(
-                event.durationSeconds * source.sampleRate()));
-            cydaw::audio::SampleBuffer<float> rendered(2, eventSamples);
-            rendered.clear();
-            for (int offset = 0; offset < eventSamples;
-                 offset += blockSize) {
-                source.getNextAudioBlock({
-                    &rendered, offset,
-                    std::min(blockSize, eventSamples - offset) });
-            }
-            const auto expectedLength = static_cast<std::int64_t>(
-                std::llround(timelineDuration * source.sampleRate()));
-            if (source.activeLauncherScene() != 6
-                || source.getTotalLength() < expectedLength - 1)
-                result = cydaw::base::Result::fail(
-                    "An empty audio track truncated its launcher timeline");
-            if (result.wasOk()) {
-                cydaw::audio::SampleBuffer<float> expected(2, eventSamples);
-                expected.clear();
-                (void) expectedReader->read(
-                    &expected, 0, eventSamples, 0, true, true);
-                const auto fadeSamples = std::max(
-                    2, static_cast<int>(std::llround(
-                           event.fadeInSeconds * source.sampleRate())));
-                const auto early = std::min(32, eventSamples - 1);
-                const auto late = std::max(0, eventSamples - 33);
-                const auto earlyGain = static_cast<float>(early)
-                                       / static_cast<float>(fadeSamples - 1);
-                const auto lateGain = static_cast<float>(
-                    eventSamples - 1 - late)
-                                      / static_cast<float>(fadeSamples - 1);
-                if (std::abs(rendered.getSample(0, early)
-                             - expected.getSample(0, early) * earlyGain)
-                            > 0.002f
-                    || std::abs(rendered.getSample(0, late)
-                                - expected.getSample(0, late) * lateGain)
-                           > 0.002f)
-                    result = cydaw::base::Result::fail(
-                        "Launcher timeline ignored its audio event fades");
-            }
-        }
-        source.releaseResources();
-    }
-    readAheadThread.stopThread(3'000);
-    return result;
-}
-
-cydaw::base::Result AudioTrackController::selfTestMulticlipArrangement(
-    const cydaw::base::File& sourceFile,
-    const cydaw::base::File& alternateSourceFile)
-{
-    cydaw::audio::AudioFormatManager formats;
-    cydaw::integration::registerCyAudioCoreReaders(formats);
-    auto launcherReaderA = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-        formats.createReaderFor(sourceFile));
-    auto launcherReaderB = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-        formats.createReaderFor(sourceFile));
-    auto expectedReader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-        formats.createReaderFor(sourceFile));
-    if (launcherReaderA == nullptr || launcherReaderB == nullptr
-        || expectedReader == nullptr || expectedReader->sampleRate <= 0.0)
-        return cydaw::base::Result::fail("Cannot open multiclip self-test audio");
-
-    constexpr int blockSize = 64;
-    const auto sampleRate = expectedReader->sampleRate;
-    cydaw::audio::ReadAheadScheduler readAheadThread("CyDAW multiclip self-test");
-    readAheadThread.startThread(cydaw::base::Thread::Priority::normal);
-    auto result = cydaw::base::Result::ok();
-    {
-        ClipAudioSource source(std::move(launcherReaderA),
-                               std::move(launcherReaderB), readAheadThread);
-        std::vector<PreparedArrangementRegion> regions;
-        const auto addRegion = [&](const std::uint64_t id,
-                                   const double start,
-                                   const double offset,
-                                   const double duration) {
-            regions.push_back({
-                { id, "Region " + cydaw::base::Text(static_cast<int>(id)),
-                  start, offset, duration, duration, 0xffff9b2f },
-                std::unique_ptr<cydaw::audio::AudioFormatReader>(
-                    formats.createReaderFor(sourceFile)) });
-        };
-        addRegion(1, 0.0, 0.10, 0.05);
-        addRegion(2, 0.08, 0.20, 0.05);
-        addRegion(3, 0.10, 0.30, 0.02);
-        source.prepareToPlay(blockSize, sampleRate);
-        result = source.setArrangementRegions(std::move(regions));
-        for (int attempt = 0;
-             result.wasOk() && attempt < 500
-             && !source.arrangementHasReadAhead(); ++attempt)
-            cydaw::base::Thread::sleep(2);
-        if (result.wasOk() && !source.arrangementHasReadAhead())
-            result = cydaw::base::Result::fail(
-                "Arrangement regions did not prefetch");
-
-        constexpr int renderedSamples = 7'000;
-        cydaw::audio::SampleBuffer<float> rendered(2, renderedSamples);
-        rendered.clear();
-        if (result.wasOk()) {
-            source.setNextReadPosition(0);
-            for (int offset = 0; offset < renderedSamples; offset += blockSize) {
-                const auto count = std::min(blockSize, renderedSamples - offset);
-                source.getNextAudioBlock({ &rendered, offset, count });
-            }
-
-            const auto readExpected = [&](const std::int64_t sample) {
-                cydaw::audio::SampleBuffer<float> value(2, 1);
-                value.clear();
-                (void) expectedReader->read(&value, 0, 1, sample,
-                                            true, true);
-                return value.getSample(0, 0);
-            };
-            const auto sampleAt = [sampleRate](const double seconds) {
-                return static_cast<int>(std::llround(seconds * sampleRate));
-            };
-            const auto firstPosition = sampleAt(0.005);
-            const auto gapPosition = sampleAt(0.060);
-            const auto secondPosition = sampleAt(0.085);
-            const auto overlapPosition = sampleAt(0.105);
-            const auto firstExpected = readExpected(sampleAt(0.105));
-            const auto secondExpected = readExpected(sampleAt(0.205));
-            const auto overlapExpected = readExpected(sampleAt(0.225))
-                                         + readExpected(sampleAt(0.305));
-            if (std::abs(rendered.getSample(0, firstPosition) - firstExpected)
-                    > 0.00001f
-                || std::abs(rendered.getSample(0, gapPosition)) > 0.00001f
-                || std::abs(rendered.getSample(0, secondPosition)
-                            - secondExpected) > 0.00001f
-                || std::abs(rendered.getSample(0, overlapPosition)
-                            - overlapExpected) > 0.00002f
-                || std::abs(source.arrangementLengthSeconds() - 0.13)
-                       > 1.0 / sampleRate) {
-                result = cydaw::base::Result::fail(
-                    "Multiclip regions, gaps or overlaps rendered incorrectly");
-            }
-        }
-
-        if (result.wasOk()) {
-            if (!source.moveArrangementRegion(2, 0.06)
-                || std::abs(source.arrangementLengthSeconds() - 0.12)
-                       > 1.0 / sampleRate)
-                result = cydaw::base::Result::fail(
-                    "Moving a region did not update the arrangement atomically");
-        }
-
-        if (result.wasOk()) {
-            constexpr double fadeDuration = 0.005;
-            constexpr double regionDuration = 0.020;
-            constexpr double sourceOffset = 0.100;
-            std::vector<PreparedArrangementRegion> fadedRegions;
-            fadedRegions.push_back({
-                { 4, "Faded region", 0.0, sourceOffset, regionDuration,
-                  regionDuration, 0xffff9b2f, sourceFile, 0.0,
-                  fadeDuration, fadeDuration },
-                std::unique_ptr<cydaw::audio::AudioFormatReader>(
-                    formats.createReaderFor(sourceFile)) });
-            result = source.setArrangementRegions(std::move(fadedRegions));
-            for (int attempt = 0;
-                 result.wasOk() && attempt < 500
-                 && !source.arrangementHasReadAhead(); ++attempt)
-                cydaw::base::Thread::sleep(2);
-            const auto durationSamples = static_cast<int>(std::llround(
-                regionDuration * sampleRate));
-            const auto fadeSamples = static_cast<int>(std::llround(
-                fadeDuration * sampleRate));
-            cydaw::audio::SampleBuffer<float> faded(2, durationSamples);
-            faded.clear();
-            if (result.wasOk()) {
-                source.setNextReadPosition(0);
-                for (int offset = 0; offset < durationSamples;
-                     offset += blockSize) {
-                    const auto count = std::min(blockSize,
-                                                durationSamples - offset);
-                    source.getNextAudioBlock({ &faded, offset, count });
-                }
-                const auto sourceStart = static_cast<std::int64_t>(
-                    std::llround(sourceOffset * sampleRate));
-                cydaw::audio::SampleBuffer<float> expected(2, durationSamples);
-                expected.clear();
-                (void) expectedReader->read(&expected, 0, durationSamples,
-                                            sourceStart, true, true);
-                const auto fadeMid = fadeSamples / 2;
-                const auto fadeGain = static_cast<float>(fadeMid)
-                                      / static_cast<float>(fadeSamples - 1);
-                if (std::abs(faded.getSample(0, 0)) > 0.000001f
-                    || std::abs(faded.getSample(0, fadeMid)
-                                - expected.getSample(0, fadeMid) * fadeGain)
-                           > 0.00002f
-                    || std::abs(faded.getSample(0, fadeSamples)
-                                - expected.getSample(0, fadeSamples))
-                           > 0.00002f
-                    || std::abs(faded.getSample(0, durationSamples - 1))
-                           > 0.000001f)
-                    result = cydaw::base::Result::fail(
-                        "Arrangement region fades were not sample-accurate");
-            }
-        }
-
-        if (result.wasOk()) {
-            constexpr double regionOffset = 0.100;
-            constexpr double regionDuration = 0.050;
-            constexpr double loopStart = 0.010;
-            constexpr double loopEnd = 0.030;
-            std::vector<PreparedArrangementRegion> loopRegions;
-            loopRegions.push_back({
-                { 5, "Loop region", 0.0, regionOffset, regionDuration,
-                  regionDuration, 0xffff9b2f, sourceFile, 0.0 },
-                std::unique_ptr<cydaw::audio::AudioFormatReader>(
-                    formats.createReaderFor(sourceFile)) });
-            result = source.setArrangementRegions(std::move(loopRegions));
-            source.setTransportRange(0.080, loopStart, loopEnd);
-            source.setLooping(true);
-            for (int attempt = 0;
-                 result.wasOk() && attempt < 500
-                 && !source.arrangementHasReadAhead(); ++attempt)
-                cydaw::base::Thread::sleep(2);
-            constexpr int loopRenderSamples = 6;
-            cydaw::audio::SampleBuffer<float> looped(2, loopRenderSamples);
-            looped.clear();
-            const auto loopStartSample = static_cast<std::int64_t>(
-                std::llround(loopStart * sampleRate));
-            const auto loopEndSample = static_cast<std::int64_t>(
-                std::llround(loopEnd * sampleRate));
-            if (result.wasOk()) {
-                source.setNextReadPosition(loopEndSample - 2);
-                source.getNextAudioBlock(
-                    { &looped, 0, loopRenderSamples });
-                for (int sample = 0; sample < loopRenderSamples; ++sample) {
-                    const auto timelineSample = sample < 2
-                                                    ? loopEndSample - 2 + sample
-                                                    : loopStartSample + sample - 2;
-                    cydaw::audio::SampleBuffer<float> expected(2, 1);
-                    expected.clear();
-                    const auto sourceSample = static_cast<std::int64_t>(
-                        std::llround(regionOffset * sampleRate))
-                                              + timelineSample;
-                    (void) expectedReader->read(&expected, 0, 1,
-                                                sourceSample, true, true);
-                    if (std::abs(looped.getSample(0, sample)
-                                 - expected.getSample(0, 0)) > 0.00001f) {
-                        result = cydaw::base::Result::fail(
-                            "Arrangement loop range did not wrap sample-accurately");
-                        break;
-                    }
-                }
-                if (result.wasOk()
-                    && source.getNextReadPosition()
-                           != loopStartSample + loopRenderSamples - 2)
-                    result = cydaw::base::Result::fail(
-                        "Arrangement loop range published the wrong playhead position");
-            }
-            source.setLooping(false);
-            source.setTransportRange(0.080, 0.0, 0.080);
-        }
-
-        if (result.wasOk() && alternateSourceFile.existsAsFile()) {
-            auto alternateExpected = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-                formats.createReaderFor(alternateSourceFile));
-            auto alternateReader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-                formats.createReaderFor(alternateSourceFile));
-            if (alternateExpected == nullptr || alternateReader == nullptr
-                || alternateExpected->sampleRate <= 0.0) {
-                result = cydaw::base::Result::fail(
-                    "Cannot open alternate multiclip source");
-            } else {
-                const auto alternateRate = alternateExpected->sampleRate;
-                std::vector<PreparedArrangementRegion> alternateRegions;
-                alternateRegions.push_back({
-                    { 10, "Alternate rate", 0.0, 0.0, 0.05, 0.05,
-                      0xff53d0c2, alternateSourceFile, 0.0 },
-                    std::move(alternateReader) });
-                result = source.setArrangementRegions(
-                    std::move(alternateRegions));
-                for (int attempt = 0;
-                     result.wasOk() && attempt < 500
-                     && !source.arrangementHasReadAhead(); ++attempt)
-                    cydaw::base::Thread::sleep(2);
-                cydaw::audio::SampleBuffer<float> converted(2, blockSize);
-                converted.clear();
-                if (result.wasOk()) {
-                    source.setNextReadPosition(0);
-                    source.getNextAudioBlock(
-                        { &converted, 0, converted.getNumSamples() });
-                    cydaw::audio::SampleBuffer<float> expected(2, blockSize + 4);
-                    expected.clear();
-                    (void) alternateExpected->read(
-                        &expected, 0, expected.getNumSamples(), 0, true, true);
-                    const auto ratio = alternateRate / sampleRate;
-                    // The region is read through a windowed sinc
-                    // (TimeStretch.h): away from the file's first samples
-                    // (where the sinc sees the silence before them), a
-                    // 440 Hz tone is where a straight line between its
-                    // samples says, to its curvature.
-                    for (const auto outputSample : { 30, 41, 52, 63 }) {
-                        const auto sourcePosition = outputSample * ratio;
-                        const auto sourceIndex = static_cast<int>(
-                            std::floor(sourcePosition));
-                        const auto fraction = static_cast<float>(
-                            sourcePosition - sourceIndex);
-                        const auto expectedValue = expected.getSample(
-                                                       0, sourceIndex)
-                                                   + (expected.getSample(
-                                                          0, sourceIndex + 1)
-                                                      - expected.getSample(
-                                                          0, sourceIndex))
-                                                         * fraction;
-                        if (std::abs(converted.getSample(0, outputSample)
-                                     - expectedValue) > 0.001f) {
-                            result = cydaw::base::Result::fail(
-                                "Alternate sample-rate region was not resampled correctly");
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        source.releaseResources();
-    }
-    readAheadThread.stopThread(3'000);
-    return result;
 }
 
 void AudioTrackController::clearTracks()
@@ -8120,7 +7391,43 @@ bool AudioTrackController::setMidiClipStartBeats(const std::uint64_t trackId,
     if (clip == nullptr)
         return false;
     clip->startBeats = std::max(0.0, startBeats);
-    clearMidiEditHistory();
+    publishMidiSequence(*track);
+    return true;
+}
+
+bool AudioTrackController::setArrangementMidiClips(const std::uint64_t trackId, std::vector<MidiClip> clips,
+                                                   std::vector<std::uint64_t>* const ids)
+{
+    auto* track = findMidiTrack(trackId);
+    if (track == nullptr || (midiRecordingActive_.load(std::memory_order_acquire) && midiRecordingTrackId_ == trackId))
+        return false;
+    std::vector<MidiClip> next;
+    next.reserve(track->clips.size() + clips.size());
+    for (auto& clip : track->clips)
+        if (clip.launcherScene >= 0)
+            next.push_back(clip);
+    if (ids != nullptr)
+        ids->clear();
+    for (auto& clip : clips) {
+        clip.launcherScene = -1;
+        if (clip.id == 0)
+            clip.id = nextMidiClipId_++;
+        nextMidiClipId_ = std::max(nextMidiClipId_, clip.id + 1);
+        for (auto& note : clip.notes) {
+            if (note.id == 0)
+                note.id = nextMidiNoteId_++;
+            nextMidiNoteId_ = std::max(nextMidiNoteId_, note.id + 1);
+        }
+        for (auto& point : clip.automation) {
+            if (point.id == 0)
+                point.id = nextClipAutomationPointId_++;
+            nextClipAutomationPointId_ = std::max(nextClipAutomationPointId_, point.id + 1);
+        }
+        if (ids != nullptr)
+            ids->push_back(clip.id);
+        next.push_back(std::move(clip));
+    }
+    track->clips = std::move(next);
     publishMidiSequence(*track);
     return true;
 }
@@ -8179,10 +7486,13 @@ AudioTrackController::TrackInfo AudioTrackController::trackInfo(const std::size_
     result.solo = track->solo;
     result.armed = track->armed;
     result.inputBusId = track->inputBusId;
-    result.clipStartSeconds = track->clipSource->clipStartSeconds();
-    result.sourceOffsetSeconds = track->clipSource->sourceOffsetSeconds();
-    result.clipDurationSeconds = track->clipSource->clipDurationSeconds();
-    result.sourceLengthSeconds = track->clipSource->sourceLengthSeconds();
+    if (!track->audioClips.empty()) {
+        const auto& clip = track->audioClips.front();
+        result.clipStartSeconds = clip.startSeconds;
+        result.sourceOffsetSeconds = clip.sourceOffsetSeconds;
+        result.clipDurationSeconds = clip.durationSeconds;
+        result.sourceLengthSeconds = clip.sourceLengthSeconds;
+    }
     result.driveDb = track->driveDb;
     result.filterCutoffHz = track->filterCutoffHz;
     result.latencyCompensationSamples = track->latencySource.delaySamples();
@@ -8191,7 +7501,8 @@ AudioTrackController::TrackInfo AudioTrackController::trackInfo(const std::size_
     for (std::size_t pluginIndex = 0; pluginIndex < track->gainPanSource.pluginCount(); ++pluginIndex)
         if (const auto* host = track->gainPanSource.pluginHost(pluginIndex))
             result.plugins.push_back({ host->pluginFile(), host->pluginName(), host->isRunning(),
-                                       host->missedBlockCount(), host->latencySamples(), host->sleepInfo() });
+                                       host->missedBlockCount(), host->latencySamples(), host->sleepInfo(),
+                                       host->offlineReason(), host->statusMessage(), host->stateMayBeStale() });
     return result;
 }
 
@@ -8225,6 +7536,11 @@ std::vector<AudioTrackController::MidiTrackSummary> AudioTrackController::midiTr
     return result;
 }
 
+std::uint64_t AudioTrackController::midiTrackIdAt(const std::size_t index) const noexcept
+{
+    return index < midiTracks_.size() ? midiTracks_[index]->id : 0;
+}
+
 const std::vector<AudioTrackController::MidiClip>* AudioTrackController::midiClipsView(const std::uint64_t trackId) const
 {
     for (const auto& track : midiTracks_)
@@ -8246,7 +7562,8 @@ AudioTrackController::trackPlugins(const std::size_t index) const
         if (const auto* host = track->gainPanSource.pluginHost(pluginIndex))
             plugins.push_back({ host->pluginFile(), host->pluginName(),
                                 host->isRunning(), host->missedBlockCount(),
-                                host->latencySamples(), host->sleepInfo() });
+                                host->latencySamples(), host->sleepInfo(),
+                                host->offlineReason(), host->statusMessage(), host->stateMayBeStale() });
     return plugins;
 }
 
@@ -8271,7 +7588,7 @@ bool AudioTrackController::updateVirtualBus(const VirtualAudioBus& bus)
 {
     if (!virtualBusRouter_.updateBus(bus))
         return false;
-    if (recorder_.hasSession()) {
+    if (recorder_.isRecording()) {
         const auto armed = armedAudioTrack();
         if (armed.has_value()
             && tracks_[*armed]->inputBusId == bus.id)
@@ -8288,7 +7605,7 @@ bool AudioTrackController::removeVirtualBus(const std::uint64_t busId)
     for (auto& track : tracks_)
         if (track->inputBusId == busId)
             track->inputBusId = virtualBusRouter_.defaultInputBusId();
-    if (recorder_.hasSession()) {
+    if (recorder_.isRecording()) {
         const auto armed = armedAudioTrack();
         if (armed.has_value())
             recorder_.setInputBus(
@@ -8308,7 +7625,7 @@ void AudioTrackController::replaceVirtualBuses(
             || bus->direction != VirtualBusDirection::input)
             track->inputBusId = virtualBusRouter_.defaultInputBusId();
     }
-    if (recorder_.hasSession()) {
+    if (recorder_.isRecording()) {
         const auto armed = armedAudioTrack();
         if (armed.has_value())
             recorder_.setInputBus(
@@ -8322,7 +7639,7 @@ void AudioTrackController::resetVirtualBuses()
     virtualBusRouter_.resetToDefaults();
     for (auto& track : tracks_)
         track->inputBusId = virtualBusRouter_.defaultInputBusId();
-    if (recorder_.hasSession())
+    if (recorder_.isRecording())
         recorder_.setInputBus(
             virtualBusRouter_.bus(virtualBusRouter_.defaultInputBusId()),
             virtualBusRouter_.graph(virtualBusRouter_.defaultInputBusId()));
@@ -8344,7 +7661,7 @@ cydaw::base::Result AudioTrackController::setVirtualBusGraph(
     const cydaw::engine::NativeDspGraph& graph)
 {
     const auto result = virtualBusRouter_.setGraph(busId, graph);
-    if (result.wasOk() && recorder_.hasSession()) {
+    if (result.wasOk() && recorder_.isRecording()) {
         const auto armed = armedAudioTrack();
         if (armed.has_value() && tracks_[*armed]->inputBusId == busId)
             recorder_.setInputBus(virtualBusRouter_.bus(busId), graph);
@@ -8442,29 +7759,17 @@ cydaw::base::Result AudioTrackController::setTrackChannelCount(const std::size_t
     const auto count = cydaw::engine::clampTrackChannels(channels);
     if (track->channelCount == count)
         return cydaw::base::Result::ok();
-    std::unique_ptr<cydaw::audio::AudioFormatReader> first;
-    std::unique_ptr<cydaw::audio::AudioFormatReader> second;
-    if (track->file.existsAsFile()) {
-        first.reset(formatManager_.createReaderFor(track->file));
-        second.reset(formatManager_.createReaderFor(track->file));
-    }
-    if (first == nullptr || second == nullptr) {
-        first = std::make_unique<EmptyAudioFormatReader>();
-        second = std::make_unique<EmptyAudioFormatReader>();
-    }
     // Out of the mixer while it changes: its chain is prepared again, in the
     // new format, as it goes back in; its clips and scenes are read again
     // into decks of that width.
     mixerSource_.removeInputSource(&track->latencySource);
-    track->channelCount = count;
-    track->gainPanSource.setChannelCount(count);
-    track->latencySource.setChannelCount(count);
-    track->replaceSource(std::move(first), std::move(second), track->file, readAheadThread_);
+    track->setChannels(count);
     track->clipSource->setArrangementPlaybackEnabled(arrangementPlaybackEnabled_.load(std::memory_order_acquire));
     auto result = rebuildArrangementPlan(*track);
     if (result.wasOk())
         result = rebuildLauncherPlans(*track);
     mixerSource_.addInputSource(&track->latencySource, false);
+    joinSession(*track);
     refreshTransportRanges();
     (void) rebuildRouting();
     refreshLatencyCompensation();
@@ -8477,7 +7782,7 @@ void AudioTrackController::setTrackInputAfterEffects(const std::size_t trackInde
     if (track == nullptr)
         return;
     track->inputAfterEffects = afterEffects;
-    if (recorder_.hasSession() && track->armed)
+    if (recorder_.isRecording() && track->armed)
         recorder_.setAfterEffects(afterEffects);
 }
 
@@ -8502,7 +7807,7 @@ bool AudioTrackController::setTrackInputBus(const std::size_t trackIndex,
         || bus->direction != VirtualBusDirection::input)
         return false;
     track->inputBusId = busId;
-    if (recorder_.hasSession() && track->armed)
+    if (recorder_.isRecording() && track->armed)
         recorder_.setInputBus(bus, virtualBusRouter_.graph(busId));
     return true;
 }
@@ -8737,11 +8042,14 @@ std::uint64_t AudioTrackController::addAudioClip(
     const std::uint32_t colour,
     cydaw::base::File sourceFile,
     const double fadeInSeconds,
-    const double fadeOutSeconds)
+    const double fadeOutSeconds,
+    const bool keepMissingSource)
 {
     auto* track = findTrack(index);
     if (track == nullptr
         || track->audioClips.size() >= maximumAudioClipsPerTrack)
+        return 0;
+    if (!keepMissingSource && sourceFile != cydaw::base::File {} && openSource(sourceFile) == nullptr)
         return 0;
     auto previous = track->audioClips;
     const auto id = nextAudioClipId_++;
@@ -8765,6 +8073,54 @@ std::uint64_t AudioTrackController::addAudioClip(
     }
     recordArrangementEdit(*track, std::move(previous));
     return id;
+}
+
+std::uint64_t AudioTrackController::addEmptyAudioClip(
+    const std::size_t index, const double startSeconds, const double durationSeconds,
+    cydaw::base::Text name, const std::uint32_t colour)
+{
+    auto* track = findTrack(index);
+    if (track == nullptr || track->audioClips.size() >= maximumAudioClipsPerTrack)
+        return 0;
+    auto previous = track->audioClips;
+    AudioClip clip;
+    clip.id = nextAudioClipId_++;
+    clip.name = std::move(name);
+    clip.startSeconds = std::max(0.0, startSeconds);
+    clip.durationSeconds = durationSeconds;
+    clip.sourceDurationSeconds = durationSeconds;
+    clip.colour = colour;
+    clip.playEndSeconds = durationSeconds;
+    clip.loopEndSeconds = durationSeconds;
+    clip.usesEventTimeline = true;
+    normaliseAudioClipTimeline(clip);
+    const auto id = clip.id;
+    track->audioClips.push_back(std::move(clip));
+    if (rebuildArrangementPlan(*track).failed()) {
+        track->audioClips.pop_back();
+        return 0;
+    }
+    recordArrangementEdit(*track, std::move(previous));
+    return id;
+}
+
+bool AudioTrackController::setAudioClipPresentation(const std::size_t index, const std::uint64_t clipId,
+                                                    cydaw::base::Text name, const std::uint32_t colour)
+{
+    auto* track = findTrack(index);
+    if (track == nullptr)
+        return false;
+    const auto found = std::ranges::find_if(track->audioClips, [clipId](const auto& clip) { return clip.id == clipId; });
+    if (found == track->audioClips.end())
+        return false;
+    auto previous = track->audioClips;
+    if (name.trim().isNotEmpty())
+        found->name = name.trim();
+    if (colour != 0)
+        found->colour = colour;
+    // Nothing heard changes: no plan to make again.
+    recordArrangementEdit(*track, std::move(previous));
+    return true;
 }
 
 cydaw::base::Result AudioTrackController::addAudioClipFromFile(
@@ -8867,15 +8223,10 @@ cydaw::base::Result AudioTrackController::replaceAudioTakes(
         return cydaw::base::Result::fail(tr("error.audioTakeState"));
 
     for (auto& take : takes) {
-        auto reader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-            formatManager_.createReaderFor(take.sourceFile));
-        if (reader == nullptr || reader->sampleRate <= 0.0
-            || reader->lengthInSamples <= 0)
-            return cydaw::base::Result::fail(
-                tr("error.openAudio", "file",
-                   take.sourceFile.getFileName()));
-        take.sourceLengthSeconds = static_cast<double>(reader->lengthInSamples)
-                                   / reader->sampleRate;
+        // A take whose file is missing keeps its place and its path.
+        if (const auto reader = openSource(take.sourceFile); reader != nullptr)
+            take.sourceLengthSeconds = static_cast<double>(reader->lengthInSamples)
+                                       / reader->sampleRate;
         if (take.name.isEmpty())
             take.name = take.sourceFile.getFileNameWithoutExtension();
     }
@@ -8961,131 +8312,6 @@ bool AudioTrackController::removeAudioTake(
     return true;
 }
 
-cydaw::base::Result AudioTrackController::selfTestAudioTakeRendering(
-    const cydaw::base::File& firstTake,
-    const cydaw::base::File& secondTake)
-{
-    AudioTrackController session;
-    std::size_t trackIndex {};
-    if (const auto result = session.addAudioTrack(firstTake, &trackIndex);
-        result.failed())
-        return result;
-    const auto clips = session.audioClips(trackIndex);
-    if (clips.size() != 1)
-        return cydaw::base::Result::fail("Audio take self-test did not create a clip");
-    const auto clipId = clips.front().id;
-    if (const auto result = session.addAudioTake(
-            trackIndex, clipId, secondTake, true, true);
-        result.failed())
-        return result;
-    auto* track = session.findTrack(trackIndex);
-    if (track == nullptr || track->clipSource == nullptr)
-        return cydaw::base::Result::fail("Audio take self-test track is unavailable");
-
-    constexpr double outputSampleRate = 48'000.0;
-    constexpr int blockSize = 256;
-    constexpr int renderedSamples = 24'000;
-    track->clipSource->prepareToPlay(blockSize, outputSampleRate);
-    const auto waitForReadAhead = [track] {
-        for (int attempt = 0;
-             attempt < 1'000
-             && !track->clipSource->arrangementHasReadAhead(); ++attempt)
-            cydaw::base::Thread::sleep(2);
-        return track->clipSource->arrangementHasReadAhead();
-    };
-    const auto renderCorrelation = [track, &waitForReadAhead, blockSize](
-                                       const double frequency) {
-        if (!waitForReadAhead())
-            return 0.0;
-        cydaw::audio::SampleBuffer<float> rendered(2, renderedSamples);
-        rendered.clear();
-        track->clipSource->setNextReadPosition(0);
-        for (int offset = 0; offset < renderedSamples; offset += blockSize) {
-            const auto count = std::min(blockSize, renderedSamples - offset);
-            track->clipSource->getNextAudioBlock({ &rendered, offset, count });
-        }
-        auto correlation = 0.0;
-        for (int sample = 0; sample < renderedSamples; ++sample)
-            correlation += static_cast<double>(rendered.getSample(0, sample))
-                           * std::sin(
-                               cydaw::base::MathConstants<double>::twoPi
-                               * frequency * static_cast<double>(sample)
-                               / outputSampleRate);
-        return std::abs(correlation);
-    };
-
-    const auto secondAt440 = renderCorrelation(440.0);
-    const auto secondAt220 = renderCorrelation(220.0);
-    if (!(secondAt440 > secondAt220 * 3.0)) {
-        track->clipSource->releaseResources();
-        return cydaw::base::Result::fail(
-            "The active alternate take was not rendered");
-    }
-    if (!session.setActiveAudioTake(trackIndex, clipId, 0)) {
-        track->clipSource->releaseResources();
-        return cydaw::base::Result::fail("The original take could not be activated");
-    }
-    const auto firstAt220 = renderCorrelation(220.0);
-    const auto firstAt440 = renderCorrelation(440.0);
-    track->clipSource->releaseResources();
-    if (!(firstAt220 > firstAt440 * 3.0))
-        return cydaw::base::Result::fail(
-            "Switching back did not update the rendered take");
-    return cydaw::base::Result::ok();
-}
-
-cydaw::base::Result AudioTrackController::selfTestStretchRendering(
-    const cydaw::base::File& sourceFile)
-{
-    constexpr double outputSampleRate = 48'000.0;
-    constexpr int sampleCount = 8'192;
-    const auto renderMode = [&](const StretchMode mode,
-                                cydaw::audio::SampleBuffer<float>& destination) {
-        cydaw::audio::AudioFormatManager formats;
-        cydaw::integration::registerCyAudioCoreReaders(formats);
-        auto reader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-            formats.createReaderFor(sourceFile));
-        if (reader == nullptr)
-            return false;
-        SegmentReaderSource source(std::move(reader));
-        source.configureSeconds(0.0, 1.0, 2.0, false, mode);
-        source.prepareToPlay(sampleCount, outputSampleRate);
-        source.setNextReadPosition(static_cast<std::int64_t>(
-            outputSampleRate * 0.35));
-        destination.setSize(2, sampleCount);
-        destination.clear();
-        cydaw::audio::AudioSourceChannelInfo output(&destination, 0, sampleCount);
-        source.getNextAudioBlock(output);
-        source.releaseResources();
-        return destination.getMagnitude(0, 0, sampleCount) > 0.001f;
-    };
-    const auto correlation = [](const cydaw::audio::SampleBuffer<float>& buffer,
-                                const double frequency) {
-        auto result = 0.0;
-        for (int sample = 0; sample < buffer.getNumSamples(); ++sample)
-            result += static_cast<double>(buffer.getSample(0, sample))
-                      * std::sin(cydaw::base::MathConstants<double>::twoPi
-                                 * frequency * static_cast<double>(sample)
-                                 / outputSampleRate);
-        return std::abs(result);
-    };
-
-    cydaw::audio::SampleBuffer<float> repitch;
-    cydaw::audio::SampleBuffer<float> tonal;
-    cydaw::audio::SampleBuffer<float> beats;
-    cydaw::audio::SampleBuffer<float> texture;
-    if (!renderMode(StretchMode::repitch, repitch)
-        || !renderMode(StretchMode::tonal, tonal)
-        || !renderMode(StretchMode::beats, beats)
-        || !renderMode(StretchMode::texture, texture))
-        return cydaw::base::Result::fail("A stretch mode rendered silence");
-    if (!(correlation(repitch, 110.0) > correlation(repitch, 220.0) * 2.0))
-        return cydaw::base::Result::fail("Repitch did not follow the playback rate");
-    if (!(correlation(tonal, 220.0) > correlation(tonal, 110.0) * 1.4))
-        return cydaw::base::Result::fail("Tonal stretch did not preserve pitch");
-    return cydaw::base::Result::ok();
-}
-
 bool AudioTrackController::updateAudioClip(
     const std::size_t index,
     const std::uint64_t clipId,
@@ -9106,9 +8332,6 @@ bool AudioTrackController::updateAudioClip(
         return false;
     auto previousClips = track->audioClips;
     const auto previous = *found;
-    const auto wasPlaying = track->transportSource.isPlaying();
-    if (wasPlaying)
-        track->transportSource.stop();
     if (!found->events.empty()) {
         const auto safeDuration = cydaw::base::limit(0.001, 86'400.0,
                                               durationSeconds);
@@ -9193,8 +8416,6 @@ bool AudioTrackController::updateAudioClip(
         });
         if (found->events.empty()) {
             *found = previous;
-            if (wasPlaying)
-                track->transportSource.start();
             return false;
         }
     }
@@ -9223,24 +8444,8 @@ bool AudioTrackController::updateAudioClip(
     if (rebuildArrangementPlan(*track).failed()) {
         *found = previous;
         (void) rebuildArrangementPlan(*track);
-        if (wasPlaying)
-            track->transportSource.start();
         return false;
     }
-    const auto currentPosition = track->transportSource.getCurrentPosition();
-    const auto trackLength = track->clipSource->arrangementLengthSeconds();
-    const auto sessionLength = transportLength();
-    track->transportSource.setPosition(
-        cydaw::base::limit(0.0, sessionLength, currentPosition));
-    if (wasPlaying && currentPosition < sessionLength)
-        track->transportSource.start();
-    for (auto& point : track->automation)
-        point.timeSeconds = std::min(point.timeSeconds, trackLength);
-    for (auto& lane : track->pluginAutomation)
-        for (auto& point : lane.points)
-            point.timeSeconds = std::min(point.timeSeconds, trackLength);
-    publishTrackAutomation(*track);
-    publishTrackPluginAutomation(*track);
     recordArrangementEdit(*track, std::move(previousClips));
     return true;
 }
@@ -9280,20 +8485,13 @@ bool AudioTrackController::setAudioClipStretchSettings(
         return true;
     auto previousClips = track->audioClips;
     const auto previous = *found;
-    const auto wasPlaying = track->transportSource.isPlaying();
-    if (wasPlaying)
-        track->transportSource.stop();
     found->sourceTempoBpm = safeTempo;
     found->stretchMode = mode;
     if (rebuildArrangementPlan(*track).failed()) {
         *found = previous;
         (void) rebuildArrangementPlan(*track);
-        if (wasPlaying)
-            track->transportSource.start();
         return false;
     }
-    if (wasPlaying)
-        track->transportSource.start();
     recordArrangementEdit(*track, std::move(previousClips));
     return true;
 }
@@ -9327,9 +8525,6 @@ bool AudioTrackController::applyAudioClipGroove(const std::size_t index, const s
         lastTime = marker.timelineSeconds;
     }
     auto previous = track->audioClips;
-    const auto playing = track->transportSource.isPlaying();
-    if (playing)
-        track->transportSource.stop();
     existing = std::move(markers);
     if (mode == StretchMode::raw || mode == StretchMode::repitch)
         mode = StretchMode::beats;
@@ -9340,8 +8535,6 @@ bool AudioTrackController::applyAudioClipGroove(const std::size_t index, const s
     } else {
         recordArrangementEdit(*track, std::move(previous));
     }
-    if (playing)
-        track->transportSource.start();
     return result.wasOk();
 }
 
@@ -9391,18 +8584,11 @@ std::uint64_t AudioTrackController::addAudioClipStretchMarker(
         }
         lastTimeline = marker.timelineSeconds;
     }
-    const auto wasPlaying = track->transportSource.isPlaying();
-    if (wasPlaying)
-        track->transportSource.stop();
     if (rebuildArrangementPlan(*track).failed()) {
         track->audioClips = std::move(previous);
         (void) rebuildArrangementPlan(*track);
-        if (wasPlaying)
-            track->transportSource.start();
         return 0;
     }
-    if (wasPlaying)
-        track->transportSource.start();
     recordArrangementEdit(*track, std::move(previous));
     return markerId;
 }
@@ -9441,18 +8627,11 @@ bool AudioTrackController::updateAudioClipStretchMarker(
     auto previous = track->audioClips;
     marker->timelineSeconds = cydaw::base::limit(minimum, maximum,
                                           timelineSeconds);
-    const auto wasPlaying = track->transportSource.isPlaying();
-    if (wasPlaying)
-        track->transportSource.stop();
     if (rebuildArrangementPlan(*track).failed()) {
         track->audioClips = std::move(previous);
         (void) rebuildArrangementPlan(*track);
-        if (wasPlaying)
-            track->transportSource.start();
         return false;
     }
-    if (wasPlaying)
-        track->transportSource.start();
     recordArrangementEdit(*track, std::move(previous));
     return true;
 }
@@ -9476,18 +8655,11 @@ bool AudioTrackController::removeAudioClipStretchMarker(
         return false;
     auto previous = track->audioClips;
     clip->stretchMarkers.erase(marker);
-    const auto wasPlaying = track->transportSource.isPlaying();
-    if (wasPlaying)
-        track->transportSource.stop();
     if (rebuildArrangementPlan(*track).failed()) {
         track->audioClips = std::move(previous);
         (void) rebuildArrangementPlan(*track);
-        if (wasPlaying)
-            track->transportSource.start();
         return false;
     }
-    if (wasPlaying)
-        track->transportSource.start();
     recordArrangementEdit(*track, std::move(previous));
     return true;
 }
@@ -9529,18 +8701,11 @@ cydaw::base::Result AudioTrackController::addAudioClipEventFromFile(
     if (clip->loopEndSeconds >= previousDuration - 0.001)
         clip->loopEndSeconds = clip->durationSeconds;
     normaliseAudioClipTimeline(*clip);
-    const auto wasPlaying = track->transportSource.isPlaying();
-    if (wasPlaying)
-        track->transportSource.stop();
     if (const auto result = rebuildArrangementPlan(*track); result.failed()) {
         track->audioClips = std::move(previous);
         (void) rebuildArrangementPlan(*track);
-        if (wasPlaying)
-            track->transportSource.start();
         return result;
     }
-    if (wasPlaying)
-        track->transportSource.start();
     recordArrangementEdit(*track, std::move(previous));
     if (newEventId != nullptr)
         *newEventId = eventId;
@@ -9560,16 +8725,12 @@ cydaw::base::Result AudioTrackController::replaceAudioClipEvents(
     if (clip == track->audioClips.end())
         return cydaw::base::Result::fail("Invalid clip content");
     for (auto& event : events) {
-        auto reader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-            formatManager_.createReaderFor(event.sourceFile));
-        if (reader == nullptr || reader->sampleRate <= 0.0
-            || reader->lengthInSamples <= 0)
-            return cydaw::base::Result::fail(
-                tr("error.openAudio", "file",
-                   event.sourceFile.getFileName()));
+        // A sound whose file is missing keeps its place and its path.
+        const auto reader = openSource(event.sourceFile);
         event.sourceLengthSeconds
-            = static_cast<double>(reader->lengthInSamples)
-              / reader->sampleRate;
+            = reader != nullptr ? static_cast<double>(reader->lengthInSamples) / reader->sampleRate
+                                : std::max(event.sourceLengthSeconds,
+                                           std::max(0.0, event.sourceOffsetSeconds) + event.sourceDurationSeconds);
         if (event.id == 0)
             event.id = nextAudioEventId_++;
         else
@@ -9589,18 +8750,11 @@ cydaw::base::Result AudioTrackController::replaceAudioClipEvents(
         clip->durationSeconds = std::max(
             clip->durationSeconds,
             event.startSeconds + event.durationSeconds);
-    const auto wasPlaying = track->transportSource.isPlaying();
-    if (wasPlaying)
-        track->transportSource.stop();
     if (const auto result = rebuildArrangementPlan(*track); result.failed()) {
         track->audioClips = std::move(previous);
         (void) rebuildArrangementPlan(*track);
-        if (wasPlaying)
-            track->transportSource.start();
         return result;
     }
-    if (wasPlaying)
-        track->transportSource.start();
     recordArrangementEdit(*track, std::move(previous));
     return cydaw::base::Result::ok();
 }
@@ -9657,18 +8811,11 @@ bool AudioTrackController::updateAudioClipEvent(
     if (clip->loopEndSeconds >= previousDuration - 0.001)
         clip->loopEndSeconds = clip->durationSeconds;
     normaliseAudioClipTimeline(*clip);
-    const auto wasPlaying = track->transportSource.isPlaying();
-    if (wasPlaying)
-        track->transportSource.stop();
     if (rebuildArrangementPlan(*track).failed()) {
         track->audioClips = std::move(previous);
         (void) rebuildArrangementPlan(*track);
-        if (wasPlaying)
-            track->transportSource.start();
         return false;
     }
-    if (wasPlaying)
-        track->transportSource.start();
     recordArrangementEdit(*track, std::move(previous));
     return true;
 }
@@ -9711,18 +8858,11 @@ bool AudioTrackController::setAudioClipEventProperties(
         event->fadeInSeconds = std::min(event->fadeInSeconds, event->durationSeconds * 0.5);
         event->fadeOutSeconds = std::min(event->fadeOutSeconds, event->durationSeconds * 0.5);
     }
-    const auto wasPlaying = track->transportSource.isPlaying();
-    if (wasPlaying)
-        track->transportSource.stop();
     if (rebuildArrangementPlan(*track).failed()) {
         track->audioClips = std::move(previous);
         (void) rebuildArrangementPlan(*track);
-        if (wasPlaying)
-            track->transportSource.start();
         return false;
     }
-    if (wasPlaying)
-        track->transportSource.start();
     recordArrangementEdit(*track, std::move(previous));
     return true;
 }
@@ -9919,18 +9059,11 @@ bool AudioTrackController::setAudioClipTimelineBounds(
     clip->loopEndSeconds = loopEndSeconds;
     clip->looping = looping;
     normaliseAudioClipTimeline(*clip);
-    const auto wasPlaying = track->transportSource.isPlaying();
-    if (wasPlaying)
-        track->transportSource.stop();
     if (rebuildArrangementPlan(*track).failed()) {
         track->audioClips = std::move(previous);
         (void) rebuildArrangementPlan(*track);
-        if (wasPlaying)
-            track->transportSource.start();
         return false;
     }
-    if (wasPlaying)
-        track->transportSource.start();
     recordArrangementEdit(*track, std::move(previous));
     return true;
 }
@@ -9982,18 +9115,11 @@ std::uint64_t AudioTrackController::splitAudioClipEvent(
     event->stretchMarkers = stretchMarkersForSlice(
         mapping, 0.0, splitLocal);
     clip->events.push_back(std::move(right));
-    const auto wasPlaying = track->transportSource.isPlaying();
-    if (wasPlaying)
-        track->transportSource.stop();
     if (rebuildArrangementPlan(*track).failed()) {
         track->audioClips = std::move(previous);
         (void) rebuildArrangementPlan(*track);
-        if (wasPlaying)
-            track->transportSource.start();
         return 0;
     }
-    if (wasPlaying)
-        track->transportSource.start();
     recordArrangementEdit(*track, std::move(previous));
     return clip->events.back().id;
 }
@@ -10018,18 +9144,11 @@ bool AudioTrackController::removeAudioClipEvent(
     if (event == clip->events.end())
         return false;
     clip->events.erase(event);
-    const auto wasPlaying = track->transportSource.isPlaying();
-    if (wasPlaying)
-        track->transportSource.stop();
     if (rebuildArrangementPlan(*track).failed()) {
         track->audioClips = std::move(previous);
         (void) rebuildArrangementPlan(*track);
-        if (wasPlaying)
-            track->transportSource.start();
         return false;
     }
-    if (wasPlaying)
-        track->transportSource.start();
     recordArrangementEdit(*track, std::move(previous));
     return true;
 }
@@ -10075,18 +9194,11 @@ std::uint64_t AudioTrackController::addAudioClipEventStretchMarker(
         }
         previousTimeline = marker.timelineSeconds;
     }
-    const auto wasPlaying = track->transportSource.isPlaying();
-    if (wasPlaying)
-        track->transportSource.stop();
     if (rebuildArrangementPlan(*track).failed()) {
         track->audioClips = std::move(previous);
         (void) rebuildArrangementPlan(*track);
-        if (wasPlaying)
-            track->transportSource.start();
         return 0;
     }
-    if (wasPlaying)
-        track->transportSource.start();
     recordArrangementEdit(*track, std::move(previous));
     return markerId;
 }
@@ -10126,18 +9238,11 @@ bool AudioTrackController::updateAudioClipEventStretchMarker(
         return false;
     marker->timelineSeconds = cydaw::base::limit(minimum, maximum,
                                           localTimelineSeconds);
-    const auto wasPlaying = track->transportSource.isPlaying();
-    if (wasPlaying)
-        track->transportSource.stop();
     if (rebuildArrangementPlan(*track).failed()) {
         track->audioClips = std::move(previous);
         (void) rebuildArrangementPlan(*track);
-        if (wasPlaying)
-            track->transportSource.start();
         return false;
     }
-    if (wasPlaying)
-        track->transportSource.start();
     recordArrangementEdit(*track, std::move(previous));
     return true;
 }
@@ -10166,18 +9271,11 @@ bool AudioTrackController::removeAudioClipEventStretchMarker(
     if (marker == event->stretchMarkers.end())
         return false;
     event->stretchMarkers.erase(marker);
-    const auto wasPlaying = track->transportSource.isPlaying();
-    if (wasPlaying)
-        track->transportSource.stop();
     if (rebuildArrangementPlan(*track).failed()) {
         track->audioClips = std::move(previous);
         (void) rebuildArrangementPlan(*track);
-        if (wasPlaying)
-            track->transportSource.start();
         return false;
     }
-    if (wasPlaying)
-        track->transportSource.start();
     recordArrangementEdit(*track, std::move(previous));
     return true;
 }
@@ -10209,18 +9307,11 @@ cydaw::base::Result AudioTrackController::commitAudioClipEventEdit(
     event->sourceFile = renderedFile;
     event->sourceLengthSeconds
         = static_cast<double>(reader->lengthInSamples) / reader->sampleRate;
-    const auto wasPlaying = track->transportSource.isPlaying();
-    if (wasPlaying)
-        track->transportSource.stop();
     if (const auto result = rebuildArrangementPlan(*track); result.failed()) {
         track->audioClips = std::move(previous);
         (void) rebuildArrangementPlan(*track);
-        if (wasPlaying)
-            track->transportSource.start();
         return result;
     }
-    if (wasPlaying)
-        track->transportSource.start();
     recordArrangementEdit(*track, std::move(previous));
     return cydaw::base::Result::ok();
 }
@@ -10241,25 +9332,12 @@ bool AudioTrackController::moveAudioClip(const std::size_t index,
     if (std::abs(found->startSeconds - safeStart) < 0.0000001)
         return true;
     auto previous = track->audioClips;
-    if (found->stretchMarkers.empty() && found->events.empty()) {
-        if (!track->clipSource->moveArrangementRegion(clipId, safeStart))
-            return false;
-        found->startSeconds = safeStart;
-    } else {
-        const auto previousStart = found->startSeconds;
-        const auto wasPlaying = track->transportSource.isPlaying();
-        if (wasPlaying)
-            track->transportSource.stop();
-        found->startSeconds = safeStart;
-        if (rebuildArrangementPlan(*track).failed()) {
-            found->startSeconds = previousStart;
-            (void) rebuildArrangementPlan(*track);
-            if (wasPlaying)
-                track->transportSource.start();
-            return false;
-        }
-        if (wasPlaying)
-            track->transportSource.start();
+    const auto previousStart = found->startSeconds;
+    found->startSeconds = safeStart;
+    if (rebuildArrangementPlan(*track).failed()) {
+        found->startSeconds = previousStart;
+        (void) rebuildArrangementPlan(*track);
+        return false;
     }
     refreshTransportRanges();
     recordArrangementEdit(*track, std::move(previous));
@@ -10301,24 +9379,13 @@ bool AudioTrackController::moveAudioClips(
         return true;
 
     auto previous = track->audioClips;
-    const auto wasPlaying = track->transportSource.isPlaying();
-    if (wasPlaying)
-        track->transportSource.stop();
     for (auto* clip : targets)
         clip->startSeconds += safeDelta;
     if (rebuildArrangementPlan(*track).failed()) {
         track->audioClips = std::move(previous);
         (void) rebuildArrangementPlan(*track);
-        if (wasPlaying)
-            track->transportSource.start();
         return false;
     }
-    const auto currentPosition = track->transportSource.getCurrentPosition();
-    const auto sessionLength = transportLength();
-    track->transportSource.setPosition(
-        cydaw::base::limit(0.0, sessionLength, currentPosition));
-    if (wasPlaying && currentPosition < sessionLength)
-        track->transportSource.start();
     recordArrangementEdit(*track, std::move(previous));
     return true;
 }
@@ -10443,21 +9510,8 @@ AudioTrackController::moveAudioClipsAcrossTracks(
         return result;
     }
 
-    struct PlaybackState {
-        bool wasPlaying {};
-        double position {};
-    };
-    std::vector<PlaybackState> playbackStates(tracks_.size());
-    for (const auto index : impactedTracks) {
-        auto& track = *tracks_[index];
-        playbackStates[index] = {
-            track.transportSource.isPlaying(),
-            track.transportSource.getCurrentPosition()
-        };
-        if (playbackStates[index].wasPlaying)
-            track.transportSource.stop();
-        track.audioClips = nextStates[index];
-    }
+    for (const auto index : impactedTracks)
+        tracks_[index]->audioClips = nextStates[index];
 
     auto rebuiltCount = std::size_t {};
     for (const auto index : impactedTracks) {
@@ -10470,32 +9524,10 @@ AudioTrackController::moveAudioClipsAcrossTracks(
             tracks_[index]->audioClips = previousStates[index];
             (void) rebuildArrangementPlan(*tracks_[index]);
         }
-        for (const auto index : impactedTracks)
-            if (playbackStates[index].wasPlaying)
-                tracks_[index]->transportSource.start();
         return {};
     }
 
     nextAudioClipId_ = candidateNextClipId;
-    const auto sessionLength = transportLength();
-    for (const auto index : impactedTracks) {
-        auto& track = *tracks_[index];
-        const auto trackLength = track.clipSource->arrangementLengthSeconds();
-        track.transportSource.setPosition(
-            cydaw::base::limit(0.0, sessionLength,
-                         playbackStates[index].position));
-        if (playbackStates[index].wasPlaying
-            && playbackStates[index].position < sessionLength)
-            track.transportSource.start();
-        for (auto& point : track.automation)
-            point.timeSeconds = std::min(point.timeSeconds, trackLength);
-        for (auto& lane : track.pluginAutomation)
-            for (auto& point : lane.points)
-                point.timeSeconds = std::min(point.timeSeconds, trackLength);
-        publishTrackAutomation(track);
-        publishTrackPluginAutomation(track);
-    }
-
     const auto ownsBatch = !arrangementEditBatch_.has_value();
     if (ownsBatch)
         beginArrangementEditBatch();
@@ -10601,9 +9633,10 @@ std::vector<std::uint64_t> AudioTrackController::insertAudioClips(
 
     auto firstStart = std::numeric_limits<double>::max();
     for (const auto& clip : clips) {
+        // One that holds its sounds as events needs no file of its own.
         if (clip.durationSeconds <= 0.0
             || (clip.sourceFile == cydaw::base::File {}
-                && track->file == cydaw::base::File {}))
+                && track->file == cydaw::base::File {} && !clip.usesEventTimeline))
             return {};
         firstStart = std::min(firstStart, clip.startSeconds);
     }
@@ -10620,7 +9653,7 @@ std::vector<std::uint64_t> AudioTrackController::insertAudioClips(
         copy.startSeconds = destination
                             + std::max(0.0, source.startSeconds - firstStart);
         copy.sourceLengthSeconds = 0.0;
-        if (copy.sourceFile == cydaw::base::File {})
+        if (copy.sourceFile == cydaw::base::File {} && !copy.usesEventTimeline)
             copy.sourceFile = track->file;
         inserted.push_back(copy.id);
         track->audioClips.push_back(std::move(copy));
@@ -10955,47 +9988,15 @@ AudioTrackController::editAudioClipRange(
         return result;
     }
 
-    const auto wasPlaying = track->transportSource.isPlaying();
-    if (wasPlaying)
-        track->transportSource.stop();
     track->audioClips = std::move(edited);
     if (rebuildArrangementPlan(*track).failed()) {
         track->audioClips = previous;
         (void) rebuildArrangementPlan(*track);
-        if (wasPlaying)
-            track->transportSource.start();
         result = {};
         return result;
     }
     nextAudioClipId_ = candidateNextClipId;
 
-    const auto currentPosition = track->transportSource.getCurrentPosition();
-    const auto trackLength = track->clipSource->arrangementLengthSeconds();
-    const auto sessionLength = transportLength();
-    track->transportSource.setPosition(
-        cydaw::base::limit(0.0, sessionLength, currentPosition));
-    if (wasPlaying && currentPosition < sessionLength)
-        track->transportSource.start();
-    for (auto& point : track->automation)
-        point.timeSeconds = std::min(point.timeSeconds, trackLength);
-    for (auto& lane : track->pluginAutomation)
-        for (auto& point : lane.points)
-            point.timeSeconds = std::min(point.timeSeconds, trackLength);
-    publishTrackAutomation(*track);
-    publishTrackPluginAutomation(*track);
-
-    const auto clipStillExists = [track](const auto id) {
-        return std::any_of(
-            track->audioClips.begin(), track->audioClips.end(),
-            [id](const auto& clip) { return clip.id == id; });
-    };
-    const auto removeMissingClipHistory = [&clipStillExists](auto& states) {
-        std::erase_if(states, [&clipStillExists](const auto& state) {
-            return !clipStillExists(state.clip.id);
-        });
-    };
-    removeMissingClipHistory(track->clipAudioEditUndoStates);
-    removeMissingClipHistory(track->clipAudioEditRedoStates);
     recordArrangementEdit(*track, previous);
     return result;
 }
@@ -11044,18 +10045,11 @@ bool AudioTrackController::autoCrossfadeAudioClip(
     incoming->fadeInSeconds = std::min(largestOverlap,
                                        incoming->durationSeconds);
 
-    const auto wasPlaying = track->transportSource.isPlaying();
-    if (wasPlaying)
-        track->transportSource.stop();
     if (rebuildArrangementPlan(*track).failed()) {
         track->audioClips = std::move(previous);
         (void) rebuildArrangementPlan(*track);
-        if (wasPlaying)
-            track->transportSource.start();
         return false;
     }
-    if (wasPlaying)
-        track->transportSource.start();
     recordArrangementEdit(*track, std::move(previous));
     return true;
 }
@@ -11072,41 +10066,12 @@ bool AudioTrackController::removeAudioClip(const std::size_t index,
     if (found == track->audioClips.end())
         return false;
     auto previous = track->audioClips;
-    const auto wasPlaying = track->transportSource.isPlaying();
-    if (wasPlaying)
-        track->transportSource.stop();
     track->audioClips.erase(found);
     if (rebuildArrangementPlan(*track).failed()) {
         track->audioClips = std::move(previous);
         (void) rebuildArrangementPlan(*track);
-        if (wasPlaying)
-            track->transportSource.start();
         return false;
     }
-    const auto currentPosition = track->transportSource.getCurrentPosition();
-    const auto trackLength = track->clipSource->arrangementLengthSeconds();
-    const auto sessionLength = transportLength();
-    track->transportSource.setPosition(
-        cydaw::base::limit(0.0, sessionLength, currentPosition));
-    if (wasPlaying && currentPosition < sessionLength)
-        track->transportSource.start();
-    for (auto& point : track->automation)
-        point.timeSeconds = std::min(point.timeSeconds, trackLength);
-    for (auto& lane : track->pluginAutomation)
-        for (auto& point : lane.points)
-            point.timeSeconds = std::min(point.timeSeconds, trackLength);
-    publishTrackAutomation(*track);
-    publishTrackPluginAutomation(*track);
-    const auto removeClipHistory = [clipId](auto& states) {
-        states.erase(std::remove_if(
-                         states.begin(), states.end(),
-                         [clipId](const auto& state) {
-                             return state.clip.id == clipId;
-                         }),
-                     states.end());
-    };
-    removeClipHistory(track->clipAudioEditUndoStates);
-    removeClipHistory(track->clipAudioEditRedoStates);
     recordArrangementEdit(*track, std::move(previous));
     return true;
 }
@@ -11134,9 +10099,6 @@ bool AudioTrackController::removeAudioClips(
         return false;
 
     auto previous = track->audioClips;
-    const auto wasPlaying = track->transportSource.isPlaying();
-    if (wasPlaying)
-        track->transportSource.stop();
     std::erase_if(track->audioClips, [&uniqueIds](const auto& clip) {
         return std::find(uniqueIds.begin(), uniqueIds.end(), clip.id)
                != uniqueIds.end();
@@ -11144,36 +10106,8 @@ bool AudioTrackController::removeAudioClips(
     if (rebuildArrangementPlan(*track).failed()) {
         track->audioClips = std::move(previous);
         (void) rebuildArrangementPlan(*track);
-        if (wasPlaying)
-            track->transportSource.start();
         return false;
     }
-    const auto currentPosition = track->transportSource.getCurrentPosition();
-    const auto trackLength = track->clipSource->arrangementLengthSeconds();
-    const auto sessionLength = transportLength();
-    track->transportSource.setPosition(
-        cydaw::base::limit(0.0, sessionLength, currentPosition));
-    if (wasPlaying && currentPosition < sessionLength)
-        track->transportSource.start();
-    for (auto& point : track->automation)
-        point.timeSeconds = std::min(point.timeSeconds, trackLength);
-    for (auto& lane : track->pluginAutomation)
-        for (auto& point : lane.points)
-            point.timeSeconds = std::min(point.timeSeconds, trackLength);
-    publishTrackAutomation(*track);
-    publishTrackPluginAutomation(*track);
-    const auto removeClipHistory = [&uniqueIds](auto& states) {
-        states.erase(std::remove_if(
-                         states.begin(), states.end(),
-                         [&uniqueIds](const auto& state) {
-                             return std::find(uniqueIds.begin(), uniqueIds.end(),
-                                              state.clip.id)
-                                    != uniqueIds.end();
-                         }),
-                     states.end());
-    };
-    removeClipHistory(track->clipAudioEditUndoStates);
-    removeClipHistory(track->clipAudioEditRedoStates);
     recordArrangementEdit(*track, std::move(previous));
     return true;
 }
@@ -11314,6 +10248,7 @@ bool AudioTrackController::endArrangementEditBatch()
         return false;
     static constexpr std::size_t maximumHistorySize = 32;
     arrangementSessionUndoStates_.push_back(std::move(state));
+    ++arrangementEditSteps_;
     if (arrangementSessionUndoStates_.size() > maximumHistorySize)
         arrangementSessionUndoStates_.erase(
             arrangementSessionUndoStates_.begin());
@@ -12659,210 +11594,6 @@ cydaw::base::Result AudioTrackController::addAudioTakes(const std::size_t index,
     return cydaw::base::Result::ok();
 }
 
-cydaw::base::Result AudioTrackController::commitTrackAudioEdit(
-    const std::size_t index,
-    const cydaw::base::File& renderedFile)
-{
-    auto* track = findTrack(index);
-    if (track == nullptr)
-        return cydaw::base::Result::fail(tr("error.exportNoTrack"));
-    if (!renderedFile.existsAsFile() || renderedFile == track->file)
-        return cydaw::base::Result::fail(tr("error.audioEditDestination"));
-    auto firstReader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-        formatManager_.createReaderFor(renderedFile));
-    auto secondReader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-        formatManager_.createReaderFor(renderedFile));
-    if (firstReader == nullptr || secondReader == nullptr
-        || firstReader->sampleRate <= 0.0 || firstReader->numChannels == 0)
-        return cydaw::base::Result::fail(tr("error.openAudio", "file",
-                                     renderedFile.getFileName()));
-
-    static constexpr std::size_t maximumHistorySize = 32;
-    track->arrangementEditUndoStates.clear();
-    track->arrangementEditRedoStates.clear();
-    track->clipAudioEditUndoStates.clear();
-    track->clipAudioEditRedoStates.clear();
-    const auto previousSource = track->file;
-    track->audioEditUndoSources.push_back(previousSource);
-    if (track->audioEditUndoSources.size() > maximumHistorySize)
-        track->audioEditUndoSources.erase(track->audioEditUndoSources.begin());
-    track->audioEditRedoSources.clear();
-    track->replaceSource(std::move(firstReader), std::move(secondReader),
-                         renderedFile, readAheadThread_);
-    for (auto& clip : track->audioClips) {
-        for (auto& take : clip.takes)
-            if (take.sourceFile == previousSource)
-                take.sourceFile = renderedFile;
-        if (clip.sourceFile == previousSource)
-            clip.sourceFile = renderedFile;
-    }
-    for (auto& clip : track->launcherClips)
-        if (clip.sourceFile == previousSource)
-            clip.sourceFile = renderedFile;
-    const auto arrangementResult = rebuildArrangementPlan(*track);
-    return arrangementResult.failed() ? arrangementResult
-                                      : rebuildLauncherPlans(*track);
-}
-
-cydaw::base::Result AudioTrackController::commitAudioClipEdit(
-    const std::size_t index,
-    const std::uint64_t clipId,
-    const cydaw::base::File& renderedFile)
-{
-    auto* track = findTrack(index);
-    if (track == nullptr)
-        return cydaw::base::Result::fail(tr("error.exportNoTrack"));
-    const auto found = std::find_if(
-        track->audioClips.begin(), track->audioClips.end(),
-        [clipId](const auto& clip) { return clip.id == clipId; });
-    if (found == track->audioClips.end() || !renderedFile.existsAsFile()
-        || renderedFile == found->sourceFile)
-        return cydaw::base::Result::fail(tr("error.audioEditDestination"));
-    auto reader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-        formatManager_.createReaderFor(renderedFile));
-    if (reader == nullptr || reader->sampleRate <= 0.0
-        || reader->lengthInSamples <= 0)
-        return cydaw::base::Result::fail(tr("error.openAudio", "file",
-                                     renderedFile.getFileName()));
-
-    const auto previous = *found;
-    found->sourceFile = renderedFile;
-    if (!found->takes.empty())
-        found->takes[std::min(found->activeTakeIndex,
-                              found->takes.size() - 1)].sourceFile
-            = renderedFile;
-    if (const auto result = rebuildArrangementPlan(*track); result.failed()) {
-        *found = previous;
-        (void) rebuildArrangementPlan(*track);
-        return result;
-    }
-    static constexpr std::size_t maximumHistorySize = 32;
-    track->arrangementEditUndoStates.clear();
-    track->arrangementEditRedoStates.clear();
-    track->audioEditUndoSources.clear();
-    track->audioEditRedoSources.clear();
-    track->clipAudioEditUndoStates.push_back({ previous });
-    if (track->clipAudioEditUndoStates.size() > maximumHistorySize)
-        track->clipAudioEditUndoStates.erase(
-            track->clipAudioEditUndoStates.begin());
-    track->clipAudioEditRedoStates.clear();
-    return cydaw::base::Result::ok();
-}
-
-bool AudioTrackController::undoTrackAudioEdit(const std::size_t index)
-{
-    auto* track = findTrack(index);
-    if (track != nullptr && !track->clipAudioEditUndoStates.empty()) {
-        const auto state = track->clipAudioEditUndoStates.back();
-        const auto found = std::find_if(
-            track->audioClips.begin(), track->audioClips.end(),
-            [&state](const auto& clip) { return clip.id == state.clip.id; });
-        if (found == track->audioClips.end())
-            return false;
-        const auto current = *found;
-        *found = state.clip;
-        if (rebuildArrangementPlan(*track).failed()) {
-            *found = current;
-            (void) rebuildArrangementPlan(*track);
-            return false;
-        }
-        track->clipAudioEditUndoStates.pop_back();
-        track->clipAudioEditRedoStates.push_back({ current });
-        return true;
-    }
-    if (track == nullptr || track->audioEditUndoSources.empty())
-        return false;
-    const auto previous = track->audioEditUndoSources.back();
-    auto firstReader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-        formatManager_.createReaderFor(previous));
-    auto secondReader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-        formatManager_.createReaderFor(previous));
-    if (firstReader == nullptr || secondReader == nullptr)
-        return false;
-    const auto current = track->file;
-    track->audioEditUndoSources.pop_back();
-    track->audioEditRedoSources.push_back(current);
-    track->replaceSource(std::move(firstReader), std::move(secondReader),
-                         previous, readAheadThread_);
-    for (auto& clip : track->audioClips) {
-        for (auto& take : clip.takes)
-            if (take.sourceFile == current)
-                take.sourceFile = previous;
-        if (clip.sourceFile == current)
-            clip.sourceFile = previous;
-    }
-    for (auto& clip : track->launcherClips)
-        if (clip.sourceFile == current)
-            clip.sourceFile = previous;
-    return rebuildArrangementPlan(*track).wasOk()
-           && rebuildLauncherPlans(*track).wasOk();
-}
-
-bool AudioTrackController::redoTrackAudioEdit(const std::size_t index)
-{
-    auto* track = findTrack(index);
-    if (track != nullptr && !track->clipAudioEditRedoStates.empty()) {
-        const auto state = track->clipAudioEditRedoStates.back();
-        const auto found = std::find_if(
-            track->audioClips.begin(), track->audioClips.end(),
-            [&state](const auto& clip) { return clip.id == state.clip.id; });
-        if (found == track->audioClips.end())
-            return false;
-        const auto current = *found;
-        *found = state.clip;
-        if (rebuildArrangementPlan(*track).failed()) {
-            *found = current;
-            (void) rebuildArrangementPlan(*track);
-            return false;
-        }
-        track->clipAudioEditRedoStates.pop_back();
-        track->clipAudioEditUndoStates.push_back({ current });
-        return true;
-    }
-    if (track == nullptr || track->audioEditRedoSources.empty())
-        return false;
-    const auto next = track->audioEditRedoSources.back();
-    auto firstReader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-        formatManager_.createReaderFor(next));
-    auto secondReader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-        formatManager_.createReaderFor(next));
-    if (firstReader == nullptr || secondReader == nullptr)
-        return false;
-    const auto current = track->file;
-    track->audioEditRedoSources.pop_back();
-    track->audioEditUndoSources.push_back(current);
-    track->replaceSource(std::move(firstReader), std::move(secondReader),
-                         next, readAheadThread_);
-    for (auto& clip : track->audioClips) {
-        for (auto& take : clip.takes)
-            if (take.sourceFile == current)
-                take.sourceFile = next;
-        if (clip.sourceFile == current)
-            clip.sourceFile = next;
-    }
-    for (auto& clip : track->launcherClips)
-        if (clip.sourceFile == current)
-            clip.sourceFile = next;
-    return rebuildArrangementPlan(*track).wasOk()
-           && rebuildLauncherPlans(*track).wasOk();
-}
-
-bool AudioTrackController::canUndoTrackAudioEdit(const std::size_t index) const noexcept
-{
-    const auto* track = findTrack(index);
-    return track != nullptr
-           && (!track->clipAudioEditUndoStates.empty()
-               || !track->audioEditUndoSources.empty());
-}
-
-bool AudioTrackController::canRedoTrackAudioEdit(const std::size_t index) const noexcept
-{
-    const auto* track = findTrack(index);
-    return track != nullptr
-           && (!track->clipAudioEditRedoStates.empty()
-               || !track->audioEditRedoSources.empty());
-}
-
 cydaw::base::Result AudioTrackController::setTrackPlugin(const std::size_t index,
                                                    const cydaw::base::File& pluginFile,
                                                    std::size_t* const pluginIndex)
@@ -12881,10 +11612,31 @@ cydaw::base::Result AudioTrackController::setTrackPlugin(const std::size_t index
     return result;
 }
 
-cydaw::base::Result AudioTrackController::reloadTrackPlugin(std::size_t index,std::size_t plugin) {
-    auto* track=findTrack(index);if(!track)return cydaw::base::Result::fail("Unknown audio track");
-    auto* device=deviceManager_.getCurrentAudioDevice();auto result=track->gainPanSource.reloadPlugin(plugin,device?device->getCurrentSampleRate():48000,device?device->getCurrentBufferSizeSamples():512,track->channelCount);
-    refreshLatencyCompensation();return result;
+cydaw::base::Result AudioTrackController::reloadTrackPlugin(const std::size_t index, const std::size_t plugin,
+                                                            const cydaw::base::File& from, const bool keepState)
+{
+    auto* track = findTrack(index);
+    if (track == nullptr)
+        return cydaw::base::Result::fail("Unknown audio track");
+    auto* device = deviceManager_.getCurrentAudioDevice();
+    const auto result = track->gainPanSource.reloadPlugin(plugin, device != nullptr ? device->getCurrentSampleRate() : 48'000.0,
+                                                          cydaw::base::limit(1, 2'048, device != nullptr ? device->getCurrentBufferSizeSamples() : 512),
+                                                          track->channelCount, from, keepState);
+    refreshLatencyCompensation();
+    return result;
+}
+
+cydaw::base::Result AudioTrackController::addOfflineTrackPlugin(const std::size_t index, const cydaw::base::File& pluginFile,
+                                                                const cydaw::base::Text& name, const cydaw::base::MemoryBlock& state,
+                                                                const IsolatedPluginHost::Offline reason, const cydaw::base::Text& message,
+                                                                std::size_t* const pluginIndex)
+{
+    auto* track = findTrack(index);
+    if (track == nullptr)
+        return cydaw::base::Result::fail("Unknown audio track");
+    auto host = std::make_unique<IsolatedPluginHost>();
+    host->setOffline(pluginFile, name, state, reason, message);
+    return track->gainPanSource.addPluginHost(std::move(host), pluginIndex);
 }
 
 void AudioTrackController::clearTrackPlugin(const std::size_t index,
@@ -12950,8 +11702,10 @@ void AudioTrackController::pollPluginWorkers()
             for (auto& track : tracks_)
                 (void) track->gainPanSource.followDevice(rate, block, track->channelCount);
     }
-    for (auto& track : tracks_)
+    for (auto& track : tracks_) {
         track->gainPanSource.pollPluginHealth();
+        pluginStateEdits_ += track->gainPanSource.takePluginEdits() ? 1 : 0;
+    }
     for (auto& track : midiTracks_)
         if (auto* plugin = midiTrackPlugin(track->id); plugin && plugin->isRunning()) {
             const auto rate = track->synth.sampleRateHz.load();
@@ -12961,10 +11715,15 @@ void AudioTrackController::pollPluginWorkers()
                 (void) plugin->getCachedState(state);
                 (void) setMidiTrackPlugin(track->id, plugin->pluginFile(), &state);
             } else {
+                const auto edits = plugin->stateEdits();
                 plugin->pollWorkerHealth();
+                pluginStateEdits_ += plugin->stateEdits() > edits ? 1 : 0;
             }
         }
     refreshLatencyCompensation();
+    if (midiOutputs_ != nullptr)
+        if (auto* device = deviceManager_.getCurrentAudioDevice(); device != nullptr && device->getCurrentSampleRate() > 0.0)
+            midiOutputs_->setDelay(recordingLatencySamples(false) / device->getCurrentSampleRate());
 }
 
 cydaw::base::Result AudioTrackController::getTrackPluginState(const std::size_t index,
@@ -13095,9 +11854,10 @@ std::vector<AudioTrackController::MidiNote> AudioTrackController::midiNotes() co
     return {};
 }
 
-std::uint64_t AudioTrackController::addMidiTrack(cydaw::base::Text name)
+std::uint64_t AudioTrackController::addMidiTrack(cydaw::base::Text name, const std::uint64_t wantedId)
 {
-    const auto id = nextMidiTrackId_++;
+    const auto id = wantedId != 0 && findMidiTrack(wantedId) == nullptr ? wantedId : nextMidiTrackId_;
+    nextMidiTrackId_ = std::max(nextMidiTrackId_, id + 1);
     if (name.isEmpty())
         name = "Instrument " + cydaw::base::Text(static_cast<int>(midiTracks_.size() + 1));
     auto track = std::make_unique<MidiPlaybackTrack>(
@@ -13109,6 +11869,11 @@ std::uint64_t AudioTrackController::addMidiTrack(cydaw::base::Text name)
     if (liveMidiTrackId_.load(std::memory_order_acquire) == 0)
         (void) setLiveMidiTrack(id);
     publishMidiSequence(*midiTracks_.back());
+    if (arrangementPlays()) {
+        const cydaw::audio::TransportGate::Together together(gate_);
+        midiTracks_.back()->synth.join();
+        midiTracks_.back()->synth.setPlaying(true);
+    }
     refreshTrackGains();
     refreshLatencyCompensation();
     return id;
@@ -13129,7 +11894,6 @@ bool AudioTrackController::moveMidiTrack(const std::size_t fromIndex,
                        std::move(moving));
     refreshTrackGains();
     refreshLatencyCompensation();
-    clearMidiEditHistory();
     return true;
 }
 
@@ -13268,22 +12032,12 @@ bool AudioTrackController::removeMidiClip(const std::uint64_t trackId,
     auto* track = findMidiTrack(trackId);
     if (track == nullptr)
         return false;
-    const auto removingEditorPreview
-        = track->activeEditorClipId.load(std::memory_order_acquire)
-          == clipId;
-    if (removingEditorPreview)
-        track->synth.setPlaying(false);
     const auto previousSize = track->clips.size();
     std::erase_if(track->clips, [clipId](const auto& clip) {
         return clip.id == clipId;
     });
     if (track->clips.size() == previousSize)
         return false;
-    if (removingEditorPreview) {
-        track->activeEditorClipId.store(0, std::memory_order_release);
-        publishMidiTrackAutomation(*track);
-    }
-    clearMidiEditHistory();
     publishMidiSequence(*track);
     return true;
 }
@@ -13297,10 +12051,7 @@ bool AudioTrackController::setMidiClipLooping(
     if (clip == nullptr)
         return false;
     clip->looping = looping;
-    if (track->activeLauncherScene.load(std::memory_order_acquire) >= 0
-        || track->activeEditorClipId.load(std::memory_order_acquire)
-               == clipId)
-        track->synth.setLooping(looping);
+    publishMidiSequence(*track);
     return true;
 }
 
@@ -13332,10 +12083,6 @@ bool AudioTrackController::setMidiClipTimelineBounds(
     clip->loopEndBeats = loopEnd;
     clip->looping = looping;
     publishMidiSequence(*track);
-    if (track->activeLauncherScene.load(std::memory_order_acquire) >= 0) {
-        publishMidiClipPreviewSequence(*track, *clip);
-        track->synth.setLooping(looping);
-    }
     return true;
 }
 
@@ -13837,6 +12584,7 @@ bool AudioTrackController::endMidiEdit()
         return false;
     static constexpr std::size_t maximumHistorySize = 32;
     midiEditUndoStates_.push_back(previous);
+    ++midiEditSteps_;
     if (midiEditUndoStates_.size() > maximumHistorySize)
         midiEditUndoStates_.erase(midiEditUndoStates_.begin());
     midiEditRedoStates_.clear();
@@ -13860,8 +12608,11 @@ bool AudioTrackController::undoMidiEdit()
     const auto previous = midiEditUndoStates_.back();
     const auto current = captureMidiEditState(previous.trackId,
                                               previous.clipId);
-    if (current.trackId == 0 || !restoreMidiEditState(previous))
+    if (current.trackId == 0 || !restoreMidiEditState(previous)) {
+        // Its track or clip is gone: the step with it.
+        midiEditUndoStates_.pop_back();
         return false;
+    }
     midiEditUndoStates_.pop_back();
     midiEditRedoStates_.push_back(current);
     if (midiEditRedoStates_.size() > 32)
@@ -13876,8 +12627,10 @@ bool AudioTrackController::redoMidiEdit()
         return false;
     const auto next = midiEditRedoStates_.back();
     const auto current = captureMidiEditState(next.trackId, next.clipId);
-    if (current.trackId == 0 || !restoreMidiEditState(next))
+    if (current.trackId == 0 || !restoreMidiEditState(next)) {
+        midiEditRedoStates_.pop_back();
         return false;
+    }
     midiEditRedoStates_.pop_back();
     midiEditUndoStates_.push_back(current);
     if (midiEditUndoStates_.size() > 32)
@@ -13927,6 +12680,8 @@ cydaw::base::Result AudioTrackController::startMidiRecording(
     while (midiRecordingEvents_.tryPop(stale)) {}
     activeMidiRecordingNotes_.fill({});
     droppedMidiRecordingEvents_.store(0, std::memory_order_release);
+    if (auto* const device = deviceManager_.getCurrentAudioDevice(); device != nullptr && device->getCurrentSampleRate() > 0.0)
+        midiRecordingLate_.store(recordingLatencySamples(false) / device->getCurrentSampleRate(), std::memory_order_relaxed);
     midiRecordingTrackId_ = trackId;
     midiRecordingClipId_ = clipId;
     midiRecordQuantization_ = quantization;
@@ -13943,26 +12698,26 @@ cydaw::base::Result AudioTrackController::startMidiRecording(
     return cydaw::base::Result::ok();
 }
 
-bool AudioTrackController::enqueueMidiRecordingMessage(
-    const cydaw::midi::Message& message,
-    const double timelineSeconds) noexcept
+void AudioTrackController::recordLiveNote(const cydaw::midi::Message& message) noexcept
 {
-    if (!midiRecordingActive_.load(std::memory_order_acquire)
-        || !message.isNoteOnOrOff())
-        return false;
+    if (!message.isNoteOnOrOff() || !midiRecordingActive_.load(std::memory_order_acquire))
+        return;
+    {
+        // The simulator plays in its place.
+        const cydaw::base::SpinLock::ScopedLockType hold(midiGateLock_);
+        if (liveRoute_ == nullptr || liveRoute_->trackId == 0)
+            return;
+    }
     const MidiRecordingEvent event {
-        std::max(0.0, timelineSeconds),
+        masterOutput_.songAt(cydaw::midi::arrivalNanoseconds(message), midiRecordingLate_.load(std::memory_order_relaxed)),
         cydaw::base::limit(0.01f, 1.0f, message.getFloatVelocity()),
-        static_cast<std::uint8_t>(cydaw::base::limit(0, 127,
-                                               message.getNoteNumber())),
-        static_cast<std::uint8_t>(cydaw::base::limit(1, 16,
-                                               message.getChannel())),
+        static_cast<std::uint8_t>(cydaw::base::limit(0, 127, message.getNoteNumber())),
+        static_cast<std::uint8_t>(cydaw::base::limit(1, 16, message.getChannel())),
         message.isNoteOn()
     };
-    if (midiRecordingEvents_.tryPush(event))
-        return true;
-    droppedMidiRecordingEvents_.fetch_add(1, std::memory_order_relaxed);
-    return false;
+    const cydaw::base::SpinLock::ScopedLockType hold(midiRecordingLock_);
+    if (!midiRecordingEvents_.tryPush(event))
+        droppedMidiRecordingEvents_.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool AudioTrackController::pollMidiRecording()
@@ -13993,7 +12748,8 @@ bool AudioTrackController::pollMidiRecording()
                           || changed;
             const auto localBeat = beatAtTime(event.timelineSeconds)
                                    - clip->startBeats;
-            if (localBeat < -0.000001)
+            // A hair before the clip: its first note, played early.
+            if (localBeat < -0.125)
                 continue;
             const auto startBeat = quantiseRecordedBeat(
                 std::max(0.0, localBeat));
@@ -14015,7 +12771,7 @@ bool AudioTrackController::pollMidiRecording()
 
     if (midiRecordingActive_.load(std::memory_order_acquire)
         && isPlaying()) {
-        const auto now = position();
+        const auto now = masterOutput_.songAt(cydaw::midi::monotonicNanoseconds(), midiRecordingLate_.load(std::memory_order_relaxed));
         for (std::size_t index = 0;
              index < activeMidiRecordingNotes_.size(); ++index) {
             auto& active = activeMidiRecordingNotes_[index];
@@ -14057,7 +12813,7 @@ void AudioTrackController::stopMidiRecording(const bool commit)
         return;
     midiRecordingActive_.store(false, std::memory_order_release);
     (void) pollMidiRecording();
-    const auto stopTime = position();
+    const auto stopTime = masterOutput_.songAt(cydaw::midi::monotonicNanoseconds(), midiRecordingLate_.load(std::memory_order_relaxed));
     for (std::size_t index = 0;
          index < activeMidiRecordingNotes_.size(); ++index) {
         if (!activeMidiRecordingNotes_[index].active)
@@ -14116,10 +12872,8 @@ std::uint64_t AudioTrackController::addMidiAutomationPoint(
     if (track == nullptr)
         return 0;
     const auto id = track->nextAutomationId++;
-    const auto duration = std::max(
-        0.001, std::max(track->synth.length(), length()));
     track->automation.push_back(
-        { id, cydaw::base::limit(0.0, duration, timeSeconds),
+        { id, cydaw::base::limit(0.0, transportHorizonSeconds, timeSeconds),
           cydaw::base::limit(-60.0f, 12.0f, valueDb) });
     publishMidiTrackAutomation(*track);
     return id;
@@ -14137,9 +12891,7 @@ bool AudioTrackController::updateMidiAutomationPoint(
         [id](const auto& point) { return point.id == id; });
     if (found == track->automation.end())
         return false;
-    const auto duration = std::max(
-        0.001, std::max(track->synth.length(), length()));
-    found->timeSeconds = cydaw::base::limit(0.0, duration, timeSeconds);
+    found->timeSeconds = cydaw::base::limit(0.0, transportHorizonSeconds, timeSeconds);
     found->valueDb = cydaw::base::limit(-60.0f, 12.0f, valueDb);
     publishMidiTrackAutomation(*track);
     return true;
@@ -14215,7 +12967,7 @@ void AudioTrackController::replaceMidiAutomationPoints(const std::uint64_t track
     auto* track = findMidiTrack(trackId);
     if (track == nullptr)
         return;
-    tidyLane(points, track->nextAutomationId, std::max(track->synth.length(), length()),
+    tidyLane(points, track->nextAutomationId, transportHorizonSeconds,
              [](AutomationPoint& point) { point.valueDb = cydaw::base::limit(-60.0f, 12.0f, point.valueDb); });
     track->automation = std::move(points);
     publishMidiTrackAutomation(*track);
@@ -14239,8 +12991,7 @@ std::uint64_t AudioTrackController::addMidiClipAutomationPoint(
               [](const auto& left, const auto& right) {
                   return left.timeSeconds < right.timeSeconds;
               });
-    if (track->activeEditorClipId.load(std::memory_order_acquire)
-        == clipId)
+    if (playedMidiClip(*track) == clip)
         publishMidiClipAutomation(*track, *clip);
     return id;
 }
@@ -14266,8 +13017,7 @@ bool AudioTrackController::updateMidiClipAutomationPoint(
               [](const auto& left, const auto& right) {
                   return left.timeSeconds < right.timeSeconds;
               });
-    if (track->activeEditorClipId.load(std::memory_order_acquire)
-        == clipId)
+    if (playedMidiClip(*track) == clip)
         publishMidiClipAutomation(*track, *clip);
     return true;
 }
@@ -14288,8 +13038,7 @@ bool AudioTrackController::setMidiClipAutomationPointCurve(
         return false;
     found->curve = curve;
     found->curveAmount = cydaw::base::limit(-1.0f, 1.0f, curveAmount);
-    if (track->activeEditorClipId.load(std::memory_order_acquire)
-        == clipId)
+    if (playedMidiClip(*track) == clip)
         publishMidiClipAutomation(*track, *clip);
     return true;
 }
@@ -14307,9 +13056,7 @@ bool AudioTrackController::removeMidiClipAutomationPoint(
         return point.id == id;
     });
     const auto changed = clip->automation.size() != previousSize;
-    if (changed
-        && track->activeEditorClipId.load(std::memory_order_acquire)
-               == clipId)
+    if (changed && playedMidiClip(*track) == clip)
         publishMidiClipAutomation(*track, *clip);
     return changed;
 }
@@ -14384,6 +13131,24 @@ cydaw::base::Result AudioTrackController::setMidiTrackPlugin(
     }
     track->synth.needsAllNotesOff.store(true);
     track->synth.needsChase.store(true);
+    refreshLatencyCompensation();
+    return cydaw::base::Result::ok();
+}
+
+cydaw::base::Result AudioTrackController::setMidiTrackPluginOffline(const std::uint64_t trackId, const cydaw::base::File& pluginFile,
+                                                                    const cydaw::base::Text& name, const cydaw::base::MemoryBlock& state,
+                                                                    const IsolatedPluginHost::Offline reason,
+                                                                    const cydaw::base::Text& message)
+{
+    auto* track = findMidiTrack(trackId);
+    if (track == nullptr)
+        return cydaw::base::Result::fail("MIDI instrument track not found");
+    auto instrument = std::make_unique<MidiSynthEngine::HostedInstrument>();
+    instrument->host.setOffline(pluginFile, name, state, reason, message);
+    instrument->ports.push_back({ "Main", 0, 2, true });
+    instrument->audio.setSize(2, std::max(track->synth.blockSize.load(), 2048));
+    instrument->audio.clear();
+    mixerSource_.withIdleMixer([&] { track->synth.hosted.swap(instrument); });
     refreshLatencyCompensation();
     return cydaw::base::Result::ok();
 }
@@ -14478,10 +13243,13 @@ cydaw::base::Result AudioTrackController::setMidiTrackRackPad(const std::uint64_
     voices.filterCutoffHz = cydaw::base::limit(20.0f, 20'000.0f, voices.filterCutoffHz);
     // A pad's notes reach it already through the track's MIDI effects.
     voices.midiEffects.reset();
-    slot->plan.store(std::make_shared<const cydaw::engine::PolySynthGraphPlan>(voices));
+    const auto model = voices.synthModel;
+    MidiSynthEngine::makeVoicesReady(slot->synthesiser, model);
+    slot->plan.store(std::make_shared<const cydaw::engine::PolySynthGraphPlan>(std::move(voices)));
+    MidiSynthEngine::makeVoicesReady(slot->synthesiser, model);
     if (slot->effects.updateParameters(effects).wasOk())
         return cydaw::base::Result::ok();
-    slot->effects.prepare(track->synth.sampleRateHz.load(std::memory_order_acquire), track->synth.blockSize.load(std::memory_order_acquire), 2);
+    slot->effects.configure(track->synth.sampleRateHz.load(std::memory_order_acquire), track->synth.blockSize.load(std::memory_order_acquire), 2);
     return slot->effects.setGraph(effects);
 }
 
@@ -14608,6 +13376,63 @@ std::uint64_t AudioTrackController::liveMidiTrackId() const noexcept
     return liveMidiTrackId_.load(std::memory_order_acquire);
 }
 
+AudioTrackController::MidiClipRange AudioTrackController::midiClipRange(const MidiClip& clip, const double bpm) const noexcept
+{
+    constexpr auto shortest = 0.03125;
+    const auto start = cydaw::base::limit(0.0, std::max(0.0, clip.lengthBeats - shortest), clip.playStartBeats);
+    const auto end = std::max(start + shortest, std::min(clip.lengthBeats, clip.playEndBeats > start ? clip.playEndBeats : clip.lengthBeats));
+    const auto loopStart = cydaw::base::limit(start, std::max(start, end - shortest), clip.loopStartBeats);
+    const auto loopEnd = std::max(loopStart + shortest, std::min(end, clip.loopEndBeats > loopStart ? clip.loopEndBeats : end));
+    const auto beat = 60.0 / std::max(20.0, bpm);
+    return { start * beat, end * beat, loopStart * beat, loopEnd * beat };
+}
+
+const AudioTrackController::MidiClip* AudioTrackController::playedMidiClip(const MidiPlaybackTrack& track) const noexcept
+{
+    const auto id = track.editorClipId != 0 ? track.editorClipId : track.launched.scene >= 0 ? track.launched.clipId : 0;
+    return id != 0 ? findMidiClip(track, id) : nullptr;
+}
+
+void AudioTrackController::returnToArrangement(MidiPlaybackTrack& track, const double seconds, const bool plays)
+{
+    auto& synth = track.synth;
+    if (track.editorClipId != 0 || track.launched.scene != -1 || synth.orderPending()) {
+        track.editorClipId = 0;
+        track.launched = {};
+        track.before = {};
+        synth.beginPart();
+        publishMidiSequence(track);
+        publishMidiTrackAutomation(track);
+        synth.give(-1, std::numeric_limits<double>::quiet_NaN(), plays, false);
+    }
+    if (std::isfinite(seconds))
+        synth.setPosition(seconds);
+    else
+        synth.join();
+    synth.setPlaying(plays);
+}
+
+void AudioTrackController::launchMidiClip(MidiPlaybackTrack& track, const MidiClip& clip, const int sceneIndex,
+                                          const std::int64_t dueFrame)
+{
+    // Nothing of the launcher heard on it: silent until its time.
+    const auto quiet = activeMidiLauncherScene(track.id) < 0;
+    // At the tempo there will be then.
+    auto bpm = tempoNow();
+    if (dueFrame >= 0 && !tempoChanges_.empty()) {
+        const auto now = masterOutput_.place();
+        bpm = tempoMap().atBeat(beatAtTime(now.song + static_cast<double>(std::max<std::int64_t>(0, dueFrame - now.clock)) / now.rate)
+                                + 1.0e-6).bpm;
+    }
+    const auto range = midiClipRange(clip, bpm);
+    track.editorClipId = 0;
+    track.ask({ sceneIndex, clip.id, range.start, range.end, bpm });
+    track.synth.beginPart();
+    publishMidiClipPart(track, clip, bpm);
+    track.synth.give(dueFrame, range.start, true, quiet);
+    track.synth.setPlaying(true);
+}
+
 bool AudioTrackController::startMidiClipPreview(
     const std::uint64_t trackId, const std::uint64_t clipId,
     const int sceneIndex)
@@ -14618,54 +13443,33 @@ bool AudioTrackController::startMidiClipPreview(
     if (track == nullptr || clip == nullptr || sceneIndex < 0
         || sceneIndex >= maximumLauncherScenes)
         return false;
-
     setArrangementPlaybackEnabled(false);
-    const auto secondsPerBeat = 60.0 / std::max(20.0, tempoBpm_);
-    const auto playStart = cydaw::base::limit(
-        0.0, std::max(0.0, clip->lengthBeats - 0.03125),
-        clip->playStartBeats);
-    const auto playEnd = cydaw::base::limit(
-        playStart + 0.03125, clip->lengthBeats,
-        clip->playEndBeats > playStart ? clip->playEndBeats
-                                       : clip->lengthBeats);
-    const auto loopStart = cydaw::base::limit(
-        playStart, std::max(playStart, playEnd - 0.03125),
-        clip->loopStartBeats);
-    const auto loopEnd = cydaw::base::limit(
-        loopStart + 0.03125, playEnd,
-        clip->loopEndBeats > loopStart ? clip->loopEndBeats : playEnd);
-    track->synth.setPlaying(false);
-    track->activeEditorClipId.store(0, std::memory_order_release);
-    publishMidiClipPreviewSequence(*track, *clip);
-    publishMidiClipAutomation(*track, *clip);
-    track->synth.setTransportRange(playEnd * secondsPerBeat,
-                                   loopStart * secondsPerBeat,
-                                   loopEnd * secondsPerBeat);
-    track->synth.setLooping(clip->looping);
-    track->synth.setPosition(playStart * secondsPerBeat);
-    track->launcherStartSeconds.store(playStart * secondsPerBeat,
-                                      std::memory_order_release);
-    track->launcherEndSeconds.store(playEnd * secondsPerBeat,
-                                    std::memory_order_release);
-    track->activeLauncherScene.store(sceneIndex,
-                                     std::memory_order_release);
-    track->synth.setPlaying(true);
-    resetLatencyCompensation();
+    if (!masterOutput_.plays())
+        play();
+    const Launching together(*this);
+    launchMidiClip(*track, *clip, sceneIndex, launchDue());
     return true;
 }
 
 bool AudioTrackController::stopMidiClipPreview(
-    const std::uint64_t trackId)
+    const std::uint64_t trackId, const bool quantized)
 {
     auto* track = findMidiTrack(trackId);
     if (track == nullptr)
         return false;
-    track->synth.setPlaying(false);
-    track->activeEditorClipId.store(0, std::memory_order_release);
-    track->activeLauncherScene.store(-1, std::memory_order_release);
+    if (track->editorClipId == 0 && track->launched.scene < 0 && !track->synth.orderPending())
+        return true;
+    const Launching together(*this);
+    const auto due = quantized && masterOutput_.plays() ? launchDue() : -1;
+    if (due < 0 || activeMidiLauncherScene(trackId) < 0) {
+        returnToArrangement(*track, std::numeric_limits<double>::quiet_NaN(), arrangementPlays());
+        return true;
+    }
+    track->ask({ .scene = -2 });
+    track->synth.beginPart();
     publishMidiSequence(*track);
     publishMidiTrackAutomation(*track);
-    resetLatencyCompensation();
+    track->synth.give(due, std::numeric_limits<double>::quiet_NaN(), false, false);
     return true;
 }
 
@@ -14678,72 +13482,30 @@ bool AudioTrackController::startMidiClipEditorPreview(
                                         : nullptr;
     if (track == nullptr || clip == nullptr)
         return false;
-
-    const auto secondsPerBeat = 60.0 / std::max(20.0, tempoBpm_);
-    const auto playStart = cydaw::base::limit(
-        0.0, std::max(0.0, clip->lengthBeats - 0.03125),
-        clip->playStartBeats);
-    const auto playEnd = cydaw::base::limit(
-        playStart + 0.03125, clip->lengthBeats,
-        clip->playEndBeats > playStart ? clip->playEndBeats
-                                       : clip->lengthBeats);
-    const auto loopStart = cydaw::base::limit(
-        playStart, std::max(playStart, playEnd - 0.03125),
-        clip->loopStartBeats);
-    const auto loopEnd = cydaw::base::limit(
-        loopStart + 0.03125, playEnd,
-        clip->loopEndBeats > loopStart ? clip->loopEndBeats : playEnd);
-    const auto playStartSeconds = playStart * secondsPerBeat;
-    const auto playEndSeconds = playEnd * secondsPerBeat;
-    const auto loopStartSeconds = loopStart * secondsPerBeat;
-    const auto loopEndSeconds = loopEnd * secondsPerBeat;
-    auto position = cydaw::base::limit(playStartSeconds, playEndSeconds,
-                                 std::max(0.0, localStartSeconds));
-    if (clip->looping && position >= loopEndSeconds)
-        position = loopStartSeconds;
-
-    setArrangementPlaybackEnabled(false);
-    track->synth.setPlaying(false);
-    track->activeLauncherScene.store(-1, std::memory_order_release);
-    track->activeEditorClipId.store(clipId, std::memory_order_release);
-    publishMidiClipPreviewSequence(*track, *clip);
-    publishMidiClipAutomation(*track, *clip);
-    track->synth.setTransportRange(playEndSeconds, loopStartSeconds,
-                                   loopEndSeconds);
-    track->synth.setLooping(clip->looping);
+    // Alone: the song stops for it.
+    if (masterOutput_.plays())
+        stop();
+    const auto range = midiClipRange(*clip, tempoBpm_);
+    auto position = cydaw::base::limit(range.start, range.end, std::max(0.0, localStartSeconds));
+    if (clip->looping && position >= range.loopEnd)
+        position = range.loopStart;
+    const cydaw::audio::TransportGate::Together together(gate_);
+    track->launched = {};
+    track->before = {};
+    track->editorClipId = clipId;
+    track->synth.beginPart();
+    publishMidiClipPart(*track, *clip);
+    track->synth.give(-1, position, true, false);
     track->synth.setPosition(position);
-    track->synth.setPlaying(position < playEndSeconds);
-    resetLatencyCompensation();
-    return position < playEndSeconds;
-}
-
-bool AudioTrackController::seekMidiClipEditorPreview(
-    const std::uint64_t trackId, const std::uint64_t clipId,
-    const double localSeconds)
-{
-    auto* track = findMidiTrack(trackId);
-    const auto* clip = track != nullptr ? findMidiClip(*track, clipId)
-                                        : nullptr;
-    if (track == nullptr || clip == nullptr
-        || track->activeEditorClipId.load(std::memory_order_acquire)
-               != clipId)
-        return false;
-    const auto secondsPerBeat = 60.0 / std::max(20.0, tempoBpm_);
-    const auto start = clip->playStartBeats * secondsPerBeat;
-    const auto endBeat = clip->playEndBeats > clip->playStartBeats
-                             ? clip->playEndBeats : clip->lengthBeats;
-    const auto end = endBeat * secondsPerBeat;
-    track->synth.setPosition(cydaw::base::limit(start, end,
-                                          std::max(0.0, localSeconds)));
-    return true;
+    track->synth.setPlaying(position < range.end);
+    return position < range.end;
 }
 
 bool AudioTrackController::stopMidiClipEditorPreview(
     const std::uint64_t trackId)
 {
     auto* track = findMidiTrack(trackId);
-    if (track == nullptr
-        || track->activeEditorClipId.load(std::memory_order_acquire) == 0)
+    if (track == nullptr || track->editorClipId == 0)
         return false;
     return stopMidiClipPreview(trackId);
 }
@@ -14753,17 +13515,14 @@ bool AudioTrackController::isMidiClipEditorPreviewing(
 {
     const auto* track = findMidiTrack(trackId);
     return track != nullptr && clipId != 0 && track->synth.isPlaying()
-           && track->activeEditorClipId.load(std::memory_order_acquire)
-                  == clipId;
+           && track->editorClipId == clipId;
 }
 
 double AudioTrackController::midiClipEditorPreviewPositionSeconds(
     const std::uint64_t trackId) const noexcept
 {
     const auto* track = findMidiTrack(trackId);
-    return track != nullptr
-               && track->activeEditorClipId.load(std::memory_order_acquire)
-                      != 0
+    return track != nullptr && track->editorClipId != 0
                ? std::max(0.0, track->synth.position()) : -1.0;
 }
 
@@ -14771,22 +13530,25 @@ int AudioTrackController::activeMidiLauncherScene(
     const std::uint64_t trackId) const noexcept
 {
     const auto* track = findMidiTrack(trackId);
-    return track != nullptr && track->synth.isPlaying()
-               ? track->activeLauncherScene.load(std::memory_order_acquire)
-               : -1;
+    return track != nullptr && track->synth.isPlaying() ? std::max(-1, track->current().scene) : -1;
+}
+
+int AudioTrackController::pendingMidiLauncherScene(
+    const std::uint64_t trackId) const noexcept
+{
+    const auto* track = findMidiTrack(trackId);
+    return track != nullptr && !track->retuned && track->synth.orderPending() ? track->launched.scene : -1;
 }
 
 double AudioTrackController::midiLauncherClipPositionSeconds(
     const std::uint64_t trackId) const noexcept
 {
     const auto* track = findMidiTrack(trackId);
-    if (track == nullptr
-        || track->activeLauncherScene.load(std::memory_order_acquire) < 0)
+    if (track == nullptr || track->current().scene < 0)
         return 0.0;
-    return std::max(
-        0.0, track->synth.position()
-                 - track->launcherStartSeconds.load(
-                       std::memory_order_acquire));
+    // As the clip's own times are said: at the project's first tempo.
+    const auto& played = track->current();
+    return std::max(0.0, track->synth.position() - played.startSeconds) * (played.bpm > 0.0 ? played.bpm / tempoBpm_ : 1.0);
 }
 
 bool AudioTrackController::midiTrackVoiceLive(const std::uint64_t trackId, cydaw::engine::VoiceLive& out) const noexcept
@@ -14799,110 +13561,13 @@ float AudioTrackController::midiLauncherClipProgress(
     const std::uint64_t trackId) const noexcept
 {
     const auto* track = findMidiTrack(trackId);
-    if (track == nullptr
-        || track->activeLauncherScene.load(std::memory_order_acquire) < 0)
+    if (track == nullptr || track->current().scene < 0)
         return 0.0f;
-    const auto start = track->launcherStartSeconds.load(
-        std::memory_order_acquire);
-    const auto end = track->launcherEndSeconds.load(
-        std::memory_order_acquire);
+    const auto& played = track->current();
     return cydaw::base::limit(
         0.0f, 1.0f,
-        static_cast<float>((track->synth.position() - start)
-                           / std::max(0.000001, end - start)));
-}
-
-cydaw::base::Result AudioTrackController::selfTestMidiLauncherClip()
-{
-    AudioTrackController controller;
-    controller.clearMidiTracks();
-    const auto trackId = controller.addMidiTrack("Launcher MIDI");
-    auto tracks = controller.midiTracks();
-    if (tracks.empty())
-        return cydaw::base::Result::fail("Cannot create a MIDI launcher track");
-    for (const auto& clip : tracks.front().clips)
-        (void) controller.removeMidiClip(trackId, clip.id);
-
-    const auto clipId = controller.addMidiClip(
-        trackId, "Scene 4", 48.0, 4.0, false, 0xff4fd3ae);
-    const auto laterClipId = controller.addMidiClip(
-        trackId, "Scene 5", 64.0, 4.0, false, 0xff66b5ff);
-    if (clipId == 0 || laterClipId == 0
-        || controller.addMidiNote(trackId, clipId, 60, 0.0, 1.0,
-                                  0.8f) == 0
-        || controller.addMidiNote(trackId, laterClipId, 67, 0.0, 1.0,
-                                  0.8f) == 0)
-        return cydaw::base::Result::fail("Cannot populate MIDI launcher clips");
-
-    auto* track = controller.findMidiTrack(trackId);
-    if (track == nullptr)
-        return cydaw::base::Result::fail("MIDI launcher track disappeared");
-    auto graph = track->synth.instrumentPlan();
-    graph.enabled = true;
-    graph.attackSeconds = 0.0001f;
-    graph.decaySeconds = 0.0001f;
-    graph.sustainLevel = 1.0f;
-    graph.releaseSeconds = 0.01f;
-    graph.oscillatorLevel = 0.15f;
-    track->synth.setInstrumentGraph(graph);
-    track->synth.prepareToPlay(256, 48'000.0);
-
-    if (!controller.startMidiClipPreview(trackId, clipId, 3)) {
-        track->synth.releaseResources();
-        return cydaw::base::Result::fail("MIDI launcher clip did not start");
-    }
-    const auto expectedDuration = 4.0 * 60.0 / controller.tempo();
-    if (std::abs(track->synth.length() - expectedDuration) > 0.000001
-        || track->synth.position() > 0.000001) {
-        track->synth.releaseResources();
-        return cydaw::base::Result::fail(
-            "MIDI launcher preview did not use clip-local time");
-    }
-
-    cydaw::audio::SampleBuffer<float> rendered(2, 2'048);
-    rendered.clear();
-    track->synth.getNextAudioBlock(
-        { &rendered, 0, rendered.getNumSamples() });
-    const auto audible = rendered.getRMSLevel(
-        0, 0, rendered.getNumSamples());
-    const auto progressed = controller.midiLauncherClipProgress(trackId);
-    (void) controller.stopMidiClipPreview(trackId);
-
-    if (!controller.setMidiClipTimelineBounds(
-            trackId, clipId, 4.0, 0.5, 3.5, 1.0, 3.0, true)
-        || controller.addMidiNote(trackId, clipId, 64, 1.0, 1.0,
-                                  0.8f) == 0
-        || controller.addMidiClipAutomationPoint(
-               trackId, clipId, 0.0, -6.0f) == 0
-        || !controller.startMidiClipEditorPreview(
-               trackId, clipId, 0.75)) {
-        track->synth.releaseResources();
-        return cydaw::base::Result::fail(
-            "MIDI clip editor preview did not start");
-    }
-    const auto editorStartedLocally
-        = controller.isMidiClipEditorPreviewing(trackId, clipId)
-          && std::abs(controller.midiClipEditorPreviewPositionSeconds(trackId)
-                      - 0.75) < 0.000001;
-    const auto editorSequenceUsesClipTimeline
-        = std::abs(track->synth.length() - 1.75) < 0.000001;
-    const auto editorSeeked = controller.seekMidiClipEditorPreview(
-        trackId, clipId, 1.25);
-    rendered.clear();
-    track->synth.getNextAudioBlock(
-        { &rendered, 0, rendered.getNumSamples() });
-    const auto editorProgressed
-        = controller.midiClipEditorPreviewPositionSeconds(trackId) > 1.25;
-    (void) controller.stopMidiClipEditorPreview(trackId);
-    const auto arrangementRestored = track->synth.length()
-                                     > expectedDuration * 2.0;
-    track->synth.releaseResources();
-    if (audible <= 0.001f || progressed <= 0.0f
-        || !editorStartedLocally || !editorSequenceUsesClipTimeline
-        || !editorSeeked || !editorProgressed || !arrangementRestored)
-        return cydaw::base::Result::fail(
-            "MIDI launcher/editor playback was silent, unsynchronised, or did not restore arrangement");
-    return cydaw::base::Result::ok();
+        static_cast<float>((track->synth.position() - played.startSeconds)
+                           / std::max(0.000001, played.endSeconds - played.startSeconds)));
 }
 
 void AudioTrackController::setTimeSignature(const int numerator, const int denominator)
@@ -14912,7 +13577,6 @@ void AudioTrackController::setTimeSignature(const int numerator, const int denom
                                         || denominator == 32
                                     ? denominator
                                     : 4;
-    IsolatedPluginHost::setSessionMetre(timeSignatureNumerator_, timeSignatureDenominator_);
     publishTempoMap();
 }
 
@@ -14979,11 +13643,62 @@ void AudioTrackController::setTempo(const double beatsPerMinute)
 }
 
 double AudioTrackController::tempo() const noexcept { return tempoBpm_; }
+
+double AudioTrackController::tempoNow() const noexcept
+{
+    if (tempoChanges_.empty() || !masterOutput_.plays())
+        return tempoBpm_;
+    return tempoMap().atBeat(beatAtTime(masterOutput_.place().song)).bpm;
+}
+
+void AudioTrackController::followTempo()
+{
+    if (tempoChanges_.empty() || !masterOutput_.plays())
+        return;
+    const auto now = masterOutput_.place();
+    const auto bpm = tempoMap().atBeat(beatAtTime(now.song)).bpm;
+    // What it will be, and when: the next change, or the loop's start.
+    auto at = std::numeric_limits<double>::infinity();
+    auto next = bpm;
+    for (const auto& change : tempoChanges_)
+        if (const auto seconds = timeAtBeat(change.beat); seconds > now.song) {
+            at = seconds;
+            next = change.bpm;
+            break;
+        }
+    if (looping_ && arrangementPlaybackEnabled_.load(std::memory_order_acquire) && now.song < loopEndSeconds_ && loopEndSeconds_ <= at) {
+        at = loopEndSeconds_;
+        next = tempoMap().atBeat(beatAtTime(loopStartSeconds_)).bpm;
+    }
+    // Said a little ahead: it is then to the sample.
+    const auto soon = std::abs(next - bpm) > 1.0e-6 && at - now.song < 0.3;
+    for (auto& track : midiTracks_) {
+        if (track->editorClipId != 0 || track->launched.scene < 0 || track->synth.orderPending())
+            continue;
+        const auto* clip = findMidiClip(*track, track->launched.clipId);
+        if (clip == nullptr)
+            continue;
+        if (std::abs(track->launched.bpm - bpm) > 1.0e-6) {
+            // (Said too late: from now on.)
+            publishMidiClipPart(*track, *clip, bpm);
+        } else if (soon) {
+            auto same = track->launched;
+            same.bpm = next;
+            track->ask(same);
+            track->retuned = true;
+            track->synth.beginPart();
+            publishMidiClipPart(*track, *clip, next);
+            track->synth.give(now.clock + std::llround((at - now.song) * now.rate), std::numeric_limits<double>::quiet_NaN(), true, false,
+                              true);
+        }
+    }
+}
+
 double AudioTrackController::midiLengthSeconds() const noexcept
 {
     double lengthSeconds = 0.0;
     for (const auto& track : midiTracks_)
-        lengthSeconds = std::max(lengthSeconds, track->synth.length());
+        lengthSeconds = std::max(lengthSeconds, track->contentSeconds);
     return lengthSeconds;
 }
 
@@ -14996,7 +13711,7 @@ std::uint64_t AudioTrackController::addAutomationPoint(const std::size_t trackIn
         return 0;
     const auto id = track->nextAutomationId++;
     track->automation.push_back({ id,
-                                  cydaw::base::limit(0.0, track->clipSource->arrangementLengthSeconds(), timeSeconds),
+                                  cydaw::base::limit(0.0, transportHorizonSeconds, timeSeconds),
                                   cydaw::base::limit(-60.0f, 12.0f, valueDb) });
     publishTrackAutomation(*track);
     return id;
@@ -15015,7 +13730,7 @@ bool AudioTrackController::updateAutomationPoint(const std::size_t trackIndex,
     });
     if (found == track->automation.end())
         return false;
-    found->timeSeconds = cydaw::base::limit(0.0, track->clipSource->arrangementLengthSeconds(), timeSeconds);
+    found->timeSeconds = cydaw::base::limit(0.0, transportHorizonSeconds, timeSeconds);
     found->valueDb = cydaw::base::limit(-60.0f, 12.0f, valueDb);
     publishTrackAutomation(*track);
     return true;
@@ -15085,7 +13800,7 @@ void AudioTrackController::replaceAutomationPoints(const std::size_t trackIndex,
     auto* track = findTrack(trackIndex);
     if (track == nullptr)
         return;
-    tidyLane(points, track->nextAutomationId, track->clipSource->arrangementLengthSeconds(),
+    tidyLane(points, track->nextAutomationId, transportHorizonSeconds,
              [](AutomationPoint& point) { point.valueDb = cydaw::base::limit(-60.0f, 12.0f, point.valueDb); });
     track->automation = std::move(points);
     publishTrackAutomation(*track);
@@ -15114,7 +13829,7 @@ void AudioTrackController::replacePluginAutomationPoints(const std::size_t track
     } else if (parameterName.isNotEmpty()) {
         lane->parameterName = std::move(parameterName);
     }
-    tidyLane(points, track->nextPluginAutomationId, track->clipSource->arrangementLengthSeconds(),
+    tidyLane(points, track->nextPluginAutomationId, transportHorizonSeconds,
              [](PluginAutomationPoint& point) { point.normalisedValue = cydaw::base::limit(0.0f, 1.0f, point.normalisedValue); });
     lane->points = std::move(points);
     publishTrackPluginAutomation(*track);
@@ -15148,8 +13863,7 @@ std::uint64_t AudioTrackController::addPluginAutomationPoint(
 
     const auto id = track->nextPluginAutomationId++;
     lane->points.push_back({ id,
-                             cydaw::base::limit(0.0, track->clipSource->arrangementLengthSeconds(),
-                                          timeSeconds),
+                             cydaw::base::limit(0.0, transportHorizonSeconds, timeSeconds),
                              cydaw::base::limit(0.0f, 1.0f, normalisedValue) });
     publishTrackPluginAutomation(*track);
     return id;
@@ -15179,8 +13893,7 @@ bool AudioTrackController::updatePluginAutomationPoint(
     });
     if (point == lane->points.end())
         return false;
-    point->timeSeconds = cydaw::base::limit(0.0, track->clipSource->arrangementLengthSeconds(),
-                                      timeSeconds);
+    point->timeSeconds = cydaw::base::limit(0.0, transportHorizonSeconds, timeSeconds);
     point->normalisedValue = cydaw::base::limit(0.0f, 1.0f, normalisedValue);
     publishTrackPluginAutomation(*track);
     return true;
@@ -15285,22 +13998,24 @@ bool AudioTrackController::setLauncherClip(const std::size_t trackIndex,
                                            const double durationSeconds,
                                            const bool looping,
                                            const std::uint32_t colour,
-                                           const cydaw::base::File& sourceFile)
+                                           const cydaw::base::File& sourceFile,
+                                           const bool keepMissingSource)
 {
     auto* track = findTrack(trackIndex);
     if (track == nullptr || sceneIndex < 0 || sceneIndex >= maximumLauncherScenes)
         return false;
-    const auto resolvedSource = sourceFile.existsAsFile()
+    // No file named: the track's own. One named and missing is never
+    // replaced by another sound.
+    const auto resolvedSource = sourceFile != cydaw::base::File {}
                                     ? sourceFile
                                     : track->file;
-    auto reader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-        formatManager_.createReaderFor(resolvedSource));
-    if (reader == nullptr || reader->sampleRate <= 0.0
-        || reader->lengthInSamples <= 0)
+    const auto reader = openSource(resolvedSource);
+    if (reader == nullptr && (!keepMissingSource || resolvedSource == cydaw::base::File {}))
         return false;
-    const auto sourceLength = static_cast<double>(reader->lengthInSamples)
-                              / reader->sampleRate;
-    const auto minimumDuration = 1.0 / reader->sampleRate;
+    const auto sourceLength = reader != nullptr
+                                  ? static_cast<double>(reader->lengthInSamples) / reader->sampleRate
+                                  : std::max(0.0, sourceOffsetSeconds) + std::max(0.001, durationSeconds);
+    const auto minimumDuration = 1.0 / (reader != nullptr ? reader->sampleRate : 48'000.0);
     const auto offset = cydaw::base::limit(
         0.0, std::max(0.0, sourceLength - minimumDuration),
         sourceOffsetSeconds);
@@ -15509,16 +14224,12 @@ cydaw::base::Result AudioTrackController::replaceLauncherClipEvents(
     if (clip == track->launcherClips.end())
         return cydaw::base::Result::fail("Launcher clip not found");
     for (auto& event : events) {
-        auto reader = std::unique_ptr<cydaw::audio::AudioFormatReader>(
-            formatManager_.createReaderFor(event.sourceFile));
-        if (reader == nullptr || reader->sampleRate <= 0.0
-            || reader->lengthInSamples <= 0)
-            return cydaw::base::Result::fail(
-                tr("error.openAudio", "file",
-                   event.sourceFile.getFileName()));
+        // A sound whose file is missing keeps its place and its path.
+        const auto reader = openSource(event.sourceFile);
         event.sourceLengthSeconds
-            = static_cast<double>(reader->lengthInSamples)
-              / reader->sampleRate;
+            = reader != nullptr ? static_cast<double>(reader->lengthInSamples) / reader->sampleRate
+                                : std::max(event.sourceLengthSeconds,
+                                           std::max(0.0, event.sourceOffsetSeconds) + event.sourceDurationSeconds);
         if (event.id == 0)
             event.id = nextAudioEventId_++;
         else
@@ -16048,12 +14759,9 @@ bool AudioTrackController::clearLauncherClip(const std::size_t trackIndex,
     if (track->launcherClips.size() == previousSize)
         return false;
     if (track->clipSource->activeLauncherScene() == sceneIndex
-        || track->clipSource->pendingLauncherScene() == sceneIndex) {
-        track->transportSource.stop();
-        track->clipSource->clearLauncherClip();
-    }
-    track->clipSource->clearLauncherSceneSource(sceneIndex);
-    return true;
+        || track->clipSource->pendingLauncherScene() == sceneIndex)
+        (void) stopLauncherTrack(trackIndex, false);
+    return rebuildLauncherPlans(*track).wasOk();
 }
 
 bool AudioTrackController::setLauncherClipLanes(
@@ -16194,92 +14902,10 @@ bool AudioTrackController::launchClip(const std::size_t trackIndex,
         return false;
 
     setArrangementPlaybackEnabled(false);
-    if (!isPlaying())
+    if (!masterOutput_.plays())
         play();
-    // The arrangement's MIDI stops; a MIDI clip launched on another track
-    // goes on.
-    for (auto& midiTrack : midiTracks_)
-        if (midiTrack->activeLauncherScene.load(std::memory_order_acquire) < 0)
-            midiTrack->synth.setPlaying(false);
-    return scheduleLauncherClip(trackIndex, sceneIndex, launchDelaySeconds());
-}
-
-bool AudioTrackController::startLauncherClipPreview(
-    const std::size_t trackIndex, const int sceneIndex,
-    const double localStartSeconds)
-{
-    const auto clip = launcherClip(trackIndex, sceneIndex);
-    if (!clip.has_value())
-        return false;
-    setArrangementPlaybackEnabled(false);
-    if (!isPlaying())
-        play();
-    // Audition this clip through its real launcher track. Replacing the clip
-    // on the target track must not stop clips that are already running on
-    // other audio or MIDI tracks: the editor is part of the live launcher
-    // mix, not a solo preview bus.
-    return scheduleLauncherClip(trackIndex, sceneIndex, 0.0,
-                                cydaw::base::limit(clip->playStartSeconds,
-                                             clip->playEndSeconds,
-                                             localStartSeconds));
-}
-
-bool AudioTrackController::seekLauncherClip(
-    const std::size_t trackIndex, const int sceneIndex,
-    const double localSeconds)
-{
-    auto* track = findTrack(trackIndex);
-    const auto clip = launcherClip(trackIndex, sceneIndex);
-    if (track == nullptr || !clip.has_value())
-        return false;
-    const auto position = cydaw::base::limit(
-        clip->playStartSeconds, clip->playEndSeconds, localSeconds);
-    if (track->clipSource->activeLauncherScene() != sceneIndex) {
-        if (!startLauncherClipPreview(trackIndex, sceneIndex))
-            return false;
-    }
-    track->transportSource.setPosition(position);
-    return true;
-}
-
-bool AudioTrackController::launchScene(const int sceneIndex)
-{
-    if (sceneIndex < 0 || sceneIndex >= maximumLauncherScenes)
-        return false;
-
-    const auto hasClip = std::any_of(
-        tracks_.begin(), tracks_.end(), [sceneIndex](const auto& track) {
-            return std::any_of(
-                track->launcherClips.begin(), track->launcherClips.end(),
-                [sceneIndex](const auto& clip) {
-                    return clip.sceneIndex == sceneIndex;
-                });
-        });
-    if (!hasClip)
-        return false;
-    setArrangementPlaybackEnabled(false);
-    if (!isPlaying())
-        play();
-    for (auto& midiTrack : midiTracks_)
-        if (midiTrack->activeLauncherScene.load(std::memory_order_acquire) < 0)
-            midiTrack->synth.setPlaying(false);
-
-    const auto delaySeconds = launchDelaySeconds();
-    auto launched = false;
-    for (std::size_t trackIndex = 0; trackIndex < tracks_.size(); ++trackIndex) {
-        const auto hasTrackClip = std::any_of(
-            tracks_[trackIndex]->launcherClips.begin(),
-            tracks_[trackIndex]->launcherClips.end(),
-            [sceneIndex](const auto& clip) {
-                return clip.sceneIndex == sceneIndex;
-            });
-        launched = (hasTrackClip
-                        ? scheduleLauncherClip(trackIndex, sceneIndex,
-                                               delaySeconds)
-                        : scheduleLauncherStop(trackIndex, delaySeconds))
-                   || launched;
-    }
-    return launched;
+    const Launching together(*this);
+    return scheduleLauncherClip(trackIndex, sceneIndex, launchDue());
 }
 
 bool AudioTrackController::restartLauncherClips(const std::vector<ClipToRestart>& clips)
@@ -16287,23 +14913,27 @@ bool AudioTrackController::restartLauncherClips(const std::vector<ClipToRestart>
     if (clips.empty())
         return false;
     setArrangementPlaybackEnabled(false);
-    if (!isPlaying())
+    std::vector<std::function<bool()>> ready;
+    for (const auto& clip : clips)
+        if (const auto launched = clip.midi ? std::nullopt : launcherClip(clip.trackIndex, clip.sceneIndex))
+            ready.push_back(tracks_[clip.trackIndex]->clipSource->aboutToLaunch(clip.sceneIndex, launched->playStartSeconds));
+    await(ready, 150);
+    // With the transport's first frame, all of them.
+    const cydaw::audio::TransportGate::Together together(gate_);
+    if (!masterOutput_.plays())
         play();
-    // The arrangement's MIDI stays silent: only the clips play.
-    for (auto& midiTrack : midiTracks_) {
-        const auto restarts = std::any_of(clips.begin(), clips.end(), [&midiTrack](const auto& clip) {
-            return clip.midi && clip.midiTrackId == midiTrack->id;
-        });
-        if (!restarts && midiTrack->activeLauncherScene.load(std::memory_order_acquire) < 0)
-            midiTrack->synth.setPlaying(false);
-    }
+    const auto now = masterOutput_.place().clock;
     auto restarted = false;
     for (const auto& clip : clips) {
         if (clip.midi) {
-            restarted = startMidiClipPreview(clip.midiTrackId, clip.midiClipId, clip.sceneIndex) || restarted;
+            auto* track = findMidiTrack(clip.midiTrackId);
+            const auto* midiClip = track != nullptr ? findMidiClip(*track, clip.midiClipId) : nullptr;
+            if (midiClip == nullptr)
+                continue;
+            launchMidiClip(*track, *midiClip, clip.sceneIndex, now);
+            restarted = true;
         } else if (const auto launched = launcherClip(clip.trackIndex, clip.sceneIndex)) {
-            restarted = scheduleLauncherClip(clip.trackIndex, clip.sceneIndex, 0.0,
-                                             launched->playStartSeconds)
+            restarted = scheduleLauncherClip(clip.trackIndex, clip.sceneIndex, now, launched->playStartSeconds)
                         || restarted;
         }
     }
@@ -16313,13 +14943,18 @@ bool AudioTrackController::restartLauncherClips(const std::vector<ClipToRestart>
 bool AudioTrackController::stopLauncherTrack(
     const std::size_t trackIndex, const bool quantized)
 {
-    const auto* track = findTrack(trackIndex);
+    auto* track = findTrack(trackIndex);
     if (track == nullptr)
         return false;
-    if (!isPlaying())
-        play();
-    return scheduleLauncherStop(
-        trackIndex, quantized ? launchDelaySeconds() : 0.0);
+    auto& source = *track->clipSource;
+    if (source.activeLauncherScene() < 0 && source.pendingLauncherScene() < 0)
+        return true;
+    const Launching together(*this);
+    if (!masterOutput_.plays())
+        source.clearLauncherClip();
+    else
+        source.scheduleLauncherStop(quantized ? launchDue() : -1);
+    return true;
 }
 
 void AudioTrackController::beginArrangementBatch() noexcept
@@ -16332,63 +14967,28 @@ cydaw::base::Result AudioTrackController::endArrangementBatch()
     if (arrangementBatchDepth_ == 0 || --arrangementBatchDepth_ > 0)
         return cydaw::base::Result::ok();
     auto result = cydaw::base::Result::ok();
-    for (auto& track : tracks_) {
-        if (!track->arrangementPlanPending)
-            continue;
-        track->arrangementPlanPending = false;
-        const auto rebuilt = rebuildArrangementPlan(*track);
+    const auto keepFirst = [&result](const cydaw::base::Result& rebuilt) {
         if (result.wasOk() && rebuilt.failed())
             result = rebuilt;
+    };
+    for (auto& track : tracks_) {
+        if (std::exchange(track->arrangementPlanPending, false))
+            keepFirst(rebuildArrangementPlan(*track));
+        if (std::exchange(track->launcherPlansPending, false))
+            keepFirst(rebuildLauncherPlans(*track));
     }
     refreshTransportRanges();
     return result;
 }
 
-void AudioTrackController::stopTransportsTogether(
-    const std::function<bool(PlaybackTrack&)>& shouldStop)
-{
-    // AudioTransportSource::stop() sleeps until the audio callback has run
-    // once more and seen the flag: a block's worth, per transport, on the
-    // message thread. Eight tracks stopped one after the other was the
-    // eighty milliseconds every change between arrangement and launcher
-    // cost. Stopped together, they wait for the same block. The flags are
-    // atomic and the change message is posted, so a stop may run off the
-    // message thread.
-    std::vector<cydaw::audio::AudioTransportSource*> transports;
-    for (auto& track : tracks_)
-        if (track->transportSource.isPlaying() && shouldStop(*track))
-            transports.push_back(&track->transportSource);
-    if (transports.size() <= 1) {
-        for (auto* transport : transports)
-            transport->stop();
-        return;
-    }
-    std::vector<std::thread> stops;
-    stops.reserve(transports.size());
-    for (auto* transport : transports)
-        stops.emplace_back([transport] { transport->stop(); });
-    for (auto& stop : stops)
-        stop.join();
-}
-
 void AudioTrackController::stopLauncher()
 {
-    stopTransportsTogether([](PlaybackTrack& track) {
-        return track.clipSource->activeLauncherScene() >= 0
-               || track.clipSource->pendingLauncherScene() >= 0;
-    });
-    for (auto& track : tracks_)
-        track->clipSource->clearLauncherClip();
-    for (auto& track : midiTracks_) {
-        const auto wasLauncher = track->activeLauncherScene.load(
-            std::memory_order_acquire) >= 0;
-        track->synth.setPlaying(false);
-        track->activeLauncherScene.store(-1,
-                                         std::memory_order_release);
-        if (wasLauncher)
-            publishMidiSequence(*track);
-    }
-    resetLatencyCompensation();
+    const Launching together(*this);
+    for (std::size_t index = 0; index < tracks_.size(); ++index)
+        (void) stopLauncherTrack(index, false);
+    for (auto& track : midiTracks_)
+        if (track->launched.scene != -1 || track->current().scene >= 0)
+            (void) stopMidiClipPreview(track->id, false);
 }
 
 int AudioTrackController::activeLauncherScene(const std::size_t trackIndex) const noexcept
@@ -16421,14 +15021,6 @@ double AudioTrackController::launcherClipPositionSeconds(
     return 0.0;
 }
 
-bool AudioTrackController::launcherUsesDoubleDeckReadAhead(
-    const std::size_t trackIndex) const noexcept
-{
-    if (const auto* track = findTrack(trackIndex))
-        return track->clipSource->usesDoubleDeckReadAhead();
-    return false;
-}
-
 void AudioTrackController::setLaunchQuantization(
     const LaunchQuantization quantization) noexcept
 {
@@ -16444,214 +15036,162 @@ AudioTrackController::launchQuantization() const noexcept
     return launchQuantization_;
 }
 
-double AudioTrackController::launcherBoundaryDelaySeconds() const noexcept
+std::int64_t AudioTrackController::launchDue() const noexcept
 {
-    return launchDelaySeconds();
-}
-
-double AudioTrackController::quantizedLaunchDelaySeconds(
-    const double positionSeconds,
-    const double tempoBpm,
-    const LaunchQuantization quantization) noexcept
-{
-    double intervalBeats {};
-    switch (quantization) {
-        case LaunchQuantization::quarterBeat: intervalBeats = 0.25; break;
-        case LaunchQuantization::halfBeat: intervalBeats = 0.5; break;
-        case LaunchQuantization::oneBeat: intervalBeats = 1.0; break;
-        case LaunchQuantization::oneBar: intervalBeats = 4.0; break;
-        case LaunchQuantization::none: return 0.0;
-    }
-    const auto intervalSeconds = intervalBeats * 60.0 / cydaw::base::limit(20.0, 999.0, tempoBpm);
-    const auto position = std::max(0.0, positionSeconds);
-    auto phase = std::fmod(position, intervalSeconds);
-    if (phase < 0.0)
-        phase += intervalSeconds;
-    const auto tolerance = std::max(1.0e-7, intervalSeconds * 1.0e-7);
-    return phase <= tolerance || intervalSeconds - phase <= tolerance
-               ? 0.0
-               : intervalSeconds - phase;
-}
-
-double AudioTrackController::launchDelaySeconds() const noexcept
-{
-    if (!isPlaying() || launchQuantization_ == LaunchQuantization::none)
-        return 0.0;
-    const auto now = position();
-    const auto beat = beatAtTime(now);
+    if (launchingDue_)
+        return *launchingDue_;
+    if (!masterOutput_.plays() || launchQuantization_ == LaunchQuantization::none)
+        return -1;
+    const auto now = masterOutput_.place();
+    const auto beat = beatAtTime(now.song);
     const auto measure = tempoMap().measureAt(beat);
     const auto interval = launchQuantization_ == LaunchQuantization::oneBar ? measure.end - measure.start
         : launchQuantization_ == LaunchQuantization::oneBeat ? 1.0
         : launchQuantization_ == LaunchQuantization::halfBeat ? 0.5 : 0.25;
     const auto target = measure.start + std::ceil((beat - measure.start) / interval - 1.0e-7) * interval;
-    return std::max(0.0, timeAtBeat(std::min(target, measure.end)) - now);
+    return now.clock + std::max<std::int64_t>(0, std::llround((timeAtBeat(std::min(target, measure.end)) - now.song) * now.rate));
+}
+
+double AudioTrackController::nextLaunchSeconds() const noexcept
+{
+    const auto due = launchDue();
+    const auto now = masterOutput_.place();
+    return static_cast<double>(due < 0 ? now.clock : due) / now.rate;
 }
 
 bool AudioTrackController::scheduleLauncherClip(const std::size_t trackIndex,
                                                 const int sceneIndex,
-                                                const double delaySeconds,
+                                                const std::int64_t dueFrame,
                                                 const double localStartSeconds)
 {
     auto* track = findTrack(trackIndex);
-    if (track == nullptr)
+    if (track == nullptr
+        || std::ranges::none_of(track->launcherClips, [sceneIndex](const auto& clip) { return clip.sceneIndex == sceneIndex; }))
         return false;
-    const auto clip = std::find_if(track->launcherClips.begin(), track->launcherClips.end(),
-                                   [sceneIndex](const auto& candidate) {
-                                       return candidate.sceneIndex == sceneIndex;
-                                   });
-    if (clip == track->launcherClips.end())
-        return false;
-    track->clipSource->scheduleLauncherClip(sceneIndex,
-                                            clip->sourceOffsetSeconds,
-                                            clip->durationSeconds,
-                                            clip->looping,
-                                            delaySeconds,
-                                            localStartSeconds);
     if (!track->transportSource.isPlaying()) {
-        track->transportSource.setPosition(0.0);
+        track->transportSource.join();
         track->transportSource.start();
     }
-    resetLatencyCompensation();
+    track->clipSource->scheduleLauncherClip(sceneIndex, dueFrame, localStartSeconds);
     return true;
 }
 
-bool AudioTrackController::scheduleLauncherStop(
-    const std::size_t trackIndex, const double delaySeconds)
+// ---- The transport ----------------------------------------------------------------------
+
+bool AudioTrackController::arrangementPlays() const noexcept
 {
-    auto* track = findTrack(trackIndex);
-    if (track == nullptr)
-        return false;
-    track->clipSource->scheduleLauncherStop(delaySeconds);
-    if (!track->transportSource.isPlaying()) {
-        track->transportSource.setPosition(position());
-        track->transportSource.start();
-    }
-    return true;
+    return masterOutput_.plays() && arrangementPlaybackEnabled_.load(std::memory_order_acquire);
+}
+
+void AudioTrackController::await(const std::vector<std::function<bool()>>& ready, const int milliseconds)
+{
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+    while (std::ranges::any_of(ready, [](const auto& come) { return come && !come(); }) && std::chrono::steady_clock::now() < end)
+        cydaw::base::Thread::sleep(1);
+}
+
+void AudioTrackController::readAheadOf(const double seconds, const int milliseconds)
+{
+    if (!arrangementPlaybackEnabled())
+        return;
+    std::vector<std::function<bool()>> ready;
+    ready.reserve(tracks_.size());
+    for (auto& track : tracks_)
+        ready.push_back(track->clipSource->aboutToPlay(seconds));
+    await(ready, milliseconds);
+}
+
+void AudioTrackController::joinSession(PlaybackTrack& track)
+{
+    if (!masterOutput_.plays())
+        return;
+    if (arrangementPlaybackEnabled())
+        await({ track.clipSource->aboutToPlay(position()) }, 100);
+    const cydaw::audio::TransportGate::Together together(gate_);
+    track.transportSource.join();
+    track.transportSource.start();
 }
 
 void AudioTrackController::play()
 {
-    for (auto& track : midiTracks_) {
-        if (track->activeLauncherScene.load(
-                std::memory_order_acquire) >= 0
-            || track->activeEditorClipId.load(
-                   std::memory_order_acquire) != 0) {
-            track->synth.setPlaying(false);
-            track->activeLauncherScene.store(-1,
-                                             std::memory_order_release);
-            track->activeEditorClipId.store(0,
-                                            std::memory_order_release);
-            publishMidiSequence(*track);
-            publishMidiTrackAutomation(*track);
-        }
-    }
     refreshTransportRanges();
-    const auto sessionLength = std::max(transportLength(),
-                                        transportHorizonSeconds);
-    auto sessionPosition = position();
-    if (looping_ && sessionPosition >= loopEndSeconds_) {
-        setPosition(loopStartSeconds_);
-        sessionPosition = loopStartSeconds_;
-    } else if (sessionPosition >= sessionLength) {
-        const auto restart = looping_ ? loopStartSeconds_ : 0.0;
-        setPosition(restart);
-        sessionPosition = restart;
-    }
-
+    auto from = position();
+    if (looping_ && arrangementPlaybackEnabled() && from >= loopEndSeconds_)
+        from = loopStartSeconds_;
+    else if (from >= std::max(transportLength(), transportHorizonSeconds))
+        from = 0.0;
+    readAheadOf(from, 150);
+    // Every track in the same block, from the same frame.
+    const cydaw::audio::TransportGate::Together together(gate_);
+    masterOutput_.seek(from);
+    masterOutput_.play(true);
     for (auto& track : tracks_) {
         track->clipSource->clearLauncherClip();
-        track->transportSource.setPosition(
-            cydaw::base::limit(0.0, sessionLength, sessionPosition));
-        if (sessionPosition < sessionLength)
-            track->transportSource.start();
+        track->transportSource.setPosition(from);
+        track->transportSource.start();
     }
-    for (auto& track : midiTracks_) {
-        track->activeLauncherScene.store(-1,
-                                         std::memory_order_release);
-        track->activeEditorClipId.store(0,
-                                        std::memory_order_release);
-        track->synth.setPosition(sessionPosition);
-        track->synth.setPlaying(true);
-    }
-    masterOutput_.setClock(sessionPosition);
-    masterOutput_.setClockRunning(true);
+    for (auto& track : midiTracks_)
+        returnToArrangement(*track, from, arrangementPlaybackEnabled());
     NativeDspRuntime::setSessionPlaying(true);
     resetLatencyCompensation();
 }
 
 void AudioTrackController::stop()
 {
-    masterOutput_.setClockRunning(false);
     NativeDspRuntime::setSessionPlaying(false);
-    stopTransportsTogether([](PlaybackTrack&) { return true; });
-    for (auto& track : tracks_)
+    const auto at = position();
+    const cydaw::audio::TransportGate::Together together(gate_);
+    masterOutput_.play(false);
+    for (auto& track : tracks_) {
+        track->transportSource.stop();
         track->clipSource->clearLauncherClip();
-    for (auto& track : midiTracks_) {
-        const auto wasPreview = track->activeLauncherScene.load(
-                                    std::memory_order_acquire) >= 0
-                                || track->activeEditorClipId.load(
-                                       std::memory_order_acquire) != 0;
-        track->synth.setPlaying(false);
-        track->activeLauncherScene.store(-1,
-                                         std::memory_order_release);
-        track->activeEditorClipId.store(0,
-                                        std::memory_order_release);
-        if (wasPreview) {
-            publishMidiSequence(*track);
-            publishMidiTrackAutomation(*track);
-        }
     }
-    resetLatencyCompensation();
+    for (auto& track : midiTracks_)
+        returnToArrangement(*track, at, false);
 }
 
 void AudioTrackController::setPosition(const double seconds)
 {
-    const auto sessionLength = std::max(transportLength(),
-                                        transportHorizonSeconds);
-    const auto safePosition = cydaw::base::limit(
-        0.0, std::max(0.0, sessionLength), seconds);
-    masterOutput_.setClock(safePosition);
-    stopTransportsTogether([](PlaybackTrack& track) {
-        return track.clipSource->activeLauncherScene() >= 0
-               || track.clipSource->pendingLauncherScene() >= 0;
-    });
+    const auto to = cydaw::base::limit(0.0, std::max(transportLength(), transportHorizonSeconds),
+                                       std::isfinite(seconds) ? seconds : 0.0);
+    if (masterOutput_.plays())
+        readAheadOf(to, 60);
+    const cydaw::audio::TransportGate::Together together(gate_);
+    masterOutput_.seek(to);
     for (auto& track : tracks_) {
         track->clipSource->clearLauncherClip();
-        track->transportSource.setPosition(safePosition);
+        track->transportSource.setPosition(to);
     }
-    for (auto& track : midiTracks_) {
-        const auto wasPreview = track->activeLauncherScene.load(
-                                    std::memory_order_acquire) >= 0
-                                || track->activeEditorClipId.load(
-                                       std::memory_order_acquire) != 0;
-        track->activeLauncherScene.store(-1,
-                                         std::memory_order_release);
-        track->activeEditorClipId.store(0,
-                                        std::memory_order_release);
-        if (wasPreview) {
-            publishMidiSequence(*track);
-            publishMidiTrackAutomation(*track);
-        }
-        track->synth.setPosition(safePosition);
-    }
+    for (auto& track : midiTracks_)
+        returnToArrangement(*track, to, arrangementPlays());
     resetLatencyCompensation();
 }
 
 void AudioTrackController::setArrangementPlaybackEnabled(
     const bool enabled) noexcept
 {
-    if (enabled)
-        stopLauncher();
+    if (arrangementPlaybackEnabled_.load(std::memory_order_acquire) == enabled)
+        return;
+    if (enabled && masterOutput_.plays()) {
+        std::vector<std::function<bool()>> ready;
+        for (auto& track : tracks_)
+            ready.push_back(track->clipSource->aboutToPlay(position()));
+        await(ready, 60);
+    }
+    const cydaw::audio::TransportGate::Together together(gate_);
     arrangementPlaybackEnabled_.store(enabled, std::memory_order_release);
-    for (auto& track : tracks_)
+    // The loop is the arrangement's: the launcher's clips have their own.
+    gate_.setLoop(looping_ && enabled, loopStartSeconds_, loopEndSeconds_);
+    for (auto& track : tracks_) {
         track->clipSource->setArrangementPlaybackEnabled(enabled);
-    if (!enabled)
-        for (auto& track : midiTracks_) {
-            if (track->activeLauncherScene.load(
-                    std::memory_order_acquire) >= 0)
-                continue;
-            track->synth.setPlaying(false);
-        }
+        if (!enabled)
+            continue;
+        track->clipSource->clearLauncherClip();
+        track->transportSource.join();
+    }
+    for (auto& track : midiTracks_)
+        if (enabled || track->launched.scene < 0)
+            returnToArrangement(*track, std::numeric_limits<double>::quiet_NaN(), arrangementPlays());
 }
 
 bool AudioTrackController::arrangementPlaybackEnabled() const noexcept
@@ -16663,13 +15203,6 @@ void AudioTrackController::setLooping(const bool shouldLoop)
 {
     looping_ = shouldLoop;
     refreshTransportRanges();
-    for (auto& track : tracks_)
-        track->clipSource->setLooping(shouldLoop);
-    for (auto& track : midiTracks_)
-        if (track->activeLauncherScene.load(std::memory_order_acquire) < 0
-            && track->activeEditorClipId.load(std::memory_order_acquire)
-                   == 0)
-            track->synth.setLooping(shouldLoop);
 }
 
 void AudioTrackController::setLoopRange(const double startSeconds,
@@ -16705,8 +15238,43 @@ bool AudioTrackController::hasExplicitLoopRange() const noexcept
     return loopRangeExplicit_;
 }
 
-cydaw::base::Result AudioTrackController::startRecording(
-    const cydaw::base::File& destination, const double startDelaySeconds)
+int AudioTrackController::chainsResting() const noexcept
+{
+    auto resting = 0;
+    for (const auto& track : tracks_)
+        resting += track->gainPanSource.nativeResting() ? 1 : 0;
+    for (const auto& track : midiTracks_)
+        resting += track->synth.effects.resting() ? 1 : 0;
+    return resting;
+}
+
+void AudioTrackController::setParallelRendering(const bool on)
+{
+    mixerSource_.setHelpers(on ? cydaw::realtime::RenderCrew::fitting() : 0);
+}
+
+int AudioTrackController::recordingLatencySamples(const bool audio)
+{
+    auto* const device = deviceManager_.getCurrentAudioDevice();
+    auto late = mixLatencySamples() + masterOutput_.chainLatencySamples();
+    for (const auto& bus : virtualBusRouter_.buses())
+        if (bus.direction == VirtualBusDirection::output && bus.carriesMaster) {
+            late += virtualBusRouter_.latencySamples(bus.id);
+            break;
+        }
+    if (device != nullptr)
+        late += device->getOutputLatencyInSamples();
+    if (!audio)
+        return late;
+    if (const auto armed = armedAudioTrack(); armed && tracks_[*armed]->inputAfterEffects)
+        late += virtualBusRouter_.latencySamples(tracks_[*armed]->inputBusId);
+    if (device != nullptr)
+        late += device->getInputLatencyInSamples()
+                + static_cast<int>(std::lround(recordingOffsetMs_ * 0.001 * device->getCurrentSampleRate()));
+    return late;
+}
+
+cydaw::base::Result AudioTrackController::startRecording(const cydaw::base::File& destination)
 {
     auto busId = virtualBusRouter_.defaultInputBusId();
     auto afterEffects = true;
@@ -16721,32 +15289,11 @@ cydaw::base::Result AudioTrackController::startRecording(
                               virtualBusRouter_.graph(busId));
     else
         recorder_.setInputBus(std::nullopt);
-    return recorder_.start(destination, startDelaySeconds);
-}
-
-void AudioTrackController::scheduleRecordingStop(const double delaySeconds)
-{
-    recorder_.scheduleStop(delaySeconds);
+    return recorder_.start(destination, recordingLatencySamples(true));
 }
 
 void AudioTrackController::stopRecording() { recorder_.stop(); }
 bool AudioTrackController::isRecording() const noexcept { return recorder_.isRecording(); }
-bool AudioTrackController::hasRecordingSession() const noexcept
-{
-    return recorder_.hasSession();
-}
-bool AudioTrackController::recordingStarted() const noexcept
-{
-    return recorder_.hasStarted();
-}
-bool AudioTrackController::recordingStopPending() const noexcept
-{
-    return recorder_.stopPending();
-}
-bool AudioTrackController::recordingComplete() const noexcept
-{
-    return recorder_.recordingComplete();
-}
 
 cydaw::base::Result AudioTrackController::commitRecordedTake(
     const cydaw::base::File& recordedFile,
@@ -16819,7 +15366,7 @@ cydaw::base::Result AudioTrackController::startMasterExport(
         if (track->file == destination)
             return cydaw::base::Result::fail(tr("error.masterExportSource"));
 
-    const cydaw::base::ScopedLock audioLock(deviceManager_.getAudioCallbackLock());
+    const cydaw::audio::TransportGate::Together together(gate_);
     stop();
     setPosition(0.0);
     masterExportPreviousLooping_ = looping_;
@@ -16838,10 +15385,10 @@ cydaw::base::Result AudioTrackController::startMasterExport(
     return cydaw::base::Result::ok();
 }
 
-void AudioTrackController::prepareOfflineSession()
+void AudioTrackController::prepareOfflineSession(const double rate)
 {
     if (OfflineRender::current && !deviceManager_.getCurrentAudioDevice())
-        masterOutput_.prepareToPlay(512, 48000.0);
+        masterOutput_.prepareToPlay(512, rate);
 }
 
 namespace {
@@ -16849,14 +15396,8 @@ namespace {
 // Peak is a 4x estimate using three fractional phases of a windowed sinc.
 bool analyzeMaster(audio::AudioFormatReader& reader, ArrangementRender& job)
 {
-    const auto count = static_cast<int>(reader.lengthInSamples);
     constexpr int radius = 12;
-    audio::SampleBuffer<float> data(2, count + 2 * radius);
-    data.clear();
-    if (!reader.read(&data, radius, count, 0, true, true))
-        return false;
-    const float* channels[] = { data.getReadPointer(0) + radius, data.getReadPointer(1) + radius };
-    job.integratedLufs = engine::integratedLoudness(channels, 2, count, reader.sampleRate);
+    constexpr int block = 32'768;
     double kernel[3][2 * radius] {};
     for (int phase = 0; phase < 3; ++phase) {
         double sum = 0;
@@ -16867,24 +15408,39 @@ bool analyzeMaster(audio::AudioFormatReader& reader, ArrangementRender& job)
         for (auto& coefficient : kernel[phase])
             coefficient /= sum;
     }
+    engine::LoudnessMeter loudness(2, reader.sampleRate);
+    // A block with what the interpolation reads on each side of it.
+    audio::SampleBuffer<float> data(2, block + 2 * radius);
     double peak = 0, ll = 0, rr = 0, lr = 0;
-    for (int i = 0; i < count; ++i) {
-        if ((i % 4096) == 0 && job.state == ArrangementRender::State::cancelling)
+    for (std::int64_t at = 0; at < reader.lengthInSamples; at += block) {
+        if (job.state == ArrangementRender::State::cancelling)
             return false;
-        const double left = channels[0][i], right = channels[1][i];
-        ll += left * left;
-        rr += right * right;
-        lr += left * right;
-        for (const auto* channel : channels) {
-            peak = std::max(peak, std::abs(double(channel[i])));
-            for (const auto& phase : kernel) {
-                double interpolated = 0;
-                for (int tap = 0; tap < 2 * radius; ++tap)
-                    interpolated += phase[tap] * channel[i + tap - radius + 1];
-                peak = std::max(peak, std::abs(interpolated));
+        const auto count = static_cast<int>(std::min<std::int64_t>(block, reader.lengthInSamples - at));
+        // (Outside the file: silence.)
+        const auto before = static_cast<int>(std::min<std::int64_t>(radius, at));
+        const auto after = static_cast<int>(std::min<std::int64_t>(radius, reader.lengthInSamples - at - count));
+        data.clear();
+        if (!reader.read(&data, radius - before, before + count + after, at - before, true, true))
+            return false;
+        const float* channels[] = { data.getReadPointer(0) + radius, data.getReadPointer(1) + radius };
+        loudness.add(channels, count);
+        for (int i = 0; i < count; ++i) {
+            const double left = channels[0][i], right = channels[1][i];
+            ll += left * left;
+            rr += right * right;
+            lr += left * right;
+            for (const auto* channel : channels) {
+                peak = std::max(peak, std::abs(double(channel[i])));
+                for (const auto& phase : kernel) {
+                    double interpolated = 0;
+                    for (int tap = 0; tap < 2 * radius; ++tap)
+                        interpolated += phase[tap] * channel[i + tap - radius + 1];
+                    peak = std::max(peak, std::abs(interpolated));
+                }
             }
         }
     }
+    job.integratedLufs = loudness.integrated();
     job.truePeakDbtp = 20 * std::log10(std::max(peak, 1.e-9));
     job.hasCorrelation = ll > 0 && rr > 0;
     if (job.hasCorrelation)
@@ -16898,16 +15454,64 @@ struct OfflineDestination {
     std::unique_ptr<cydaw::audio::AudioFormatWriter> writer;
     std::int64_t frames {};
     std::size_t span {};
+    int bits { 24 };
+    std::uint64_t seed { 0x9e3779b97f4a7c15ull };
+    cydaw::audio::SampleBuffer<float> rounded;
 
-    bool open(const base::File& destination, int channels)
+    bool open(const base::File& destination, int channels, const ArrangementRender& job)
     {
+        using Options = cydaw::audio::AudioFormatWriterOptions;
+        bits = job.format == "ogg" ? 32 : job.bits;
         temp = std::make_unique<cydaw::base::TemporaryFile>(destination);
         auto stream = temp->getFile().createOutputStream();
+        if (stream == nullptr)
+            return false;
         std::unique_ptr<cydaw::base::OutputStream> bytes { std::move(stream) };
-        cydaw::integration::WaveFormat wav;
-        writer = wav.createWriterFor(bytes, cydaw::audio::AudioFormatWriterOptions()
-            .withNumChannels(channels).withSampleRate(ArrangementRender::rate).withBitsPerSample(24));
+        std::unique_ptr<cydaw::audio::AudioFormat> format;
+        if (job.format == "flac")
+            format = std::make_unique<cydaw::integration::FlacFormat>();
+        else if (job.format == "aiff")
+            format = std::make_unique<cydaw::integration::AiffFormat>();
+        else if (job.format == "ogg")
+            format = std::make_unique<cydaw::integration::OggFormat>();
+        else
+            format = std::make_unique<cydaw::integration::WaveFormat>();
+        auto options = Options().withNumChannels(channels).withSampleRate(job.rate).withBitsPerSample(job.format == "ogg" ? 24 : job.bits);
+        if (job.format == "ogg") {
+            // As good as the Foundry's.
+            if (const auto qualities = format->getQualityOptions().size(); qualities > 0)
+                options = options.withQualityOptionIndex(std::min(8, qualities - 1));
+        } else if (job.bits == 32) {
+            options = options.withSampleFormat(Options::SampleFormat::floatingPoint);
+        }
+        writer = format->createWriterFor(bytes, options);
         return writer != nullptr;
+    }
+
+    // `dithered`: rounded to 16 bits for the first time (what is copied from
+    // such a file was already). A noise of a bit each way hides the steps;
+    // silence stays silent.
+    bool write(const cydaw::audio::SampleBuffer<float>& audio, const int start, const int count, const bool dithered = true)
+    {
+        frames += count;
+        if (bits != 16 || !dithered)
+            return writer->writeFromAudioSampleBuffer(audio, start, count);
+        const auto channels = audio.getNumChannels();
+        if (rounded.getNumChannels() < channels || rounded.getNumSamples() < count)
+            rounded.setSize(channels, count);
+        const auto random = [this] {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            return static_cast<float>(static_cast<std::uint32_t>(seed >> 32)) * (1.0f / 4'294'967'296.0f);
+        };
+        for (int channel = 0; channel < channels; ++channel) {
+            const auto* from = audio.getReadPointer(channel, start);
+            auto* to = rounded.getWritePointer(channel);
+            for (int index = 0; index < count; ++index)
+                to[index] = from[index] == 0.0f ? 0.0f : from[index] + (random() - random()) * (1.0f / 32'768.0f);
+        }
+        return writer->writeFromAudioSampleBuffer(rounded, 0, count);
     }
 };
 
@@ -16915,21 +15519,23 @@ base::Result publishWaves(std::vector<OfflineDestination>& files, ArrangementRen
 {
     using Result = base::Result;
     using State = ArrangementRender::State;
-    // Close and check every staged WAV before publishing any destination.
+    // Close and check every staged file before publishing any destination.
     for (std::size_t i = 0; i < files.size(); ++i) {
         if (!files[i].writer->finish())
-            return Result::fail("Could not finalize the rendered WAV");
+            return Result::fail("Could not finalize the rendered file");
         files[i].writer.reset();
         auto stream = files[i].temp->getFile().createInputStream();
         integration::WaveFormat wav;
         std::unique_ptr<audio::AudioFormatReader> reader(wav.createReaderFor(stream.release(), true));
         audio::SampleBuffer<float> tail(job.outputs[i].channels, 1);
         if (!reader || reader->lengthInSamples != job.frames || reader->sampleRate != job.rate
-            || reader->bitsPerSample != 24 || static_cast<int>(reader->numChannels) != job.outputs[i].channels
+            // (The others' readers say what they decode to.)
+            || (job.format == "wav" && static_cast<int>(reader->bitsPerSample) != job.bits)
+            || static_cast<int>(reader->numChannels) != job.outputs[i].channels
             || !reader->read(&tail, 0, 1, job.frames - 1))
-            return Result::fail("The rendered WAV failed verification");
+            return Result::fail("The rendered file failed verification");
         if (job.analyze && !analyzeMaster(*reader, job))
-            return Result::fail("Could not analyze the rendered WAV");
+            return Result::fail("Could not analyze the rendered file");
     }
     auto expected = State::running;
     if (!job.state.compare_exchange_strong(expected, State::publishing))
@@ -16939,7 +15545,7 @@ base::Result publishWaves(std::vector<OfflineDestination>& files, ArrangementRen
             ? files[i].temp->getFile().moveToNewFile(job.outputs[i].file)
             : files[i].temp->overwriteTargetFileWithTemporary();
         if (!installed)
-            return Result::fail("Cannot install rendered WAV at " + job.outputs[i].file.getFullPathName());
+            return Result::fail("Cannot install the rendered file at " + job.outputs[i].file.getFullPathName());
     }
     job.modified = job.outputs.front().file.getLastModificationTime();
     return Result::ok();
@@ -16955,11 +15561,11 @@ base::Result extractPreview(ArrangementRender& job)
     integration::WaveFormat wav;
     std::unique_ptr<audio::AudioFormatReader> reader(wav.createReaderFor(stream.release(), true));
     if (!reader || reader->numChannels != 2 || reader->sampleRate != job.rate
-        || reader->bitsPerSample != 24 || reader->lengthInSamples != job.sourceFrames)
+        || reader->lengthInSamples != job.sourceFrames)
         return Result::fail("The original stereo master is no longer available");
     std::vector<OfflineDestination> files(1);
     auto& output = files.front();
-    if (!output.open(job.destination, 2))
+    if (!output.open(job.destination, 2, job))
         return Result::fail("Cannot create " + job.destination.getFullPathName());
     job.outputs.push_back({ job.destination, 2 });
     constexpr int block = 8192;
@@ -16971,9 +15577,8 @@ base::Result extractPreview(ArrangementRender& job)
                 return Result::fail("Preview cancelled");
             const auto count = static_cast<int>(std::min<long long>(block, end - at));
             if (!reader->read(&samples, 0, count, at)
-                || !output.writer->writeFromAudioSampleBuffer(samples, 0, count))
+                || !output.write(samples, 0, count, false))
                 return Result::fail("Could not extract the requested audio");
-            output.frames += count;
             job.progress = 0.99 * static_cast<double>(output.frames) / static_cast<double>(job.frames);
         }
     }
@@ -16993,8 +15598,10 @@ cydaw::base::Result AudioTrackController::renderOfflineWaves(const std::vector<O
         || job.ranges.empty() || job.frames <= 0)
         return Result::fail("Invalid offline render request");
 
+    // As the live callback does: numbers too small to hear are zero.
+    const cydaw::audio::ScopedNoDenormals noDenormals;
     constexpr int blockSize = 512;
-    constexpr double rate = ArrangementRender::rate;
+    const double rate = job.rate;
     struct Span { std::int64_t first, end; };
     std::vector<Span> spans;
     for (const auto& range : job.ranges)
@@ -17009,7 +15616,7 @@ cydaw::base::Result AudioTrackController::renderOfflineWaves(const std::vector<O
                         || std::ranges::any_of(clip.takes, isMediaSource)
                         || std::ranges::any_of(clip.versions, [&](const auto& version) { return version.file == target.file; });
                 }))
-                return Result::fail("The WAV destination is a source file of the current project");
+                return Result::fail("The destination is a source file of the current project");
         OfflineDestination output;
         auto channels = 2;
         if (target.track) {
@@ -17026,7 +15633,7 @@ cydaw::base::Result AudioTrackController::renderOfflineWaves(const std::vector<O
                 channels = track->channelCount;
             }
         }
-        if (!output.open(target.file, channels))
+        if (!output.open(target.file, channels, job))
             return Result::fail("Cannot create " + target.file.getFullPathName());
         job.outputs.push_back({ target.file, channels });
         files.push_back(std::move(output));
@@ -17043,9 +15650,7 @@ cydaw::base::Result AudioTrackController::renderOfflineWaves(const std::vector<O
             const auto begin = std::max(position, span.first + latency);
             const auto end = std::min(blockEnd, span.end + latency);
             if (end > begin) {
-                writeFailed |= !target.writer->writeFromAudioSampleBuffer(audio, static_cast<int>(begin - position),
-                                                                          static_cast<int>(end - begin));
-                target.frames += end - begin;
+                writeFailed |= !target.write(audio, static_cast<int>(begin - position), static_cast<int>(end - begin));
             }
             if (blockEnd < span.end + latency)
                 break;
@@ -17100,7 +15705,7 @@ cydaw::base::Result AudioTrackController::startMidiBounce(const std::uint64_t tr
         return cydaw::base::Result::fail("The track must be audible for a post-fader bounce");
     if (destination.existsAsFile())
         return cydaw::base::Result::fail("The bounce file already exists");
-    const cydaw::base::ScopedLock audioLock(deviceManager_.getAudioCallbackLock());
+    const cydaw::audio::TransportGate::Together together(gate_);
     const auto previousPosition = position();
     stop();
     const auto started = masterOutput_.startCapture(destination, duration, midiTrackLatencySamples(trackId));
@@ -17135,16 +15740,13 @@ cydaw::base::Result AudioTrackController::finishMasterExport()
     if (!masterOutput_.isCapturing())
         return cydaw::base::Result::fail(tr("error.masterExportInactive"));
     const auto destination = masterExportDestination_;
-    cydaw::audio::AudioFormatWriter::ThreadedWriter::Result result;
-    int dropped = 0;
-    bool complete = false;
+    const auto positionToRestore = bounceTrack_ != 0 ? bouncePreviousPosition_ : 0.0;
+    detachBounceTap();
+    const auto result = masterOutput_.stopCapture();
+    const auto dropped = masterOutput_.droppedBlockCount();
+    const auto complete = masterOutput_.captureComplete();
     {
-        const cydaw::base::ScopedLock audioLock(deviceManager_.getAudioCallbackLock());
-        const auto positionToRestore = bounceTrack_ != 0 ? bouncePreviousPosition_ : 0.0;
-        detachBounceTap();
-        result = masterOutput_.stopCapture();
-        dropped = masterOutput_.droppedBlockCount();
-        complete = masterOutput_.captureComplete();
+        const cydaw::audio::TransportGate::Together together(gate_);
         stop();
         setPosition(positionToRestore);
         setLooping(masterExportPreviousLooping_);
@@ -17164,11 +15766,11 @@ cydaw::base::Result AudioTrackController::finishMasterExport()
 void AudioTrackController::cancelMasterExport()
 {
     const auto destination = masterExportDestination_;
+    const auto positionToRestore = bounceTrack_ != 0 ? bouncePreviousPosition_ : 0.0;
+    detachBounceTap();
+    masterOutput_.stopCapture();
     {
-        const cydaw::base::ScopedLock audioLock(deviceManager_.getAudioCallbackLock());
-        const auto positionToRestore = bounceTrack_ != 0 ? bouncePreviousPosition_ : 0.0;
-        detachBounceTap();
-        masterOutput_.stopCapture();
+        const cydaw::audio::TransportGate::Together together(gate_);
         stop();
         setPosition(positionToRestore);
         setLooping(masterExportPreviousLooping_);
@@ -17202,25 +15804,14 @@ bool AudioTrackController::hasAudioFile() const noexcept { return !tracks_.empty
 
 bool AudioTrackController::isPlaying() const noexcept
 {
-    if(tracks_.empty()&&midiTracks_.empty())return masterOutput_.clockRunning();
-    return std::any_of(midiTracks_.begin(), midiTracks_.end(), [](const auto& track) {
-               return track->synth.isPlaying();
-           })
-           || std::any_of(tracks_.begin(), tracks_.end(), [](const auto& track) {
-                  return track->transportSource.isPlaying();
-              });
+    return masterOutput_.plays() || std::ranges::any_of(midiTracks_, [](const auto& track) {
+               return track->editorClipId != 0 && track->synth.isPlaying();
+           });
 }
 
 double AudioTrackController::position() const noexcept
 {
-    // Transport-only sessions still have the master audio clock.
-    if(tracks_.empty()&&midiTracks_.empty())return masterOutput_.clock();
-    double current = 0.0;
-    for (const auto& track : tracks_)
-        current = std::max(current, track->transportSource.getCurrentPosition());
-    for (const auto& track : midiTracks_)
-        current = std::max(current, track->synth.position());
-    return current;
+    return masterOutput_.place().song;
 }
 
 double AudioTrackController::length() const noexcept
@@ -17234,7 +15825,7 @@ double AudioTrackController::contentLength() const noexcept
     for (const auto& track : tracks_)
         longest = std::max(longest, track->clipSource->arrangementLengthSeconds());
     for (const auto& track : midiTracks_)
-        longest = std::max(longest, track->synth.length());
+        longest = std::max(longest, track->contentSeconds);
     if (midiRecordingTrackId_ != 0 && midiRecordingClipId_ != 0) {
         const auto* track = findMidiTrack(midiRecordingTrackId_);
         const auto* clip = track != nullptr
@@ -17270,12 +15861,7 @@ void AudioTrackController::refreshTransportRanges() noexcept
     for (auto& track : tracks_)
         track->clipSource->setTransportRange(
             sessionEnd, loopStartSeconds_, loopEndSeconds_);
-    for (auto& track : midiTracks_)
-        if (track->activeLauncherScene.load(std::memory_order_acquire) < 0
-            && track->activeEditorClipId.load(std::memory_order_acquire)
-                   == 0)
-            track->synth.setTransportRange(
-                sessionEnd, loopStartSeconds_, loopEndSeconds_);
+    gate_.setLoop(looping_ && arrangementPlaybackEnabled_.load(std::memory_order_acquire), loopStartSeconds_, loopEndSeconds_);
 }
 
 int AudioTrackController::droppedRecordingBlocks() const noexcept { return recorder_.droppedBlockCount(); }
@@ -17494,10 +16080,6 @@ bool AudioTrackController::restoreMidiEditState(const MidiEditState& state)
     for (const auto& note : clip->notes)
         nextMidiNoteId_ = std::max(nextMidiNoteId_, note.id + 1);
     publishMidiSequence(*track);
-    if (track->activeLauncherScene.load(std::memory_order_acquire) >= 0) {
-        publishMidiClipPreviewSequence(*track, *clip);
-        track->synth.setLooping(clip->looping);
-    }
     return true;
 }
 
@@ -17515,6 +16097,7 @@ void AudioTrackController::prepareMidiMutation(
     if (previous.trackId == 0)
         return;
     midiEditUndoStates_.push_back(previous);
+    ++midiEditSteps_;
     if (midiEditUndoStates_.size() > 32)
         midiEditUndoStates_.erase(midiEditUndoStates_.begin());
     midiEditRedoStates_.clear();
@@ -17633,37 +16216,23 @@ void assignExpressionChannels(Notes& notes)
 
 void AudioTrackController::publishMidiSequence(MidiPlaybackTrack& track)
 {
-    const auto editorClipId = track.activeEditorClipId.load(
-        std::memory_order_acquire);
-    if (editorClipId != 0) {
-        if (const auto* clip = findMidiClip(track, editorClipId)) {
-            const auto currentPosition = track.synth.position();
-            publishMidiClipPreviewSequence(track, *clip);
-            const auto secondsPerBeat = 60.0 / std::max(20.0, tempoBpm_);
-            const auto playStart = cydaw::base::limit(
-                0.0, std::max(0.0, clip->lengthBeats - 0.03125),
-                clip->playStartBeats);
-            const auto playEnd = cydaw::base::limit(
-                playStart + 0.03125, clip->lengthBeats,
-                clip->playEndBeats > playStart ? clip->playEndBeats
-                                               : clip->lengthBeats);
-            const auto loopStart = cydaw::base::limit(
-                playStart, std::max(playStart, playEnd - 0.03125),
-                clip->loopStartBeats);
-            const auto loopEnd = cydaw::base::limit(
-                loopStart + 0.03125, playEnd,
-                clip->loopEndBeats > loopStart ? clip->loopEndBeats
-                                               : playEnd);
-            track.synth.setTransportRange(playEnd * secondsPerBeat,
-                                          loopStart * secondsPerBeat,
-                                          loopEnd * secondsPerBeat);
-            track.synth.setLooping(clip->looping);
-            track.synth.setPosition(cydaw::base::limit(
-                playStart * secondsPerBeat, playEnd * secondsPerBeat,
-                currentPosition));
-            return;
-        }
-        track.activeEditorClipId.store(0, std::memory_order_release);
+    if (const auto* clip = playedMidiClip(track)) {
+        publishMidiClipPart(track, *clip);
+        // How long the arrangement is all the same.
+        track.contentSeconds = 0.0;
+        for (const auto& other : track.clips)
+            if (other.launcherScene < 0)
+                other.eachHeard([&](const auto&, double, const double end) {
+                    track.contentSeconds = std::max(track.contentSeconds, timeAtBeat(other.startBeats + end));
+                });
+        refreshTransportRanges();
+        return;
+    }
+    if (track.editorClipId != 0 || track.launched.scene >= 0) {
+        // Its clip is gone.
+        const cydaw::audio::TransportGate::Together together(gate_);
+        returnToArrangement(track, std::numeric_limits<double>::quiet_NaN(), arrangementPlays());
+        return;
     }
     // The arrangement plays its own clips; the launcher's wait to be
     // launched.
@@ -17677,24 +16246,24 @@ void AudioTrackController::publishMidiSequence(MidiPlaybackTrack& track)
     for (const auto& clip : track.clips) {
         if (clip.launcherScene >= 0)
             continue;
-        for (const auto& note : clip.notes) {
-            const auto clippedStartBeats = cydaw::base::limit(
-                0.0, clip.lengthBeats, note.startBeats);
-            const auto clippedEndBeats = cydaw::base::limit(
-                clippedStartBeats,
-                clip.lengthBeats,
-                note.startBeats + note.durationBeats);
-            const auto start = timeAtBeat(clip.startBeats + clippedStartBeats);
-            const auto end = timeAtBeat(clip.startBeats + clippedEndBeats);
-            scheduled->push_back({ note.noteNumber, start, end, note.velocity, 1, curvesOf(note), std::clamp(note.chance, 0.0f, 1.0f) });
+        // Its loop's turns included. (One note's curves serve all of them.)
+        const MidiNote* of = nullptr;
+        std::shared_ptr<const MidiSynthEngine::NoteCurves> curves;
+        clip.eachHeard([&](const MidiNote& note, const double from, const double until) {
+            if (std::exchange(of, &note) != &note)
+                curves = curvesOf(note);
+            const auto start = timeAtBeat(clip.startBeats + from);
+            const auto end = timeAtBeat(clip.startBeats + until);
+            scheduled->push_back({ note.noteNumber, start, end, note.velocity, 1, curves, std::clamp(note.chance, 0.0f, 1.0f) });
             lengthSeconds = std::max(lengthSeconds, end);
-        }
+        });
     }
     std::sort(scheduled->begin(), scheduled->end(), [](const auto& first, const auto& second) {
         return first.startSeconds < second.startSeconds;
     });
     assignExpressionChannels(*scheduled);
-    track.synth.setSequence(std::move(scheduled), lengthSeconds);
+    track.contentSeconds = lengthSeconds;
+    track.synth.setPart(std::move(scheduled), { .song = true });
     refreshTransportRanges();
 }
 
@@ -17712,7 +16281,9 @@ void AudioTrackController::publishMidiTrackAutomation(
         published->push_back({ point.timeSeconds, point.valueDb,
                                static_cast<int>(point.curve),
                                point.curveAmount, point.handles });
-    track.gainPanSource.setAutomation(std::move(published));
+    // A clip in the arrangement's place brings its own.
+    if (track.editorClipId == 0 && track.launched.scene < 0)
+        track.gainPanSource.setAutomation(std::move(published), track.synth.wantedSlot());
 }
 
 void AudioTrackController::publishMidiClipAutomation(
@@ -17721,32 +16292,34 @@ void AudioTrackController::publishMidiClipAutomation(
     auto published = std::make_shared<
         std::vector<GainAutomationPoint>>();
     published->reserve(clip.automation.size());
+    // (Its points are at the project's first tempo.)
+    const auto scale = track.editorClipId == 0 && track.launched.clipId == clip.id && track.launched.bpm > 0.0
+                           ? tempoBpm_ / track.launched.bpm : 1.0;
     for (const auto& point : clip.automation)
-        published->push_back({ point.timeSeconds, point.valueDb,
+        published->push_back({ point.timeSeconds * scale, point.valueDb,
                                static_cast<int>(point.curve),
                                point.curveAmount, point.handles });
     std::sort(published->begin(), published->end(),
               [](const auto& first, const auto& second) {
                   return first.timeSeconds < second.timeSeconds;
               });
-    track.gainPanSource.setAutomation(std::move(published));
+    track.gainPanSource.setAutomation(std::move(published), track.synth.wantedSlot());
 }
 
-void AudioTrackController::publishMidiClipPreviewSequence(
-    MidiPlaybackTrack& track, const MidiClip& clip)
+void AudioTrackController::publishMidiClipPart(
+    MidiPlaybackTrack& track, const MidiClip& clip, double bpm)
 {
     auto scheduled = std::make_shared<
         std::vector<MidiSynthEngine::ScheduledNote>>();
     scheduled->reserve(clip.notes.size());
-    const auto secondsPerBeat = 60.0 / std::max(20.0, tempoBpm_);
-    const auto playStart = cydaw::base::limit(
-        0.0, std::max(0.0, clip.lengthBeats - 0.03125),
-        clip.playStartBeats);
-    const auto playEnd = cydaw::base::limit(
-        playStart + 0.03125, clip.lengthBeats,
-        clip.playEndBeats > playStart ? clip.playEndBeats
-                                      : clip.lengthBeats);
-    const auto lengthSeconds = playEnd * secondsPerBeat;
+    // Launched: at the tempo in force where the song is.
+    if (bpm <= 0.0)
+        bpm = track.editorClipId != 0 ? tempoBpm_
+            : !tempoChanges_.empty() && track.synth.orderPending() && track.launched.bpm > 0.0 ? track.launched.bpm : tempoNow();
+    const auto secondsPerBeat = 60.0 / std::max(20.0, bpm);
+    const auto range = midiClipRange(clip, bpm);
+    const auto playStart = range.start / secondsPerBeat;
+    const auto playEnd = range.end / secondsPerBeat;
     for (const auto& note : clip.notes) {
         const auto clippedStartBeats = cydaw::base::limit(
             playStart, playEnd, note.startBeats);
@@ -17770,7 +16343,15 @@ void AudioTrackController::publishMidiClipPreviewSequence(
                   return first.startSeconds < second.startSeconds;
               });
     assignExpressionChannels(*scheduled);
-    track.synth.setSequence(std::move(scheduled), lengthSeconds);
+    track.synth.setPart(std::move(scheduled), { .endSeconds = range.end, .loopStartSeconds = range.loopStart,
+                                                .loopEndSeconds = range.loopEnd, .looping = clip.looping,
+                                                .beatSeconds = secondsPerBeat });
+    if (track.launched.clipId == clip.id) {
+        track.launched.startSeconds = range.start;
+        track.launched.endSeconds = range.end;
+        track.launched.bpm = bpm;
+    }
+    publishMidiClipAutomation(track, clip);
 }
 
 void AudioTrackController::publishAllMidiSequences()
@@ -17972,6 +16553,12 @@ cydaw::base::Result AudioTrackController::rebuildRouting()
     // its plugins'), and the latest path into the master.
     std::vector<int> arrival(nodes.size(), 0);
     std::vector<int> leaving(nodes.size(), 0);
+    std::vector<int> levels(nodes.size(), 0);
+    for (const auto index : order)
+        for (const auto& out : nodes[index].outputs)
+            if (out.to)
+                levels[*out.to] = std::max(levels[*out.to], levels[index] + 1);
+    std::ranges::stable_sort(order, {}, [&levels](const std::size_t index) { return levels[index]; });
     const auto routeArrival = [&](std::size_t index, const NodeOutput& out) {
         if (out.instrumentBus != 0 && nodes[index].midi)
             return std::min(maximumDelay, nodes[index].midi->synth.instrumentLatencySamples());
@@ -18017,6 +16604,21 @@ cydaw::base::Result AudioTrackController::rebuildRouting()
         delays.push_back({ from, to, bus, preFader, line, instrumentBus });
         return line;
     };
+    std::vector<EdgeLevel> heardLevels;
+    const auto levelOf = [&](const cydaw::audio::AudioSource* from, const cydaw::audio::AudioSource* to, const NodeOutput& out) {
+        EdgeLevel edge { from, to, out.bus, out.preFader, out.instrumentBus, out.hardware, out.hardwareAfterEffects, {} };
+        const auto same = [&edge](const EdgeLevel& other) {
+            return other.from == edge.from && other.to == edge.to && other.bus == edge.bus && other.preFader == edge.preFader
+                   && other.instrumentBus == edge.instrumentBus && other.hardware == edge.hardware && other.afterEffects == edge.afterEffects;
+        };
+        // (The second of two alike cables: a level of its own.)
+        if (const auto kept = std::ranges::find_if(edgeLevels_, same); kept != edgeLevels_.end() && std::ranges::none_of(heardLevels, same))
+            edge.heard = kept->heard;
+        else
+            edge.heard = std::make_shared<float>(-1.0f);
+        heardLevels.push_back(edge);
+        return edge.heard;
+    };
     const auto formatOf = [](const Node& node) { return node.audio != nullptr ? node.audio->channelCount : 2; };
     auto plan = std::make_shared<TrackMixer::Plan>();
     // The output buses tracks go to directly, a slot each.
@@ -18048,6 +16650,7 @@ cydaw::base::Result AudioTrackController::rebuildRouting()
             node.audio->gainPanSource.setInputDelaySamples(arrival[index]);
         if (node.midi != nullptr)
             node.midi->synth.setInputDelaySamples(arrival[index]);
+        node.fader->setSourceLatency(arrival[index] + (node.midi != nullptr ? node.midi->synth.effectLatencySamples() : 0));
 
         TrackMixer::Entry entry;
         entry.source = node.source;
@@ -18055,6 +16658,7 @@ cydaw::base::Result AudioTrackController::rebuildRouting()
         entry.fader = node.fader;
         entry.channels = formatOf(node);
         entry.captureLatency = leaving[index] + shared;
+        entry.level = levels[index];
         std::vector<const cydaw::audio::AudioSource*> destinations;
         auto preFader = false;
         for (const auto& out : node.outputs) {
@@ -18071,7 +16675,7 @@ cydaw::base::Result AudioTrackController::rebuildRouting()
                                       delayFor(node.source, to, out.bus, out.preFader, own,
                                                out.instrumentBus != 0 ? TrackMixer::maximumChannels : entry.channels,
                                                out.instrumentBus),
-                                      channels, hardware, out.instrumentBus });
+                                      channels, hardware, out.instrumentBus, levelOf(node.source, to, out) });
             preFader = preFader || (out.preFader && out.instrumentBus == 0);
             if (to != nullptr)
                 destinations.push_back(to);
@@ -18082,8 +16686,10 @@ cydaw::base::Result AudioTrackController::rebuildRouting()
         routingEdges_.emplace_back(node.source, std::move(destinations));
     }
     edgeDelays_ = std::move(delays);
+    edgeLevels_ = std::move(heardLevels);
     plannedLatencies_ = std::move(latencies);
     mixLatencySamples_.store(masterArrival, std::memory_order_release);
+    masterOutput_.setMixLatency(masterArrival);
     mixerSource_.setPlan(std::move(plan));
     refreshTrackGains();
     return cydaw::base::Result::ok();

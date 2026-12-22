@@ -31,17 +31,30 @@ public:
     void duplicateSelection();
     void splitSelectionAtPlayhead();
     void selectAll();
+    // The picked clips, of both kinds and any tracks, kept to be put
+    // elsewhere: at the playhead (or `at`) on the selected track and those
+    // under it, with the times and the tracks between them they had. A
+    // missing track is made.
+    bool copySelection();
+    void cutSelection();
+    void paste(std::optional<double> at = std::nullopt);
+    [[nodiscard]] bool canPaste() const noexcept { return !clipboard_.empty(); }
+    // For the control port: the same on clips it names ({action, clips, track,
+    // at, edge}); its answer, or a string saying what failed.
+    [[nodiscard]] cydaw::base::Value command(const cydaw::base::Value& request);
     void zoom(float factor, std::optional<float> anchorX = std::nullopt);
     void zoomToFit();
-    // Automation edits have their own history; these act when the last
-    // edit in the arrangement was one.
+    // Automation edits have their own history, MIDI clips moved, duplicated,
+    // deleted, cut or made in the arrangement theirs (the engine's
+    // arrangement history keeps audio clips only): the last one taken back or
+    // done again, whether there was one. Which history comes next is
+    // EditOrder's to know: how many steps each ever took.
     bool undoAutomation();
     bool redoAutomation();
-    // MIDI clips moved, duplicated, deleted or made in the arrangement (the
-    // engine's arrangement history keeps audio clips only): these act when the
-    // last edit there was one.
     bool undoMidiClips();
     bool redoMidiClips();
+    [[nodiscard]] std::uint64_t automationSteps() const noexcept { return automationSteps_; }
+    [[nodiscard]] std::uint64_t midiClipSteps() const noexcept { return midiClipSteps_; }
 
 private:
     struct ClipHit {
@@ -82,12 +95,23 @@ private:
     };
     [[nodiscard]] MidiClipsEdit midiClipsOf(const std::vector<TrackRef>& tracks) const;
     void restoreMidiClips(const MidiClipsEdit& edit);
-    // Kept before an edit of these tracks' MIDI clips.
+    // An edit of these tracks' MIDI clips: what they were kept before it (a
+    // track it also changes added on the way), and one step of the history
+    // after it, when something came of it.
     void rememberMidiClips(const std::vector<TrackRef>& tracks);
-    // A track the last kept edit also changes (a clip moved onto it).
     void alsoRememberMidiClips(const TrackRef& track);
-    // The last kept edit, when nothing came of it (a click that moved nothing).
-    void forgetUnchangedMidiClips();
+    void keepMidiClipsStep();
+    // Clips put on a track, one in place of another; the numbers of those added.
+    std::vector<std::uint64_t> addMidiClips(const TrackRef& track, std::vector<app::AudioTrackController::MidiClip> added);
+    bool replaceMidiClip(const TrackRef& track, app::AudioTrackController::MidiClip clip);
+    // The picked clips cut in two at a time.
+    void splitSelectionAt(double seconds);
+    void removeClips(const std::vector<ClipRef>& clips);
+    // The clips picked, audio and MIDI, in one step.
+    void colourSelection(std::uint32_t colour);
+    // Clips not of the arrangement any more leave the selection and the editor.
+    void forgetMissingClips();
+    void report(const cydaw::base::Text& message, bool error);
     // The instrument tracks of the clips picked.
     [[nodiscard]] std::vector<TrackRef> pickedMidiTracks() const;
 
@@ -128,6 +152,8 @@ private:
     void trackContextMenu();
     void beginDrag(Drag drag, const std::vector<ClipHit>& clips);
     void applyDrag(const std::vector<LaneHit>& lanes);
+    // The dragged edge of the clip held, put at a time.
+    void applyTrim(double seconds);
     void endDrag(const std::vector<LaneHit>& lanes);
     void createMidiClipAt(const TrackRef& track, double seconds);
     // A bus track's clip of automation alone (its lanes move the bus's
@@ -137,6 +163,8 @@ private:
     // companion holds it: the track becomes hybrid).
     void createAudioClipAt(const TrackRef& track, double seconds);
     void openInEditor(const ClipRef& clip);
+    // The items of a clip's menu and of an empty lane's: cut, copy, paste.
+    void clipboardMenu(bool onClip);
 
     [[nodiscard]] double secondsPerBeat() const;
     [[nodiscard]] double snap(double seconds, bool force = false) const;
@@ -149,6 +177,8 @@ private:
     Studio& studio_;
     UiState& state_;
     WaveformCache& waveforms_;
+    // The sounds the project names that are not there, this frame.
+    std::vector<cydaw::base::File> missingAudio_;
     ImGuiHost& host_;
 
     // Geometry of the last frame.
@@ -166,6 +196,8 @@ private:
         double offset {};
         double sourceDuration {};
         double lengthBeats {};
+        // A MIDI clip as it was: its left edge moved starts again from it.
+        app::AudioTrackController::MidiClip midi;
         double fadeIn {};
         double fadeOut {};
     };
@@ -208,16 +240,30 @@ private:
     std::optional<TrackRef> chooseLaneFor_;
     std::vector<AutomationEdit> automationUndo_;
     std::vector<AutomationEdit> automationRedo_;
-    bool automationLastEdit_ {};
+    std::uint64_t automationSteps_ {};
     std::vector<MidiClipsEdit> midiClipsUndo_;
     std::vector<MidiClipsEdit> midiClipsRedo_;
-    bool midiClipsLastEdit_ {};
+    std::uint64_t midiClipSteps_ {};
+    std::optional<MidiClipsEdit> midiClipsBefore_;
+    // What was copied: each clip with the track it was on, counted from the
+    // topmost one, and its start from the earliest one's.
+    struct CopiedClip {
+        int trackOffset {};
+        bool midi {};
+        double offsetSeconds {};
+        double offsetBeats {};
+        app::AudioTrackController::AudioClip audioClip;
+        app::AudioTrackController::MidiClip midiClip;
+    };
+    std::vector<CopiedClip> clipboard_;
     // Studio::trackRefsSerial when the edits above and the curve editors
     // were made: a track gone or another project, and they are dropped.
     std::uint64_t refsSerial_ {};
     void dropStaleRefs();
     std::optional<ClipRef> contextClip_;
     std::optional<TrackRef> contextTrack_;
+    // Where the empty lane was clicked for its menu.
+    double contextSeconds_ {};
     std::optional<TrackRef> renamingTrack_;
     char renameBuffer_[128] {};
     bool focusRename_ {};

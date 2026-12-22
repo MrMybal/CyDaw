@@ -8,6 +8,7 @@
 #include <cydaw/base/Text.h>
 #include "ProjectImport.h"
 #include "ProjectImportShared.h"
+#include <cydaw/base/PathTrust.h>
 
 #include <algorithm>
 #include <cmath>
@@ -16,6 +17,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <utility>
@@ -592,34 +594,46 @@ private:
             if (found != extracted_.end())
                 return found->second;
             const auto index = zip_.getIndexOfFileName(path, true);
-            if (index >= 0) {
+            const auto* entry = zip_.getEntry(index);
+            // Sounds only: nothing else of the archive is written on disk.
+            if (entry != nullptr && looksLikeAudio(fileNameOf(path))) {
+                const auto name = cydaw::base::File(shared::safeFileName(path));
                 if (mediaFolder_ == cydaw::base::File {}) {
                     mediaFolder_ = folder_.getChildFile(file_.getFileNameWithoutExtension() + "-media");
                     (void) mediaFolder_.createDirectory();
                 }
                 // Entries of one name in different folders get files of their own.
-                auto target = mediaFolder_.getChildFile(fileNameOf(path));
-                for (auto n = 2; claimedMedia_.count(target.getFullPathName()) > 0; ++n)
-                    target = mediaFolder_.getChildFile(cydaw::base::File(fileNameOf(path)).getFileNameWithoutExtension() + "-"
-                                                       + cydaw::base::Text(n) + cydaw::base::File(fileNameOf(path)).getFileExtension());
-                claimedMedia_.insert(target.getFullPathName());
+                auto target = mediaFolder_.getChildFile(name.getFileName());
+                for (auto n = 2; claimedMedia_.count(target.getFullPathName().toLowerCase()) > 0; ++n)
+                    target = mediaFolder_.getChildFile(name.getFileNameWithoutExtension() + "-" + cydaw::base::Text(n)
+                                                       + name.getFileExtension());
+                claimedMedia_.insert(target.getFullPathName().toLowerCase());
                 std::unique_ptr<cydaw::base::InputStream> stream(zip_.createStreamForEntry(index));
                 if (stream != nullptr) {
                     // Extracted before from this very entry (same size and
                     // date): kept. A stem rendered again has another date.
-                    const auto* entry = zip_.getEntry(index);
-                    const auto same = target.existsAsFile() && entry != nullptr
+                    const auto same = target.existsAsFile()
                                       && target.getSize() == entry->uncompressedSize
                                       && target.getLastModificationTime() == entry->fileTime;
                     if (!same) {
+                        if (!extraction_.take(entry->uncompressedSize, mediaFolder_)) {
+                            out_.warnings.addIfNotAlreadyThere("Some sounds of the project were left in it: unpacked, they are far larger "
+                                                               "than the project, or than the room left on the disk.");
+                            out_.missingFiles.addIfNotAlreadyThere(path);
+                            return {};
+                        }
                         (void) target.deleteFile();
+                        auto written = std::int64_t { -1 };
                         {
                             cydaw::base::FileOutputStream output(target);
                             if (output.openedOk())
-                                output.writeFromInputStream(*stream, -1);
+                                written = output.writeFromInputStream(*stream, entry->uncompressedSize);
                         }
-                        if (entry != nullptr)
+                        // Cut short or damaged: not kept as if it were whole.
+                        if (written == entry->uncompressedSize)
                             (void) target.setLastModificationTime(entry->fileTime);
+                        else
+                            (void) target.deleteFile();
                     }
                     if (target.existsAsFile()) {
                         extracted_[path] = target;
@@ -628,10 +642,7 @@ private:
                 }
             }
         }
-        const auto resolved = resolveProjectAudioFile(folder_, path);
-        if (resolved == cydaw::base::File {})
-            out_.missingFiles.addIfNotAlreadyThere(path);
-        return resolved;
+        return shared::audioFile(folder_, path, out_);
     }
 
     void settleKinds()
@@ -651,6 +662,7 @@ private:
     std::map<cydaw::base::Text, int> trackIndexById_;
     std::map<cydaw::base::Text, cydaw::base::File> extracted_;
     std::set<cydaw::base::Text> claimedMedia_;
+    shared::ExtractionLimit extraction_ { file_ };
     std::vector<bool> kindDecided_;
 };
 
@@ -971,10 +983,15 @@ public:
         if (zip.getNumEntries() == 0)
             return cydaw::base::Result::fail("Not a Studio One song (no zip entries): " + file_.getFullPathName());
         std::vector<std::pair<cydaw::base::Text, std::unique_ptr<cydaw::base::XmlElement>>> documents;
+        // All its documents together: a song holds a few dozen.
+        auto left = std::int64_t { 512 } * 1024 * 1024;
         for (auto index = 0; index < zip.getNumEntries(); ++index) {
             const auto* entry = zip.getEntry(index);
             if (entry == nullptr || !entry->filename.endsWithIgnoreCase(".xml"))
                 continue;
+            if (entry->uncompressedSize > left || documents.size() >= 4'096)
+                return cydaw::base::Result::fail("The song's documents are too large: " + file_.getFileName());
+            left -= entry->uncompressedSize;
             std::unique_ptr<cydaw::base::InputStream> stream(zip.createStreamForEntry(index));
             if (stream == nullptr)
                 continue;
@@ -2285,11 +2302,11 @@ cydaw::base::Text supportedProjectWildcard()
     return patterns.joinIntoString(";");
 }
 
-cydaw::base::File resolveProjectAudioFile(const cydaw::base::File& projectFolder, const cydaw::base::Text& rawPath)
+namespace {
+
+cydaw::base::Text plainPath(const cydaw::base::Text& rawPath)
 {
     auto path = rawPath.trim();
-    if (path.isEmpty())
-        return {};
     if (path.startsWithIgnoreCase("file://")) {
         path = cydaw::base::Url::removeEscapeChars(path.fromFirstOccurrenceOf("file://", false, true));
         while (path.startsWith("/") && path.length() > 2 && path[2] == ':')
@@ -2298,26 +2315,81 @@ cydaw::base::File resolveProjectAudioFile(const cydaw::base::File& projectFolder
 #if !defined(_WIN32)
     path = path.replaceCharacter('\\', '/');
 #endif
-    if (cydaw::base::File::isAbsolutePath(path)) {
-        const cydaw::base::File absolute(path);
-        if (absolute.existsAsFile())
-            return absolute;
-    }
-    if (projectFolder.isDirectory()) {
-        const auto relative = projectFolder.getChildFile(path);
-        if (relative.existsAsFile())
-            return relative;
-        const auto name = fileNameOf(path);
-        if (name.isNotEmpty()) {
-            cydaw::base::Array<cydaw::base::File> matches;
-            projectFolder.findChildFiles(matches, cydaw::base::File::findFiles, true, name);
-            if (!matches.isEmpty()) {
-                matches.sort();
-                return matches[0];
+    return path;
+}
+
+// The audio files under a project's folder by name, read once per import: a
+// project with many files gone would otherwise have the whole folder (a
+// downloads folder, a disk) read again for each of them.
+class FolderIndex {
+public:
+    [[nodiscard]] cydaw::base::File find(const cydaw::base::File& folder, const cydaw::base::Text& name)
+    {
+        const std::scoped_lock lock(mutex_);
+        if (!(folder == folder_)) {
+            files_.clear();
+            folder_ = folder;
+            auto seen = 0;
+            for (const auto& entry : cydaw::base::RangedDirectoryIterator(folder, true, "*", cydaw::base::File::findFiles)) {
+                if (++seen > mostFiles)
+                    break;
+                const auto& file = entry.getFile();
+                if (!looksLikeAudio(file.getFileName()))
+                    continue;
+                // The first by path, whatever the order of the disk.
+                auto& kept = files_[file.getFileName().toLowerCase()];
+                if (kept == cydaw::base::File {} || file.getFullPathName() < kept.getFullPathName())
+                    kept = file;
             }
         }
+        const auto found = files_.find(name.toLowerCase());
+        return found != files_.end() && found->second.existsAsFile() ? found->second : cydaw::base::File {};
     }
-    return {};
+    void forget()
+    {
+        const std::scoped_lock lock(mutex_);
+        folder_ = {};
+        files_.clear();
+    }
+
+private:
+    static constexpr int mostFiles = 500'000;
+    std::mutex mutex_;
+    cydaw::base::File folder_;
+    std::map<cydaw::base::Text, cydaw::base::File> files_;
+};
+
+FolderIndex& folderIndex()
+{
+    static FolderIndex index;
+    return index;
+}
+
+} // namespace
+
+bool serverRefused(const cydaw::base::File& projectFolder, const cydaw::base::Text& path)
+{
+    const auto host = cydaw::base::path_trust::networkHost(plainPath(path));
+    return host.isNotEmpty() && host != cydaw::base::path_trust::networkHost(projectFolder.getFullPathName());
+}
+
+cydaw::base::File resolveProjectAudioFile(const cydaw::base::File& projectFolder, const cydaw::base::Text& rawPath)
+{
+    const auto path = plainPath(rawPath);
+    if (path.isEmpty())
+        return {};
+    if (!serverRefused(projectFolder, path)) {
+        if (cydaw::base::File::isAbsolutePath(path)) {
+            const cydaw::base::File absolute(path);
+            if (absolute.existsAsFile())
+                return absolute;
+        }
+        if (projectFolder.isDirectory())
+            if (const auto relative = projectFolder.getChildFile(path); relative.existsAsFile())
+                return relative;
+    }
+    const auto name = fileNameOf(path);
+    return name.isNotEmpty() && projectFolder.isDirectory() ? folderIndex().find(projectFolder, name) : cydaw::base::File {};
 }
 
 cydaw::base::Result importDawProject(const cydaw::base::File& file, ImportedProject& out)
@@ -2348,10 +2420,13 @@ cydaw::base::Result importBitwigProject(const cydaw::base::File& file, ImportedP
     return reader.read();
 }
 
-cydaw::base::Result importProjectFile(const cydaw::base::File& file, ImportedProject& out)
+namespace {
+
+cydaw::base::Result readProjectFile(const cydaw::base::File& file, ImportedProject& out)
 {
     if (!file.existsAsFile())
         return cydaw::base::Result::fail("No file at " + file.getFullPathName());
+    folderIndex().forget();
     const auto extension = file.getFileExtension().toLowerCase();
     auto result = cydaw::base::Result::fail("Unsupported project format \"" + extension + "\"; CyDAW reads "
                                      + supportedProjectExtensions().joinIntoString(", "));
@@ -2387,6 +2462,19 @@ cydaw::base::Result importProjectFile(const cydaw::base::File& file, ImportedPro
     for (auto& track : out.tracks)
         track.name = uniqueName(used, track.name, (track.midi ? "Inst " : "Audio ") + cydaw::base::Text(++index));
     return cydaw::base::Result::ok();
+}
+
+} // namespace
+
+cydaw::base::Result importProjectFile(const cydaw::base::File& file, ImportedProject& out)
+{
+    // The studio reads it on a thread of its own, where an exception (a name
+    // the system refuses, no memory left for a damaged count) would end CyDaw.
+    try {
+        return readProjectFile(file, out);
+    } catch (const std::exception& error) {
+        return cydaw::base::Result::fail("This project cannot be read: " + cydaw::base::Text(error.what()));
+    }
 }
 
 cydaw::base::Text describeImportedProject(const ImportedProject& project)

@@ -44,6 +44,11 @@ class ModeProcessing final : public app::ModeProcessor
     // An input's effects as a graph that renders on any thread (createVst3RuntimeState); void when none.
     [[nodiscard]] cydaw::base::Value inputRuntimeState(std::uint64_t id) const;
     void selectMaster();
+    // Before it goes: asks about a script being written in it (JsfxView).
+    bool askAboutScript(std::function<void()> next);
+    [[nodiscard]] bool scriptUnsaved() const;
+    // Its questions, said in the window's state (UiState::ask).
+    void askThrough(UiState& window) { state_.asksThrough = &window; }
     void showEditor()
     {
         requestedEditorFrames_ = 3;

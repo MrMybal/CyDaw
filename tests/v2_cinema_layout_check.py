@@ -3,8 +3,9 @@ Starts an isolated silent instance; requires Pillow and either --ffmpeg or image
 """
 import argparse,json,math,os,socket,struct,subprocess,time,uuid,wave
 from pathlib import Path
-from PIL import Image
-p=argparse.ArgumentParser();p.add_argument('--exe',required=True,type=Path);p.add_argument('--output',required=True,type=Path);p.add_argument('--port',type=int,default=48077);p.add_argument('--ffmpeg',type=Path);p.add_argument('--encoder',default='libx264');a=p.parse_args()
+from control_port import free_port, needs, read_answer
+Image = needs('PIL.Image', 'Pillow')
+p=argparse.ArgumentParser();p.add_argument('--exe',required=True,type=Path);p.add_argument('--output',required=True,type=Path);p.add_argument('--port',type=int,default=48077);p.add_argument('--ffmpeg',type=Path);p.add_argument('--encoder',default='libx264');a=p.parse_args();a.port=free_port(a.port)
 if a.ffmpeg:ffmpeg=str(a.ffmpeg.resolve())
 else:
     import imageio_ffmpeg
@@ -16,7 +17,7 @@ info=subprocess.STARTUPINFO();info.dwFlags|=subprocess.STARTF_USESHOWWINDOW;info
 app=subprocess.Popen([str(a.exe.resolve()),'--silent',f'--control-port={a.port}','--window-size=1800x1100'],env=env,startupinfo=info,stdout=open(folder/'app.log','w'),stderr=subprocess.STDOUT)
 def q(**data):
     with socket.create_connection(('127.0.0.1',a.port),timeout=5) as s:
-        s.settimeout(120);s.sendall((json.dumps(data)+'\n').encode());v=json.loads(s.makefile('rb').readline())
+        s.settimeout(120);s.sendall((json.dumps(data)+'\n').encode());v=read_answer(s, a.port)
     assert v.get('ok'),v
     return v['result']
 def c(**data):return q(cmd='cinema',**data)

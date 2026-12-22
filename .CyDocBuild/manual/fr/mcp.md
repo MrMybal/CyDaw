@@ -7,7 +7,7 @@ kind: guide
 previous: sync
 next:
 section: Manuel / Connexions et assistance
-sourceRevision: 132f0efd3e419871
+sourceRevision: 4712db96d1e49ab5
 ---
 
 ## Ouvrir l’assistant {#overview}
@@ -18,7 +18,7 @@ Le fournisseur reçoit vos messages et les résultats des outils qu’il appelle
 
 ## Connecter un terminal ou un client MCP {#native}
 
-Dans l’assistant, cliquer sur **Activer MCP local**, puis sur **Copier l’adresse**. Avec le profil **Free** par défaut, un client Streamable HTTP a seulement besoin de `http://127.0.0.1:PORT/mcp`. Une fois MCP activé, tout processus sur cet ordinateur peut appeler les opérations enregistrées, y compris les modifications. L’application valide les arguments ainsi que les destinations des médias et des exports.
+Dans l’assistant, cliquer sur **Activer MCP local**, puis sur **Copier l’adresse**. Une nouvelle installation utilise le profil **Protégé** : le client Streamable HTTP a aussi besoin du jeton donné par **Copier le jeton**, et ne modifie rien tant que **Autoriser les modifications de session** n’est pas coché. Une installation qui utilisait déjà MCP garde son profil. Avec le profil **Free**, un client a seulement besoin de `http://127.0.0.1:PORT/mcp` : tout processus de cet ordinateur peut alors appeler les opérations enregistrées, y compris les modifications. L’application valide les arguments ainsi que les destinations des médias et des exports.
 
 | Profil | Connexion | Modifications de session par MCP |
 | --- | --- | --- |
@@ -80,10 +80,14 @@ La passerelle MCP Python de CyDAW transmet les requêtes sur le port de contrôl
 3. Définir `CYDAW_EXE` avec le chemin de l’exécutable si la détection ne trouve pas l’installation. Régler `CYDAW_CONTROL_PORT` si le port par défaut `47820` est indisponible.
 4. Connecter le client et demander `status` avant toute modification. La passerelle peut lancer l’application si nécessaire.
 
-L’application écoute sur `127.0.0.1` ; `--control-port=N` change le port et `--control-port=0` le désactive. Lorsque `CYDAW_CONTROL_TOKEN` est configuré, la passerelle transmet le jeton partagé correspondant au lancement de l’application. Garder les réglages du client et de l’application cohérents.
+L’application écoute sur `127.0.0.1` ; `--control-port=N` change le port et `--control-port=0` le désactive. Chaque requête porte un jeton : CyDAW en tire un par session et le dépose dans son dossier de réglages (`CyDAW/control-47820.token`), dans un fichier que seul le compte de l’utilisateur peut lire. La passerelle le lit toute seule, il n’y a rien à régler. Définir `CYDAW_CONTROL_TOKEN` pour les deux programmes impose un jeton choisi.
 
 ## Agir sur une session {#workflow}
 Commencer par consulter le projet, le mode actif et le transport. Demander au client de créer ou sélectionner une piste, d’ajouter un instrument ou un effet, puis d’ajuster le paramètre voulu. Employer les identifiants de piste/nœud renvoyés plutôt que de confondre position visuelle et identité. Confirmer la destination du rendu avant `export_mix`.
+
+`render_arrangement` écrit par défaut un WAV à 48 kHz et 24 bits. L’extension de `path` choisit entre WAV, FLAC, AIFF et OGG. `sampleRate` va de 44100 à 192000. `bitsPerSample` accepte 16, 24 ou, en WAV seulement, 32 (virgule flottante). Pour un fichier par piste, utiliser `stems: true` avec un dossier existant et `format`. `render_status` confirme le format, la fréquence et la résolution une fois les fichiers vérifiés.
+
+`foundry` et `cinema` refusent `close` pour une session non enregistrée. L’enregistrer d’abord, ou passer `discard: true` pour abandonner les modifications. La passerelle Python propose aussi `missing_files` pour retrouver les sons et plug-ins manquants d’un projet, `arrangement_edit` pour copier, coller, scinder ou rogner plusieurs clips, et `question` pour lire la confirmation affichée et y répondre.
 
 Par exemple, demander au chat de lister les bus et sous-pistes de la session Cinéma ouverte. La commande CLI équivalente en lecture seule est `cinema` avec `action: status`. Utiliser `dj`, `foundry` ou `workshop` avec la même action pour consulter ces espaces. Pour lire le graphe du périphérique actif de l’Atelier, utiliser `get_track_graph` avec `track: workshop`.
 

@@ -20,32 +20,23 @@ Exit code 0 when all hold.
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import os
 import shutil
-import socket
 import struct
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 
+from control_port import exchange, free_port
+
 failures: list[str] = []
 port = 47849
 
 
 def request(command: dict) -> dict:
-    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as connection:
-        connection.settimeout(120)
-        connection.sendall((json.dumps(command) + "\n").encode("utf-8"))
-        data = b""
-        while not data.endswith(b"\n"):
-            chunk = connection.recv(1 << 20)
-            if not chunk:
-                break
-            data += chunk
-    return json.loads(data.decode("utf-8"))
+    return exchange(port, command, 120)
 
 
 def need(command: dict, what: str) -> dict:
@@ -83,11 +74,11 @@ def card(track: str, kind: str) -> int:
 
 
 def chain(track: str) -> list[str]:
-    """The cards the signal goes through, from the instrument's voice to the output."""
+    """The cards the signal goes through, from the instrument to the output."""
     graph = need({"cmd": "get_track_graph", "track": track}, "graph")
     types = {node["id"]: node["type"] for node in graph["nodes"]}
     audio = [cable for cable in graph["connections"] if cable["kind"] == 0]
-    at = next(node for node, kind in types.items() if kind == "voice-filter")
+    at = next(node for node, kind in types.items() if kind == "ambre-synth")
     path = [types[at]]
     for _ in range(32):
         onward = [cable["destination"] for cable in audio if cable["source"] == at]
@@ -216,7 +207,7 @@ def main() -> int:
     parser.add_argument("--exe", required=True)
     parser.add_argument("--port", type=int, default=port)
     args = parser.parse_args()
-    port = args.port
+    port = free_port(args.port)
     scratch = Path(tempfile.mkdtemp(prefix="cydaw-bypass-"))
     environment = dict(os.environ, CYDAW_NO_RECOVERY="1")
     process = subprocess.Popen([str(Path(args.exe).resolve()), f"--control-port={port}", "--silent",

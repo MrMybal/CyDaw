@@ -101,6 +101,8 @@ public:
     // A kick plays out; a note let go changes nothing. Kill: silence now.
     void kill() noexcept;
     [[nodiscard]] bool active() const noexcept;
+    // The pitch wheel and the note's own bend: its body and its sub, moved.
+    void setPitchRatio(double ratio) noexcept;
     // Adds `count` stereo frames; false once it has played out.
     bool render(const KickValues& values, float* left, float* right, int count, double sampleRate) noexcept;
 

@@ -7,7 +7,7 @@ order: 34
 kind: guide
 previous: workspace
 next:
-sourceRevision: d24730438920027c
+sourceRevision: 4cfb2d2834216b1d
 ---
 
 ## Vue d’ensemble {#overview}
@@ -29,7 +29,7 @@ Les commandes suivent l'éditeur au focus et le mode actif. Texte/code gardent l
 | Ctrl+Maj+F1 | Aide du mode/éditeur actif. |
 | Ctrl+N / Ctrl+O / Ctrl+S | Nouveau/ouvrir/enregistrer selon la session active. |
 | Ctrl+Maj+S | Enregistrer sous. |
-| Ctrl+Z / Ctrl+Y / Ctrl+Maj+Z | Annuler / rétablir dans l'éditeur concerné. |
+| Ctrl+Z / Ctrl+Y / Ctrl+Maj+Z | Annuler / rétablir ; dans le Studio, dans l'ordre où les choses ont été faites. |
 | Ctrl+J | Masquer/restaurer le panneau inférieur. |
 | F1 / F2 | Arrangement / Lanceur Studio. |
 | F3 / F4 / F5 / F6 | Périphériques / Graphe / Mixeur / Éditeur. |

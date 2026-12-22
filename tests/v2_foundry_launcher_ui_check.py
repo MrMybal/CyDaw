@@ -3,11 +3,12 @@ Checks note editing/undo, automation gestures and launcher desktop drops.
 """
 import argparse,json,socket,struct,wave,math,uuid
 from pathlib import Path
+from control_port import read_answer
 p=argparse.ArgumentParser();p.add_argument("--port",type=int,required=True);p.add_argument("--output",type=Path,required=True);a=p.parse_args()
 folder=a.output.resolve()/uuid.uuid4().hex;folder.mkdir(parents=True)
 def q(**c):
     with socket.create_connection(("127.0.0.1",a.port),timeout=10) as s:
-        s.settimeout(120);s.sendall((json.dumps(c)+"\n").encode());v=json.loads(s.makefile("rb").readline())
+        s.settimeout(120);s.sendall((json.dumps(c)+"\n").encode());v=read_answer(s, a.port)
     assert v.get("ok"),v
     return v["result"]
 def f(**c):return q(cmd="foundry",**c)
@@ -47,7 +48,7 @@ count=len(q(cmd="status")["midiTracks"])
 events(dict(type="file_drop",x=900,y=180,files=[str(source)]))
 tracks=q(cmd="status")["midiTracks"];assert len(tracks)==count+1 and "sampler" in tracks[-1]["devices"]
 q(cmd="save_project",path=str(folder/"drop.cydaw"))
-click(425,149,button=1);snapshot("launcher-reverse-menu");click(510,226);q(cmd="save_project")
+click(425,149,button=1);snapshot("launcher-reverse-menu");click(510,245);q(cmd="save_project")
 def paths(v):
     if isinstance(v,dict):
         for x in v.values():yield from paths(x)

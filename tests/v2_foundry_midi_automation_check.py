@@ -3,11 +3,12 @@ Attach to an isolated silent instance (--port), write fixtures under --output.
 """
 import argparse, json, math, socket, struct, wave, uuid
 from pathlib import Path
+from control_port import read_answer
 p=argparse.ArgumentParser();p.add_argument("--port",type=int,required=True);p.add_argument("--output",type=Path,required=True);a=p.parse_args()
 folder=a.output.resolve()/uuid.uuid4().hex;folder.mkdir(parents=True)
 def need(**c):
     with socket.create_connection(("127.0.0.1",a.port),timeout=10) as s:
-        s.settimeout(120);s.sendall((json.dumps(c)+"\n").encode());answer=json.loads(s.makefile("rb").readline())
+        s.settimeout(120);s.sendall((json.dumps(c)+"\n").encode());answer=read_answer(s, a.port)
     assert answer.get("ok"),answer
     return answer["result"]
 def f(**c):return need(cmd="foundry",**c)

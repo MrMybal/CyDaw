@@ -1,8 +1,10 @@
-#include <cydaw/audio/SampleBuffer.h>
-#include <cydaw/base/Thread.h>
 #pragma once
 
+#include <cydaw/audio/SampleBuffer.h>
+#include <cydaw/base/Thread.h>
+
 #include <cydaw/engine/PolySynthGraph.h>
+#include <cydaw/engine/SessionClock.h>
 
 #include <cydaw/audio/VoiceAllocator.h>
 
@@ -30,8 +32,11 @@ public:
   // next one starts without an attack of its own (legato).
   bool quickRelease{};
   bool softAttack{};
-  // Cut by a note of its choke group: it goes in a few milliseconds.
+  // Cut (by a note of its choke group, by the voice limit): it goes in a
+  // few milliseconds.
   bool choke{};
+  // Cut and on its way out: it no longer counts as a voice played.
+  bool leaving{};
   [[nodiscard]] virtual double voicePitch() const noexcept = 0;
   // The choke group whose notes cut it (a sampler's open hat), 0: none.
   [[nodiscard]] virtual int chokedBy() const noexcept { return 0; }
@@ -51,6 +56,10 @@ public:
   std::function<Voicing()> voicing;
   // Shared by every voice (PolyVoice::setPrismContext).
   engine::prism::Context context;
+  // Whether the wheel of any channel is the instrument's (an exported
+  // plug-in's host), or the first one's only (CyDAW: the others carry one
+  // note each, its bend its own).
+  bool everyChannelBends{};
   // What a note-on is to the plan beyond a note: the choke group it would
   // sound in (0: none; the voices it cuts are those whose chokedBy() is
   // that group), or a sampler's keyswitch (it plays nothing, it chooses
@@ -58,17 +67,30 @@ public:
   struct NoteInfo {
     int chokeGroup{};
     int keyswitch{-1}; // the key in the map's range (transposed)
+    // Outside the plan's keys, or a plan that plays none: no voice is
+    // taken for it.
+    bool refused{};
   };
   // Called on the audio thread.
   std::function<NoteInfo(int note, float velocity)> noteInfo;
 
   // Once a block, before rendering it, with the plan the voices play: a
-  // sampler's controllers follow its card.
-  void advance(const double seconds, const double tempo,
-               const engine::PolySynthGraphPlan *plan = nullptr) noexcept {
-    context.clockSeconds += seconds;
+  // sampler's controllers follow its card. songSeconds: where the block
+  // starts in the song while it plays (below 0: stopped, or not known). The
+  // free LFOs are then placed by the song, the same each time it is played
+  // or rendered; else their clock goes on from where it was, as the voices
+  // play (voicesRendered).
+  void advance([[maybe_unused]] const double seconds, const double tempo,
+               const engine::PolySynthGraphPlan *plan = nullptr,
+               const double songSeconds = -1.0) noexcept {
     if (tempo > 0.0)
       context.tempo = tempo;
+    if (songSeconds >= 0.0) {
+      context.clockSeconds = songSeconds;
+      context.beats = engine::SessionClock::beatAt(songSeconds, context.tempo);
+    } else {
+      context.beats = -1.0;
+    }
     if (plan != nullptr &&
         plan->waveform == engine::PolyOscillatorWaveform::sampler)
       context.sampler.follow(
@@ -126,6 +148,9 @@ public:
   noteInfoOf(const engine::PolySynthGraphPlan &plan, const int note,
              const float velocity,
              const engine::SamplerPlaying &playing) noexcept {
+    const auto refused = !plan.enabled || note < plan.minimumMidiNote ||
+                         note > plan.maximumMidiNote ||
+                         plan.waveform == engine::PolyOscillatorWaveform::rack;
     // Silex: a closed or pedal hat cuts the open one.
     if (plan.waveform == engine::PolyOscillatorWaveform::family &&
         plan.synthModel == engine::synth::Model::silex) {
@@ -134,14 +159,14 @@ public:
       return {transposed != engine::synth::silexOpenHat
                   ? engine::synth::silexChokeGroupOf(transposed)
                   : 0,
-              -1};
+              -1, refused};
     }
     if (plan.waveform != engine::PolyOscillatorWaveform::sampler ||
         plan.sampler == nullptr)
-      return {};
+      return {0, -1, refused};
     const auto transposed = std::clamp(note + plan.transposeSemitones, 0, 127);
     if (engine::samplerKeyswitch(*plan.sampler, transposed))
-      return {0, transposed};
+      return {0, transposed, refused};
     const auto crossfade =
         engine::samplerValue(plan.samplerValues,
                              engine::SamplerSetting::velocityCrossfade) >= 0.5f;
@@ -154,7 +179,7 @@ public:
                 std::clamp(static_cast<double>(velocity) * plan.velocityScale,
                            0.0, 1.0),
                 crossfade, cues),
-            -1};
+            -1, refused};
   }
 
   void noteOn(const int channel, const int note,
@@ -171,16 +196,17 @@ public:
       down_[static_cast<std::size_t>(note)] = true;
       ++downCount_;
     }
+    // A note the plan refuses would only cut the voice taken for it.
+    if (info.refused)
+      return;
     // A closed hat cuts the open one: the voices its group chokes go first.
     if (const auto group = info.chokeGroup; group != 0) {
       const cydaw::base::ScopedLock guard(lock);
       for (auto *voice : voices)
         if (voice->isVoiceActive())
           if (auto *planVoice = dynamic_cast<PlanVoice *>(voice);
-              planVoice != nullptr && planVoice->chokedBy() == group) {
-            planVoice->choke = true;
-            stopVoice(voice, 0.0f, true);
-          }
+              planVoice != nullptr && planVoice->chokedBy() == group)
+            cut(voice);
     }
     const auto v = voicing ? voicing() : Voicing{};
     if (!v.prism && v.mode == 0) {
@@ -201,15 +227,26 @@ public:
       return;
     }
     if (v.mode == static_cast<int>(engine::prism::VoiceMode::poly)) {
-      // The voice limit: the oldest goes when it is reached.
+      // The voice limit: the oldest goes when it is reached, fading while
+      // the new note starts on another voice; with none left, that voice
+      // is taken over.
       auto active = 0;
       for (auto *voice : voices)
-        active += voice->isVoiceActive() ? 1 : 0;
-      if (active >= v.voices)
-        if (auto *stolen = oldestSounding())
-          stopVoice(stolen, 0.0f, false);
-      if (auto *voice =
-              findFreeVoice(sound, channel, note, isNoteStealingEnabled())) {
+        active += voice->isVoiceActive() && !leaving(voice) ? 1 : 0;
+      auto *chosen = findFreeVoice(sound, channel, note, false);
+      if (chosen == nullptr)
+        for (auto *voice : voices)
+          if (leaving(voice) &&
+              (chosen == nullptr || voice->wasStartedBefore(*chosen)))
+            chosen = voice;
+      if (active >= v.voices || chosen == nullptr) {
+        auto *oldest = oldestSounding();
+        if (chosen == nullptr && isNoteStealingEnabled())
+          chosen = oldest;
+        else if (active >= v.voices)
+          cut(oldest);
+      }
+      if (auto *voice = chosen) {
         if (auto *planVoice = dynamic_cast<PlanVoice *>(voice)) {
           planVoice->glideFrom =
               v.glide > 0.0 && v.glideAlways && lastPitch_ >= 0.0 ? lastPitch_
@@ -224,18 +261,20 @@ public:
     // Mono and legato: one voice, the one sounding if there is one.
     cydaw::audio::AllocatedVoice *voice = nullptr;
     for (auto *candidate : voices)
-      if (candidate->isVoiceActive()) {
+      if (candidate->isVoiceActive() && !leaving(candidate)) {
         voice = candidate;
         break;
       }
+    if (voice == nullptr)
+      voice = findFreeVoice(sound, channel, note, false);
     if (voice == nullptr && !voices.empty())
       voice = voices[0];
     if (voice == nullptr)
       return;
     // Leftover tails go, so one voice plays.
     for (auto *other : voices)
-      if (other != voice && other->isVoiceActive())
-        stopVoice(other, 0.0f, false);
+      if (other != voice)
+        cut(other);
     startMono(voice, sound, channel, note, velocity, v, overlapping);
   }
 
@@ -280,7 +319,7 @@ public:
     forget(note);
     cydaw::audio::AllocatedVoice *voice = nullptr;
     for (auto *candidate : voices)
-      if (candidate->isVoiceActive() &&
+      if (candidate->isVoiceActive() && !leaving(candidate) &&
           candidate->getCurrentlyPlayingNote() == note) {
         voice = candidate;
         break;
@@ -303,11 +342,14 @@ public:
     heldCount_ = 0;
     down_.fill(false);
     downCount_ = 0;
+    // Silenced altogether: the next note has none to slide from.
+    if (channel <= 0 && !allowTailOff)
+      lastPitch_ = -1.0;
     cydaw::audio::VoiceAllocator::allNotesOff(channel, allowTailOff);
   }
 
   void handlePitchWheel(const int channel, const int wheelValue) override {
-    if (channel == 1)
+    if (channel == 1 || everyChannelBends)
       context.pitchBend = std::clamp(
           static_cast<float>(wheelValue - 8'192) / 8'192.0f, -1.0f, 1.0f);
     cydaw::audio::VoiceAllocator::handlePitchWheel(channel, wheelValue);
@@ -329,14 +371,53 @@ public:
     cydaw::audio::VoiceAllocator::handleChannelPressure(channel, value);
   }
 
+protected:
+  // A voice taken over fades out by itself under its new note
+  // (PolyVoice::startNote).
+  void voiceStarts(cydaw::audio::AllocatedVoice *voice) override {
+    if (auto *planVoice = dynamic_cast<PlanVoice *>(voice)) {
+      planVoice->leaving = false;
+      planVoice->choke = false;
+      planVoice->quickRelease = false;
+    }
+  }
+
+  // The clock goes on with the voices, piece by piece between the block's
+  // events: a free LFO would start the block again at each of them.
+  void voicesRendered(const int count) noexcept override {
+    const auto seconds = count / std::max(1.0, getSampleRate());
+    context.clockSeconds += seconds;
+    if (context.beats >= 0.0)
+      context.beats += seconds * context.tempo / 60.0;
+  }
+
 private:
+  [[nodiscard]] static bool
+  leaving(cydaw::audio::AllocatedVoice *voice) noexcept {
+    const auto *planVoice = dynamic_cast<PlanVoice *>(voice);
+    return planVoice != nullptr && voice->isVoiceActive() && planVoice->leaving;
+  }
+
+  // Fades a voice out in a few milliseconds, whatever its release.
+  void cut(cydaw::audio::AllocatedVoice *voice) {
+    if (voice == nullptr || !voice->isVoiceActive() || leaving(voice))
+      return;
+    if (auto *planVoice = dynamic_cast<PlanVoice *>(voice)) {
+      planVoice->choke = true;
+      planVoice->legato = false;
+      planVoice->leaving = true;
+    }
+    voice->setKeyDown(false);
+    stopVoice(voice, 0.0f, true);
+  }
+
   // The voice to give up for a new one: the oldest of those whose key is
-  // up, else the oldest. (inactive voices are considered before stealing).
+  // up, else the oldest; not one already going.
   [[nodiscard]] cydaw::audio::AllocatedVoice *oldestSounding() const noexcept {
     cydaw::audio::AllocatedVoice *oldest = nullptr;
     cydaw::audio::AllocatedVoice *oldestReleased = nullptr;
     for (auto *voice : voices) {
-      if (!voice->isVoiceActive())
+      if (!voice->isVoiceActive() || leaving(voice))
         continue;
       auto *&pick = voice->isPlayingButReleased() ? oldestReleased : oldest;
       if (pick == nullptr || voice->wasStartedBefore(*pick))
@@ -403,7 +484,6 @@ private:
       planVoice->glideFrom = slide ? from : -1.0;
       planVoice->softAttack = legatoNote;
       planVoice->legato = false;
-      planVoice->quickRelease = false;
     }
     startVoice(voice, sound, channel, note, velocity);
     lastPitch_ = note;

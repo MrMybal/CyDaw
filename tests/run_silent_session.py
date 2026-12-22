@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import time
 
+from control_port import free_port, read_answer
+
 p = argparse.ArgumentParser()
 p.add_argument("--exe", type=Path, required=True)
 p.add_argument("--port", type=int, required=True)
@@ -17,13 +19,25 @@ p.add_argument("script", type=Path)
 p.add_argument("arguments", nargs=argparse.REMAINDER)
 a = p.parse_args()
 
+# A port another program holds is replaced, in the script's arguments too.
+for option, wanted in (("--port", a.port), ("--peer-port", a.peer_port)):
+    if not wanted:
+        continue
+    used = free_port(wanted)
+    for index, argument in enumerate(a.arguments):
+        if argument == f"{option}={wanted}":
+            a.arguments[index] = f"{option}={used}"
+        elif index and a.arguments[index - 1] == option and argument == str(wanted):
+            a.arguments[index] = str(used)
+    setattr(a, option[2:].replace("-", "_"), used)
+
 def request(port, command):
     with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
         s.settimeout(5)
         s.sendall((json.dumps({"cmd": command}) + "\n").encode())
-        return json.loads(s.makefile("rb").readline())
+        return read_answer(s, port)
 
-with tempfile.TemporaryDirectory(prefix="cydaw-native-session-") as folder:
+with tempfile.TemporaryDirectory(prefix="cydaw-") as folder:
     sessions = []
     try:
         for port in [a.port] + ([a.peer_port] if a.peer_port else []):

@@ -261,7 +261,8 @@ l'intérieur d'un module s'automatisent dans l'arrangement comme les autres.
 ## Signaler un problème
 
 Notez le modèle ouvert et ce que vous avez fait, et joignez une capture d'écran. Après un plantage,
-la pile d'appels est dans `%TEMP%\cydaw2-crash.txt` ; la session est proposée au relancement.
+joignez le rapport le plus récent de `%LOCALAPPDATA%\CyDAW\crash` (le `.txt` et le `.dmp` du même nom) ;
+la session est proposée au relancement.
 
 ## CyModelHub : modèles CLAP partagés
 

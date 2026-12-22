@@ -31,14 +31,18 @@ using Json=nlohmann::ordered_json;
 Value read(const Json& j,unsigned depth){if(depth>256)throw std::runtime_error("Document nesting limit exceeded");if(j.is_null())return {};if(j.is_boolean())return j.get<bool>();if(j.is_number_unsigned()){auto n=j.get<uint64>();return n<=uint64(INT_MAX)?Value(int(n)):n<=uint64(INT64_MAX)?Value(int64(n)):Value(n);}if(j.is_number_integer()){auto n=j.get<int64>();return n>=INT_MIN&&n<=INT_MAX?Value(int(n)):Value(n);}if(j.is_number_float())return j.get<double>();if(j.is_string())return j.get<std::string>();if(j.is_array()){Array<Value> result;result.reserve(j.size());for(auto& v:j)result.add(read(v,depth+1));return result;}auto* object=new Object;Value owner(object);for(auto i=j.begin();i!=j.end();++i)object->setProperty(Identifier(Text(i.key())),read(i.value(),depth+1));return owner;}
 Json write(const Value& v,unsigned depth){if(depth>256)throw std::runtime_error("Document nesting limit exceeded");if(v.isVoid())return nullptr;if(v.isBool())return bool(v);if(v.isInt())return int(v);if(v.isInt64()){auto t=v.toString();return t.startsWithChar('-')?Json(int64(v)):Json(uint64(v));}if(v.isDouble()){double d=double(v);if(!std::isfinite(d))throw std::runtime_error("Non-finite document number");return d;}if(v.isString())return v.toString().toStdString();if(auto* a=v.getArray()){auto j=Json::array();for(auto& x:*a)j.push_back(write(x,depth+1));return j;}if(auto* o=v.getDynamicObject()){auto j=Json::object();auto& p=o->getProperties();for(int i=0;i<p.size();++i)j[p.getName(i).toString().toStdString()]=write(p.getValueAt(i),depth+1);return j;}return nullptr;}
 }
-Result JSON::parse(const Text& text,Value& result){if(text.getNumBytesAsUTF8()>128u*1024u*1024u)return Result::fail("Document exceeds 128 MiB");try{auto j=Json::parse(text.toStdString());auto v=read(j,0);result=std::move(v);return Result::ok();}catch(const std::exception& e){return Result::fail(e.what());}}
+// What is written can always be read again: the same limit on both sides (a
+// project with the states of many plug-ins weighs hundreds of megabytes).
+constexpr std::size_t maximumDocumentBytes=std::size_t{1}<<30;
+Result JSON::parse(const Text& text,Value& result){if(text.getNumBytesAsUTF8()>maximumDocumentBytes)return Result::fail("Document exceeds 1 GiB");try{auto j=Json::parse(text.toStdString());auto v=read(j,0);result=std::move(v);return Result::ok();}catch(const std::exception& e){return Result::fail(e.what());}}
 Value JSON::parse(const Text& text){Value v;(void)parse(text,v);return v;}
 Text JSON::toString(const Value& value,bool oneLine,int){try{return write(value,0).dump(oneLine?-1:2,' ',false,Json::error_handler_t::strict);}catch(...){return {};}}
 Value JSON::parse(const File& file){auto input=file.createInputStream();return input?parse(*input):Value{};}
 Value JSON::parse(InputStream& in){return parse(in.readEntireStreamAsString());}
 Result JSON::writeToStream(OutputStream& out,const Value& value,bool oneLine){
     try {
-        auto text=[&](const Text& t){if(!out.write(t.toRawUTF8(),t.getNumBytesAsUTF8()))throw std::runtime_error("Document write failed");};
+        std::size_t written{};
+        auto text=[&](const Text& t){const std::size_t bytes=t.getNumBytesAsUTF8();if((written+=bytes)>maximumDocumentBytes)throw std::runtime_error("Document exceeds 1 GiB");if(!out.write(t.toRawUTF8(),bytes))throw std::runtime_error("Document write failed");};
         auto line=[&](unsigned depth){if(!oneLine){text("\n");text(Text::repeatedString("  ",int(depth)));}};
         auto emit=[&](auto&& self,const Value& v,unsigned depth)->void{
             if(depth>256)throw std::runtime_error("Document nesting limit exceeded");

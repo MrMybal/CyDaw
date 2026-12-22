@@ -220,11 +220,24 @@ using TablesRef = std::shared_ptr<const Tables>;
 // clock, the controllers; what a sampler's SFZ reads of the track's MIDI.
 struct Context {
     double tempo { 120.0 };
+    // The song's position while it plays; else a clock that goes on by itself.
     double clockSeconds {};
+    // The quarter note the song is at while it plays, its tempo map followed
+    // (SessionClock); below 0: stopped, or not told.
+    double beats { -1.0 };
     float modWheel {};
     float aftertouch {};
     float pitchBend {}; // -1..1
     SamplerPlaying sampler;
+
+    // How many turns an LFO that never stops has made. One that follows a
+    // note value (`beatsPerTurn`) counts the song's own beats, so that it
+    // falls on them again wherever playback starts and whatever the tempo
+    // did before; any other counts the clock at its rate.
+    [[nodiscard]] double turns(const double hz, const double beatsPerTurn = 0.0) const noexcept
+    {
+        return beatsPerTurn > 0.0 && beats >= 0.0 ? beats / beatsPerTurn : (clockSeconds > 0.0 ? clockSeconds : 0.0) * hz;
+    }
 };
 
 class Voice final {

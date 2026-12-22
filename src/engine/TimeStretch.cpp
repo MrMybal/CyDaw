@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <numbers>
+#include <optional>
 #include <stdexcept>
 
 namespace cydaw::engine {
@@ -24,6 +25,14 @@ float wrap(float phase) noexcept
     constexpr auto twoPi = 2.0f * std::numbers::pi_v<float>;
     phase -= twoPi * std::round(phase / twoPi);
     return phase;
+}
+
+// Whether channels that make up `energy` between them cancel out in their
+// sum, of energy `summed`: opposed ones (a side signal, a cable's polarity
+// turned) leave nothing there to follow.
+bool cancelOut(const double energy, const double summed) noexcept
+{
+    return summed < 0.1 * energy;
 }
 
 int windowFor(const StretchAlgorithm algorithm, const double rate) noexcept
@@ -115,6 +124,7 @@ void TimeStretcher::prepare(const StretchSettings& settings)
     read_.assign(channels, std::vector<float>(static_cast<std::size_t>(size_)));
     spectra_.assign(channels, std::vector<std::complex<float>>(static_cast<std::size_t>(size_)));
     reference_.assign(static_cast<std::size_t>(size_), {});
+    other_.assign(static_cast<std::size_t>(size_), {});
     magnitude_.assign(bins, 0.0f);
     previousMagnitude_.assign(bins, 0.0f);
     analysisPhase_.assign(bins, 0.0f);
@@ -257,6 +267,36 @@ void TimeStretcher::ensureStretched(StretchSource& source, const std::int64_t fr
     }
 }
 
+void TimeStretcher::mixScan(const int count, float* into, const bool opposed) const noexcept
+{
+    for (int i = 0; i < count; ++i) {
+        auto sum = 0.0f;
+        for (int channel = 0; channel < settings_.channels; ++channel) {
+            const auto sample = scanChannels_[static_cast<std::size_t>(channel)][static_cast<std::size_t>(i)];
+            sum += opposed && channel % 2 != 0 ? -sample : sample;
+        }
+        into[i] = sum;
+    }
+}
+
+bool TimeStretcher::scanOpposed(const int count) const noexcept
+{
+    if (settings_.channels < 2)
+        return false;
+    auto energy = 0.0;
+    auto summed = 0.0;
+    for (int i = 0; i < count; ++i) {
+        auto sum = 0.0;
+        for (int channel = 0; channel < settings_.channels; ++channel) {
+            const auto sample = static_cast<double>(scanChannels_[static_cast<std::size_t>(channel)][static_cast<std::size_t>(i)]);
+            energy += sample * sample;
+            sum += sample;
+        }
+        summed += sum * sum;
+    }
+    return cancelOut(energy, summed);
+}
+
 double TimeStretcher::nextAttack(StretchSource& source, const double from)
 {
     // A slice is 40 ms long at least, half a second at most.
@@ -272,12 +312,7 @@ double TimeStretcher::nextAttack(StretchSource& source, const double from)
         pointers[static_cast<std::size_t>(channel)] = scanChannels_[static_cast<std::size_t>(channel)].data();
     source.read(start, count, pointers.data(), settings_.channels);
     auto& mixed = scan_;
-    for (int i = 0; i < count; ++i) {
-        auto sum = 0.0f;
-        for (int channel = 0; channel < settings_.channels; ++channel)
-            sum += scanChannels_[static_cast<std::size_t>(channel)][static_cast<std::size_t>(i)];
-        mixed[static_cast<std::size_t>(i)] = sum;
-    }
+    mixScan(count, mixed.data(), scanOpposed(count));
     // The energy of the signal's change, frame by frame; an attack is a
     // frame well above the four before it.
     const auto frames = count / frame;
@@ -323,17 +358,16 @@ double TimeStretcher::alignedCut(StretchSource& source, const double continuing,
         return nominal;
     // The sound going on, and the stretch around the nominal cut, each
     // summed over the channels.
+    std::optional<bool> cancelling;
     const auto mixInto = [&](const std::int64_t start, const int count, float* into) {
         std::array<float*, 8> pointers {};
         for (int channel = 0; channel < settings_.channels; ++channel)
             pointers[static_cast<std::size_t>(channel)] = scanChannels_[static_cast<std::size_t>(channel)].data();
         source.read(start, count, pointers.data(), settings_.channels);
-        for (int i = 0; i < count; ++i) {
-            auto sum = 0.0f;
-            for (int channel = 0; channel < settings_.channels; ++channel)
-                sum += scanChannels_[static_cast<std::size_t>(channel)][static_cast<std::size_t>(i)];
-            into[i] = sum;
-        }
+        // Both added up the same way.
+        if (!cancelling)
+            cancelling = scanOpposed(count);
+        mixScan(count, into, *cancelling);
     };
     auto* going = scan_.data();
     auto* around = scan_.data() + window;
@@ -463,19 +497,56 @@ void TimeStretcher::synthesiseFrame(StretchSource& source)
             spectrum[static_cast<std::size_t>(n)] = samples[static_cast<std::size_t>(n)] * window_[static_cast<std::size_t>(n)];
         (void) fft_.process(spectrum, spectrum, cydsp::FftDirection::forward);
     }
-    // The phases follow the channels' sum, so they keep their differences.
+    const auto firstHigh = static_cast<int>(1'500.0 * size_ / settings_.sourceRate);
+    const auto lastHigh = std::min(bins, static_cast<int>(16'000.0 * size_ / settings_.sourceRate));
+    // The phases follow the channels' sum, so they keep their differences;
+    // or their difference, when the sum is next to nothing.
+    auto difference = false;
+    if (channels > 1) {
+        auto energy = 0.0;
+        auto summed = 0.0;
+        for (int j = 0; j <= bins; ++j) {
+            std::complex<float> sum {};
+            for (int channel = 0; channel < channels; ++channel) {
+                const auto value = spectra_[static_cast<std::size_t>(channel)][static_cast<std::size_t>(j)];
+                sum += value;
+                energy += static_cast<double>(std::norm(value));
+            }
+            summed += static_cast<double>(std::norm(sum));
+        }
+        difference = cancelOut(energy, summed);
+        if (difference != followsDifference_ && havePrevious_) {
+            // What went before, told by the one that takes over: the same
+            // sound goes on.
+            previousHighEnergy_ = 0.0f;
+            for (int j = 0; j <= bins; ++j) {
+                const auto phase = std::arg(other_[static_cast<std::size_t>(j)]);
+                synthesisPhase_[static_cast<std::size_t>(j)] += phase - previousAnalysisPhase_[static_cast<std::size_t>(j)];
+                previousAnalysisPhase_[static_cast<std::size_t>(j)] = phase;
+                if (j >= firstHigh && j < lastHigh)
+                    previousHighEnergy_ += std::norm(other_[static_cast<std::size_t>(j)]);
+            }
+            if (previousHighEnergy_ <= 1.0e-7f * static_cast<float>(size_))
+                previousHighEnergy_ = 0.0f;
+        }
+    }
+    followsDifference_ = difference;
     for (int j = 0; j <= bins; ++j) {
         std::complex<float> sum {};
-        for (int channel = 0; channel < channels; ++channel)
-            sum += spectra_[static_cast<std::size_t>(channel)][static_cast<std::size_t>(j)];
+        std::complex<float> other {};
+        for (int channel = 0; channel < channels; ++channel) {
+            const auto value = spectra_[static_cast<std::size_t>(channel)][static_cast<std::size_t>(j)];
+            const auto turned = channel % 2 != 0 ? -value : value;
+            sum += difference ? turned : value;
+            other += difference ? value : turned;
+        }
         reference_[static_cast<std::size_t>(j)] = sum;
+        other_[static_cast<std::size_t>(j)] = other;
         magnitude_[static_cast<std::size_t>(j)] = std::abs(sum);
         analysisPhase_[static_cast<std::size_t>(j)] = std::arg(sum);
     }
     // An attack: the highs jump.
     auto high = 0.0f;
-    const auto firstHigh = static_cast<int>(1'500.0 * size_ / settings_.sourceRate);
-    const auto lastHigh = std::min(bins, static_cast<int>(16'000.0 * size_ / settings_.sourceRate));
     for (int j = firstHigh; j < lastHigh; ++j)
         high += magnitude_[static_cast<std::size_t>(j)] * magnitude_[static_cast<std::size_t>(j)];
     const auto audible = high > 1.0e-7f * static_cast<float>(size_);

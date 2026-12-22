@@ -31,10 +31,12 @@ public:
     ClipEditorView(Studio& studio, UiState& state, WaveformCache& waveforms, ImGuiHost& host);
     ~ClipEditorView();
     void draw();
-    // Ctrl+Z (Ctrl+Y) on the launcher's audio clip shown: whether it did.
+    // The last edit of a launcher's audio clip, of a master's clip, taken
+    // back or done again: whether it was. How many there ever were.
     bool undoLauncherAudio(bool redo);
-    // The master's clip shown: its own history.
     bool undoMasterClip(bool redo);
+    [[nodiscard]] std::uint64_t launcherAudioSteps() const noexcept;
+    [[nodiscard]] std::uint64_t masterClipSteps() const noexcept;
 
 private:
     using MidiNote = app::AudioTrackController::MidiNote;

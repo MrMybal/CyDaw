@@ -86,11 +86,14 @@ the instance and destination before deciding whether to submit again.
 | queued, running | Keep polling. Progress includes processing the lead-in. To stop, call `render.cancel_render` with jobId. |
 | cancelling, publishing | Wait for a terminal state. Publication has passed the cancellation point. |
 | completed | Read files and their channels, frames per channel, durationSeconds, sampleRate and bitsPerSample. |
-| cancelled | No new WAV was published. |
+| cancelled | No new file was published. |
 | failed | Read error and inspect the destination. A failure during stem publication can leave some complete stems. |
 
-The default output is a stereo 48 kHz, 24-bit WAV. For one track supply
-`track`. For separate WAVs use `stems:true` and an existing directory.
+The default output is a stereo 48 kHz, 24-bit WAV. The extension of path selects
+WAV, FLAC, AIFF or OGG. Optional `sampleRate` takes 44100, 48000, 88200, 96000,
+176400 or 192000 and `bitsPerSample` 16, 24 or, in a WAV only, 32 (floating
+point). For one track supply `track`. For separate files use `stems:true`, an
+existing directory and optionally `format`.
 Choose an exclusive end time that includes the desired decay.
 
 ### Compare passages
@@ -102,7 +105,7 @@ requested sections without gaps. Later passages can take longer to compute.
 
 For a fast comparison of the **same take**, supply sourceJobId from a completed
 stereo master rendered in one range starting at zero. This reads its unchanged
-WAV and ignores later edits. Omit sourceJobId to hear an edit. Instruments with
+file, keeps its sample rate and ignores later edits. Omit sourceJobId to hear an edit. Instruments with
 random phase or probability can vary between fresh renders.
 
 ```json
@@ -114,7 +117,7 @@ up to 600 seconds. integratedLufs uses K-weighted gated blocks with a −70 LUFS
 floor. truePeakDbtp estimates inter-sample peaks with 4× windowed-sinc
 interpolation and a −180 dBTP floor. stereoCorrelation is the normalized L/R
 dot product from −1 to 1, omitted if a channel has zero energy. These describe
-the entire output WAV. Render separate excerpts for per-section measurements.
+the entire output file. Render separate excerpts for per-section measurements.
 
 ### Direct control port and Python stdio
 

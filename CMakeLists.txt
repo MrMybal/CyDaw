@@ -2,6 +2,14 @@ cmake_minimum_required(VERSION 3.24)
 
 project(CyDAW VERSION 0.79.3 LANGUAGES C CXX)
 
+# Link-time optimisation is what actually sets the edit-build-run cycle here:
+# measured on this tree, touching an 88-line source file cost 33.7 s, of which
+# 33 s was the LTO link and only a fraction the compile. Keep it on for the
+# builds that ship and let day-to-day work turn it off.
+option(CYDAW_ENABLE_LTO "Link the desktop targets with link-time optimisation" ON)
+# Before any target: the libraries of other projects get the symbols and the
+# sanitizers too.
+include(cmake/BuildOptions.cmake)
 
 # zstd's decoder (third_party/zstd, BSD): Zrythm's projects are compressed with it.
 add_library(cydaw_zstd STATIC
@@ -35,11 +43,6 @@ option(CYDAW_ENABLE_JACK "Discover optional JACK development headers (transport 
 set(CYDAW_FACTORY_CONTENT_DIR "${CMAKE_SOURCE_DIR}/content/factory" CACHE PATH
     "The factory content folder (sampler instruments, sound models)")
 add_compile_definitions(CYDAW_FACTORY_CONTENT_DIR="${CYDAW_FACTORY_CONTENT_DIR}")
-# Link-time optimisation is what actually sets the edit-build-run cycle here:
-# measured on this tree, touching an 88-line source file cost 33.7 s, of which
-# 33 s was the LTO link and only a fraction the compile. Keep it on for the
-# builds that ship and let day-to-day work turn it off.
-option(CYDAW_ENABLE_LTO "Link the desktop targets with link-time optimisation" ON)
 option(CYDAW_ENABLE_PCH "Precompile the standard/native surface shared by the desktop sources" ON)
 # The GPL ASIO SDK is selected by CyDaw, outside the MIT source repositories.
 if(WIN32 AND CYDAW_ENABLE_ASIO)
@@ -130,7 +133,8 @@ set_target_properties(cydaw_localization PROPERTIES POSITION_INDEPENDENT_CODE ON
 if(MSVC)
     target_compile_options(cydaw_localization PRIVATE /utf-8)
 endif()
-add_library(cydaw_audio_files STATIC src/integration/CyAudioCoreAudioFormats.cpp)
+add_library(cydaw_audio_files STATIC src/integration/CyAudioCoreAudioFormats.cpp src/integration/FlacReader.cpp)
+target_include_directories(cydaw_audio_files SYSTEM PRIVATE ${CyAudioCore_SOURCE_DIR}/third_party/choc)
 target_link_libraries(cydaw_audio_files PUBLIC cydaw_base CyAudioCore::Files)
 target_compile_features(cydaw_audio_files PUBLIC cxx_std_20)
 set_target_properties(cydaw_audio_files PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -147,6 +151,7 @@ if(MSVC)
 endif()
 
 add_library(cydaw_core STATIC
+    src/realtime/RenderCrew.cpp
     src/control/Osc.cpp
     src/integration/StandardMidiFile.cpp
     src/integration/LiveMidiInput.cpp
@@ -276,7 +281,7 @@ target_compile_features(cydaw_plugin_client PUBLIC cxx_std_20)
 if(MSVC)
     target_compile_options(cydaw_plugin_client PRIVATE /utf-8 /EHsc)
 endif()
-add_library(cydaw_native_device_ports STATIC src/integration/NativeCoreDevices.cpp src/integration/DeviceManager.cpp src/integration/MidiDevices.cpp)
+add_library(cydaw_native_device_ports STATIC src/integration/NativeCoreDevices.cpp src/integration/DeviceManager.cpp src/integration/LoopbackDevice.cpp src/integration/MidiDevices.cpp)
 target_link_libraries(cydaw_native_device_ports PUBLIC CyDAW::Core CyAudioCore::Devices)
 target_compile_features(cydaw_native_device_ports PUBLIC cxx_std_20)
 target_compile_definitions(cydaw_native_device_ports PUBLIC CYDAW_WITH_ASIO=$<BOOL:${CYDAW_ASIO_AVAILABLE}>)
@@ -311,6 +316,24 @@ if(MSVC)
     target_compile_options(cydaw_assets PRIVATE /utf-8)
 endif()
 
+# The projects of other applications, read (ProjectImport.h).
+add_library(cydaw_project_import STATIC
+    src/app/ProjectImport.cpp
+    src/app/ProjectImportShared.cpp
+    src/app/ProjectImportReaper.cpp
+    src/app/ProjectImportFlStudio.cpp
+    src/app/ProjectImportArdour.cpp
+    src/app/ProjectImportLmms.cpp
+    src/app/ProjectImportAaf.cpp
+    src/app/ProjectImportZrythm.cpp
+    src/app/ProjectImportMidi.cpp)
+target_link_libraries(cydaw_project_import PUBLIC CyDAW::Core PRIVATE cydaw_audio_files cydaw_zstd)
+target_include_directories(cydaw_project_import PUBLIC src/app)
+target_compile_features(cydaw_project_import PUBLIC cxx_std_20)
+if(MSVC)
+    target_compile_options(cydaw_project_import PRIVATE /utf-8 /EHsc)
+endif()
+
 add_library(cydaw_instrument_renderer STATIC src/app/GraphPolySynthRenderer.cpp)
 target_link_libraries(cydaw_instrument_renderer PUBLIC cydaw_assets)
 target_compile_features(cydaw_instrument_renderer PUBLIC cxx_std_20)
@@ -333,12 +356,37 @@ if(MSVC)
     target_compile_options(CyDAWAudioProbe PRIVATE /utf-8 /EHsc)
 endif()
 target_compile_definitions(CyDAWAudioProbe PRIVATE CYDAW_WITH_JACK=$<BOOL:${CYDAW_JACK_AVAILABLE}>)
+
+cydaw_link_time_optimisation(cydaw_base cydaw_localization cydaw_audio_files cydaw_core cydaw_plugin_host
+    cydaw_plugin_client cydaw_native_device_ports cydaw_audio_sources cydaw_assets cydaw_instrument_renderer
+    cydaw_graph_document cydaw_project_import CyDAWPluginWorker)
+# The audio engine's own libraries, where most of the time per sample goes.
+foreach(library IN ITEMS CyAudioCoreEngine CyAudioCoreFiles CyAudioCoreSources CyDSP CyDSPStretch)
+    if(TARGET ${library})
+        cydaw_link_time_optimisation(${library})
+    endif()
+endforeach()
+if(CYDAW_ENABLE_LTO AND TARGET CyDSP)
+    # Compiled for AVX and chosen at run time: nothing of these may be inlined
+    # into the code every processor runs.
+    get_target_property(cydsp_folder CyDSP SOURCE_DIR)
+    set_property(SOURCE "${cydsp_folder}/src/math/Avx2.cpp" "${cydsp_folder}/src/math/Avx512.cpp" TARGET_DIRECTORY CyDSP
+        APPEND PROPERTY COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/GL-,-fno-lto>")
+endif()
+cydaw_harden(cydaw_miniz cydaw_zstd cydaw_base cydaw_localization cydaw_audio_files cydaw_plugin_host cydaw_plugin_client
+    cydaw_native_device_ports cydaw_assets cydaw_graph_document cydaw_project_import CyDAWPluginWorker CyDAWAudioProbe)
+cydaw_strict_checks(cydaw_base cydaw_audio_files cydaw_assets cydaw_graph_document cydaw_project_import cydaw_plugin_client)
+cydaw_separate_symbols(CyDAWPluginWorker)
 if(CYDAW_BUILD_TESTS)
     enable_testing()
     add_executable(cydaw_frame_pacing_tests tests/FramePacingTests.cpp)
     target_include_directories(cydaw_frame_pacing_tests PRIVATE src/v2)
     target_compile_features(cydaw_frame_pacing_tests PRIVATE cxx_std_20)
     add_test(NAME cydaw_frame_pacing_tests COMMAND cydaw_frame_pacing_tests)
+    add_executable(cydaw_render_crew_tests tests/RenderCrewTests.cpp)
+    target_link_libraries(cydaw_render_crew_tests PRIVATE CyDAW::Core)
+    add_test(NAME cydaw_render_crew_tests COMMAND cydaw_render_crew_tests)
+    set_tests_properties(cydaw_render_crew_tests PROPERTIES TIMEOUT 120)
     add_executable(cydaw_core_tests tests/CoreTests.cpp)
     target_link_libraries(cydaw_core_tests PRIVATE CyDAW::Core)
     if(MSVC)
@@ -355,6 +403,9 @@ if(CYDAW_BUILD_TESTS)
         file(MAKE_DIRECTORY "${sandbox}/appdata")
         file(MAKE_DIRECTORY "${sandbox}/localappdata")
         file(MAKE_DIRECTORY "${sandbox}/temp")
+        if(CYDAW_SANITIZE OR CYDAW_FUZZ)
+            math(EXPR timeout_seconds "${timeout_seconds} * 5") # the sanitizer's slowness
+        endif()
         set_tests_properties(${test_name} PROPERTIES
             TIMEOUT ${timeout_seconds}
             ENVIRONMENT
@@ -470,7 +521,7 @@ if(CYDAW_BUILD_TESTS)
     add_test(NAME cydaw_instrument_renderer_tests COMMAND cydaw_instrument_renderer_tests)
     cydaw_configure_test(cydaw_instrument_renderer_tests 120)
     add_executable(cydaw_audio_source_tests tests/AudioSourceTests.cpp)
-    target_link_libraries(cydaw_audio_source_tests PRIVATE cydaw_audio_sources)
+    target_link_libraries(cydaw_audio_source_tests PRIVATE cydaw_audio_sources cydaw_audio_files)
     add_test(NAME cydaw_audio_source_tests COMMAND cydaw_audio_source_tests)
     cydaw_configure_test(cydaw_audio_source_tests 30)
     add_executable(cydaw_sample_buffer_tests tests/SampleBufferTests.cpp)
@@ -503,7 +554,8 @@ if(CYDAW_BUILD_TESTS)
     add_test(NAME cydaw_asset_services_tests COMMAND cydaw_asset_services_tests)
     cydaw_configure_test(cydaw_asset_services_tests 60)
     add_executable(cydaw_compression_tests tests/CompressionTests.cpp)
-    target_link_libraries(cydaw_compression_tests PRIVATE cydaw_base)
+    target_link_libraries(cydaw_compression_tests PRIVATE cydaw_base cydaw_miniz)
+    target_include_directories(cydaw_compression_tests PRIVATE third_party)
     add_test(NAME cydaw_compression_tests COMMAND cydaw_compression_tests)
     cydaw_configure_test(cydaw_compression_tests 30)
     add_executable(cydaw_localization_tests tests/LocalizationTests.cpp)
@@ -511,6 +563,12 @@ if(CYDAW_BUILD_TESTS)
     target_compile_definitions(cydaw_localization_tests PRIVATE CYDAW_TRANSLATIONS_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/resources/i18n")
     add_test(NAME cydaw_localization_tests COMMAND cydaw_localization_tests)
     cydaw_configure_test(cydaw_localization_tests 60)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        # Every text of the interface is in the translators' template.
+        add_test(NAME cydaw_translation_template COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/i18n/extract_v2_strings.py" --check)
+        cydaw_configure_test(cydaw_translation_template 60)
+    endif()
     add_executable(cydaw_thread_tests tests/ThreadTests.cpp)
     target_link_libraries(cydaw_thread_tests PRIVATE cydaw_base)
     add_test(NAME cydaw_thread_tests COMMAND cydaw_thread_tests)
@@ -553,6 +611,39 @@ if(CYDAW_BUILD_TESTS)
     target_link_libraries(cydaw_base_tests PRIVATE CyDAW::Core)
     add_test(NAME cydaw_base_tests COMMAND cydaw_base_tests)
     cydaw_configure_test(cydaw_base_tests 60)
+    # What a project of another application may not do: name a server, write
+    # outside its folder, fill the disk.
+    add_executable(cydaw_project_import_tests tests/ProjectImportTests.cpp)
+    target_link_libraries(cydaw_project_import_tests PRIVATE cydaw_project_import)
+    target_include_directories(cydaw_project_import_tests PRIVATE third_party/miniz)
+    target_link_libraries(cydaw_project_import_tests PRIVATE cydaw_miniz)
+    if(MSVC)
+        target_compile_options(cydaw_project_import_tests PRIVATE /utf-8 /EHsc)
+    endif()
+    add_test(NAME cydaw_project_import_tests COMMAND cydaw_project_import_tests)
+    cydaw_configure_test(cydaw_project_import_tests 60)
+    # Crashes copies of itself and reads their reports.
+    add_executable(cydaw_crash_report_tests tests/CrashReportTests.cpp src/v2/CrashReport.cpp src/v2/CrashReport.h)
+    target_include_directories(cydaw_crash_report_tests PRIVATE src/v2)
+    target_compile_features(cydaw_crash_report_tests PRIVATE cxx_std_20)
+    target_compile_definitions(cydaw_crash_report_tests PRIVATE CYDAW_APPLICATION_VERSION="${PROJECT_VERSION}")
+    if(MSVC)
+        target_compile_options(cydaw_crash_report_tests PRIVATE /utf-8 /EHsc)
+    else()
+        find_package(Threads REQUIRED)
+        target_link_libraries(cydaw_crash_report_tests PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    endif()
+    cydaw_separate_symbols(cydaw_crash_report_tests)
+    add_test(NAME cydaw_crash_report_tests COMMAND cydaw_crash_report_tests)
+    cydaw_configure_test(cydaw_crash_report_tests 120)
+    # The readers of files from elsewhere, on damaged ones (tests/fuzz).
+    cydaw_add_fuzzer(cydaw_json JsonFuzz.cpp json cydaw_base)
+    cydaw_add_fuzzer(cydaw_midi MidiFuzz.cpp midi CyDAW::Core)
+    cydaw_add_fuzzer(cydaw_sfz SfzFuzz.cpp sfz cydaw_assets)
+    cydaw_add_fuzzer(cydaw_import ImportFuzz.cpp import cydaw_project_import)
+    foreach(reader IN ITEMS json midi sfz import)
+        cydaw_configure_test(cydaw_${reader}_corpus_tests 120)
+    endforeach()
 endif()
 
 if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
@@ -672,8 +763,6 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
             include("${CMAKE_CURRENT_SOURCE_DIR}/src/v2/FFmpeg.cmake")
             target_compile_definitions(CyDAW2 PRIVATE ASIO_STANDALONE)
             target_include_directories(CyDAW2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/jack-transport/include")
-            # The logo inside the interface (menu bar, About, opening a project).
-            target_link_libraries(CyDAW2 PRIVATE cydaw_zstd)
             # The Processing mode runs JSFX (ysfx) and note scripts (its EEL2) offline.
             target_link_libraries(CyDAW2 PRIVATE CyAudioCore::Plugins cydaw_plugin_host)
             target_include_directories(CyDAW2 PRIVATE "${CYDAW_CYAUDIOCORE_SOURCE_DIR}/third_party/ysfx/include" "${CYDAW_CYAUDIOCORE_SOURCE_DIR}/third_party/ysfx/thirdparty/WDL/source")
@@ -857,15 +946,6 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                 src/plugin_worker/WorkerWake.cpp
                 src/app/WindowsPluginBridge.cpp
                 src/app/SampleLibrary.cpp
-                src/app/ProjectImport.cpp
-                src/app/ProjectImportShared.cpp
-                src/app/ProjectImportReaper.cpp
-                src/app/ProjectImportFlStudio.cpp
-                src/app/ProjectImportArdour.cpp
-                src/app/ProjectImportLmms.cpp
-                src/app/ProjectImportAaf.cpp
-                src/app/ProjectImportZrythm.cpp
-                src/app/ProjectImportMidi.cpp
                 src/app/RemoteControlServer.cpp
                 src/app/GraphPolySynthRenderer.cpp
             )
@@ -943,6 +1023,7 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                 add_test(NAME cydaw_envelope_views COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_envelope_views_check.py"
                     --exe "$<TARGET_FILE:CyDAW2>" --output "${CMAKE_BINARY_DIR}/envelope-views-check")
                 cydaw_configure_test(cydaw_envelope_views 90)
+                set_tests_properties(cydaw_envelope_views PROPERTIES SKIP_RETURN_CODE 77)
                 add_test(NAME cydaw_native_headless COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_headless_check.py"
                     --exe "$<TARGET_FILE:CyDAW2>" --output "${CMAKE_BINARY_DIR}/headless-check")
                 cydaw_configure_test(cydaw_native_headless 90)
@@ -981,11 +1062,19 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
             endif()
             if(MSVC)
                 target_compile_options(CyDAW2 PRIVATE /utf-8 /EHsc /bigobj /MP4)
+                cydaw_application_warnings(CyDAW2)
             endif()
-            if(CYDAW_ENABLE_LTO)
-                set_property(TARGET CyDAW2 PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+            cydaw_link_time_optimisation(CyDAW2)
+            cydaw_harden(CyDAW2 cydaw_imgui cydaw_modelhub_client)
+            cydaw_shadow_stack(CyDAW2)
+            cydaw_separate_symbols(CyDAW2)
+            if(TARGET cydawctl)
+                cydaw_harden(cydawctl)
+                cydaw_shadow_stack(cydawctl)
+                cydaw_separate_symbols(cydawctl)
             endif()
             target_link_libraries(CyDAW2 PRIVATE
+                cydaw_project_import
                 cydaw_audio_sources
                 CyDAW::Core
                 cydaw_localization
@@ -1094,14 +1183,51 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                              COMMAND CyDAW2 "--display-test=${template_project}")
                     set_tests_properties(cydaw2_device_taps_${template_name} PROPERTIES TIMEOUT 120)
                 endforeach()
-                # The MCP server drives CyDAW 2 through its control port.
                 find_package(Python3 COMPONENTS Interpreter QUIET)
-                # It starts from an example project (local, not in the repository).
-                if(Python3_Interpreter_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/templates/02-basse-et-nappes.cydaw")
-                    add_test(NAME cydaw2_mcp_check
-                             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/mcp/cydaw_mcp_check.py"
-                                     --port 47822 --exe "$<TARGET_FILE:CyDAW2>" --quit)
-                    set_tests_properties(cydaw2_mcp_check PROPERTIES TIMEOUT 300)
+                if(Python3_Interpreter_FOUND)
+                    # The MCP server drives CyDAW 2 through its control port. It
+                    # starts from an example project (local, not in the repository).
+                    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/templates/02-basse-et-nappes.cydaw")
+                        add_test(NAME cydaw2_mcp_check
+                                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/mcp/cydaw_mcp_check.py"
+                                         --port 47822 --exe "$<TARGET_FILE:CyDAW2>" --quit)
+                        set_tests_properties(cydaw2_mcp_check PROPERTIES TIMEOUT 300)
+                    endif()
+                    # Scripts driving a session that is started for them.
+                    set(cydaw_session_port 48100)
+                    foreach(check IN ITEMS foundry_launcher_ui foundry_midi_automation graph_presets instrument_interface
+                            mode_processing workshop_blueprint workshop_designer)
+                        math(EXPR cydaw_session_port "${cydaw_session_port} + 1")
+                        add_test(NAME cydaw2_${check}_check
+                                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_silent_session.py"
+                                         --exe "$<TARGET_FILE:CyDAW2>" --port ${cydaw_session_port}
+                                         "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_${check}_check.py"
+                                         --port ${cydaw_session_port} --output "${CMAKE_BINARY_DIR}/session-checks/${check}")
+                        set_tests_properties(cydaw2_${check}_check PROPERTIES TIMEOUT 360)
+                    endforeach()
+                    # Scripts that start their own, several times for some.
+                    foreach(check IN ITEMS device_transfer envelope_views master_inspector plugin_formats)
+                        math(EXPR cydaw_session_port "${cydaw_session_port} + 1")
+                        add_test(NAME cydaw2_${check}_check
+                                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_${check}_check.py"
+                                         --exe "$<TARGET_FILE:CyDAW2>" --port ${cydaw_session_port}
+                                         --output "${CMAKE_BINARY_DIR}/session-checks/${check}")
+                        set_tests_properties(cydaw2_${check}_check PROPERTIES TIMEOUT 360)
+                    endforeach()
+                    # The plug-in worker's protocol, its pipes and its end.
+                    add_test(NAME cydaw_worker_protocol
+                             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_protocol_check.py"
+                                     --worker "$<TARGET_FILE:CyDAWPluginWorker>")
+                    set_tests_properties(cydaw_worker_protocol PROPERTIES TIMEOUT 120)
+                    # The semantic search worker's token, with a stand-in model.
+                    add_test(NAME cydaw_clap_worker_check
+                             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/clap_worker_check.py")
+                    set_tests_properties(cydaw_clap_worker_check PROPERTIES TIMEOUT 120)
+                    # What the packages contain, without compiling anything.
+                    add_test(NAME cydaw_package_contract
+                             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_package_check.py")
+                    set_tests_properties(cydaw_package_contract PROPERTIES TIMEOUT 180
+                        ENVIRONMENT "CYDAW_TEST_HELP_ROOT=${CMAKE_BINARY_DIR}/Documentation")
                     # A sound model through devices, the project, the workshop,
                     # My devices and the VST3 export (silent; nothing built).
                     set(cydaw_sound_model_host_arguments)
@@ -1174,7 +1300,7 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                     set(cydaw_editing_plugin_arguments)
                     add_test(NAME cydaw2_editing_check
                              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_editing_check.py"
-                                     --port 47842 --exe "$<TARGET_FILE:CyDAW2>" ${cydaw_editing_plugin_arguments})
+                                     --port 47903 --exe "$<TARGET_FILE:CyDAW2>" ${cydaw_editing_plugin_arguments})
                     set_tests_properties(cydaw2_editing_check PROPERTIES TIMEOUT 420)
                     # Latency compensation, sidechains, automation of an
                     # instrument's settings and of a knob inside a module.
@@ -1182,6 +1308,22 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_mixing_check.py"
                                      --port 47843 --exe "$<TARGET_FILE:CyDAW2>")
                     set_tests_properties(cydaw2_mixing_check PROPERTIES TIMEOUT 300)
+                    # What is heard and recorded where, to the sample (a loopback
+                    # card); exports; what a project keeps.
+                    add_test(NAME cydaw2_transport_check
+                             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_transport_check.py"
+                                     --port 47861 --exe "$<TARGET_FILE:CyDAW2>")
+                    set_tests_properties(cydaw2_transport_check PROPERTIES TIMEOUT 300)
+                    # Nothing unsaved dropped without a question; clips cut, copied
+                    # and pasted across tracks.
+                    add_test(NAME cydaw2_unsaved_work_check
+                             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_unsaved_work_check.py"
+                                     --port 47863 --exe "$<TARGET_FILE:CyDAW2>")
+                    set_tests_properties(cydaw2_unsaved_work_check PROPERTIES TIMEOUT 300)
+                    add_test(NAME cydaw2_arrangement_clipboard_check
+                             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_arrangement_clipboard_check.py"
+                                     --port 47864 --exe "$<TARGET_FILE:CyDAW2>")
+                    set_tests_properties(cydaw2_arrangement_clipboard_check PROPERTIES TIMEOUT 300)
                     # Pression, Fournaise, Écho Bande: presets, sound, a project.
                     add_test(NAME cydaw2_mix_effects_check
                              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_mix_effects_check.py"
@@ -1253,7 +1395,7 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                     # plug-in value lists. Silent (offline exports).
                     add_test(NAME cydaw2_instrument_containers_check
                              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_instrument_containers_check.py"
-                                     --port 47863 --exe "$<TARGET_FILE:CyDAW2>")
+                                     --port 47904 --exe "$<TARGET_FILE:CyDAW2>")
                     set_tests_properties(cydaw2_instrument_containers_check PROPERTIES TIMEOUT 600)
                     # Projects of other applications imported (Reaper, FL
                     # Studio, Ardour, LMMS, Zrythm, a MIDI file and its stems;
@@ -1316,6 +1458,16 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                         set_tests_properties(cydaw2_companion_analysis PROPERTIES TIMEOUT 300)
                     endif()
                 endif()
+            endif()
+            if(CYDAW_BUILD_TESTS)
+                # A script says 77 (tests/control_port.py) when this computer has
+                # not what it needs: a Python package, a bank, a fixture.
+                get_property(cydaw_all_tests DIRECTORY PROPERTY TESTS)
+                foreach(check IN LISTS cydaw_all_tests)
+                    if(check MATCHES "^cydaw2_")
+                        set_tests_properties(${check} PROPERTIES SKIP_RETURN_CODE 77 LABELS desktop)
+                    endif()
+                endforeach()
             endif()
             if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/templates")
                 add_custom_command(TARGET CyDAW2 POST_BUILD

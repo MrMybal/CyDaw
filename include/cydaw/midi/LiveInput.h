@@ -10,6 +10,13 @@ inline std::uint64_t monotonicNanoseconds() noexcept {
                            std::chrono::steady_clock::now().time_since_epoch())
                            .count());
 }
+// When a message came, on the steady clock: its own time, else now.
+inline std::uint64_t arrivalNanoseconds(const Message &message) noexcept {
+  const auto stamp = message.getTimeStamp();
+  return std::isfinite(stamp) && stamp > 0 && stamp < 9.0e9
+             ? std::uint64_t(std::llround(stamp * 1e9))
+             : monotonicNanoseconds();
+}
 // A callback installs the actual device anchor for every collector it renders.
 class AudioClockScope {
   inline static thread_local const cyaudio::AudioClockAnchor *current_ =

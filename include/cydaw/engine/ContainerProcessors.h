@@ -44,10 +44,12 @@ public:
     void readPart(int branch, std::uint64_t& cursor, AudioBlockView into) const noexcept;
 
 private:
+    // In double: at 40 Hz the poles sit so close to one that coefficients in
+    // float moved the split by 0.3 %, and the bands no longer added up.
     struct Biquad {
-        float b0 { 1.0f }, b1 {}, b2 {}, a1 {}, a2 {};
-        std::array<float, 2> z1 {}, z2 {};
-        [[nodiscard]] float run(std::size_t channel, float x) noexcept
+        double b0 { 1.0 }, b1 {}, b2 {}, a1 {}, a2 {};
+        std::array<double, 2> z1 {}, z2 {};
+        [[nodiscard]] double run(std::size_t channel, double x) noexcept
         {
             const auto y = b0 * x + z1[channel];
             z1[channel] = b1 * x - a1 * y + z2[channel];

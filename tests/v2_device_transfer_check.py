@@ -1,12 +1,14 @@
 """Portable native-device round trip through two independent CyDAW instances."""
 import argparse, copy, json, os, shutil, socket, subprocess, time, uuid
 from pathlib import Path
+from control_port import free_port, read_answer
 
 p = argparse.ArgumentParser()
 p.add_argument('--exe', required=True, type=Path)
 p.add_argument('--output', required=True, type=Path)
 p.add_argument('--port', type=int, default=47977)
 a = p.parse_args()
+a.port = free_port(a.port)
 folder = a.output.resolve() / uuid.uuid4().hex
 folder.mkdir(parents=True)
 process = None
@@ -16,7 +18,7 @@ def request(**data):
     with socket.create_connection(('127.0.0.1', a.port), timeout=10) as sock:
         sock.settimeout(120)
         sock.sendall((json.dumps(data) + '\n').encode())
-        return json.loads(sock.makefile('rb').readline())
+        return read_answer(sock, a.port)
 
 def q(**data):
     value = request(**data)

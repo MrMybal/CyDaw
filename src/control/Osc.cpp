@@ -144,9 +144,9 @@ std::vector<std::uint8_t> encodeFloat(std::string_view address, float value) {
     bytes.push_back(std::uint8_t(word >> shift));
   return bytes;
 }
-bool Receiver::connect(int port) {
+bool Receiver::connect(int port, bool network) {
   disconnect();
-  if (!socket_.bind(port))
+  if (!socket_.bind(port, network ? base::Text() : base::Text("127.0.0.1")))
     return false;
   if (!startThread()) {
     socket_.close();

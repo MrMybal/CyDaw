@@ -198,6 +198,7 @@ void DjView::ensureLoaded()
     loaded_ = true;
     library_->load();
     processing_=std::make_shared<ModeProcessing>(&host_);
+    processing_->askThrough(state_);
     const auto override=cydaw::base::SystemStats::getEnvironmentVariable("CYDAW_DJ_PROCESSING_FILE",{});
     const auto file=override.isNotEmpty()?cydaw::base::File(override):locations::folder(Location::mixes).getChildFile("DJ processing.cydjmix");
     processing_->restore(cydaw::base::JSON::parse(file));

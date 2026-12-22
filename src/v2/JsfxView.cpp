@@ -8,6 +8,7 @@
 #include "Theme.h"
 #include "Widgets.h"
 #include "WindowsPluginBridge.h"
+#include <algorithm>
 #include <imgui.h>
 #include <imgui_internal.h>
 namespace cydaw::v2
@@ -24,6 +25,9 @@ class JsfxView::Compiler final : public cydaw::base::Thread
     cydaw::base::File source, result;
     cydaw::base::Text message, compiled;
     bool success{};
+    // Said by poll(), on the message thread: the translations are its own.
+    enum class Failure { none, start, timeout, silent };
+    Failure failure{};
     std::atomic<bool> done{};
     explicit Compiler(cydaw::base::File f)
         : cydaw::base::Thread("CyDAW JSFX compile"), source(std::move(f)),
@@ -45,7 +49,8 @@ class JsfxView::Compiler final : public cydaw::base::Thread
         cydaw::base::ChildProcess child;
         if (!launch.isValid() || !child.start(args, 0))
         {
-            message = "Cannot start JSFX compiler: " + launch.error;
+            failure = Failure::start;
+            message = launch.error;
             done = true;
             return;
         }
@@ -55,7 +60,7 @@ class JsfxView::Compiler final : public cydaw::base::Thread
         if (child.isRunning())
         {
             child.kill();
-            message = "JSFX compilation timed out";
+            failure = Failure::timeout;
             done = true;
             return;
         }
@@ -70,11 +75,11 @@ class JsfxView::Compiler final : public cydaw::base::Thread
                 success = true;
                 message = item.getProperty("name", {}).toString() + " — " +
                           cydaw::base::Text(int(item.getProperty("inputs", 0))) + " → " +
-                          cydaw::base::Text(int(item.getProperty("outputs", 0))) + " channels";
+                          cydaw::base::Text(int(item.getProperty("outputs", 0)));
             }
         }
         else
-            message = "The JSFX compiler returned no diagnostic";
+            failure = Failure::silent;
         done.store(true, std::memory_order_release);
     }
 };
@@ -102,6 +107,24 @@ bool JsfxView::askBeforeQuit(const std::function<void()> &next)
         }
     return false;
 }
+bool JsfxView::askBeforeClosing(std::function<void()> next)
+{
+    if (!changed_)
+        return false;
+    state_.showJsfx = true;
+    quitting_ = true;
+    pending_ = [this, next = std::move(next)]
+    {
+        changed_ = false;
+        quitting_ = false;
+        next();
+    };
+    return true;
+}
+bool JsfxView::anyUnsaved()
+{
+    return std::any_of(scriptEditors().begin(), scriptEditors().end(), [](const auto *editor) { return editor->changed_; });
+}
 void JsfxView::drawQuitPrompts()
 {
     for (auto *editor : scriptEditors())
@@ -127,7 +150,7 @@ void JsfxView::load(const cydaw::base::File &file)
     compiler_.reset();
     if (!file.existsAsFile() || file.getSize() > 8 * 1024 * 1024)
     {
-        status_ = "Cannot open JSFX (8 MB maximum)";
+        status_ = ui::Ls("Impossible d'ouvrir ce script (8 Mo au plus)", "Cannot open this script (8 MB at most)");
         error_ = true;
         return;
     }
@@ -148,19 +171,21 @@ bool JsfxView::save()
     }
     if (!file_.replaceWithText(cydaw::base::Text::fromUTF8(code_.data()), false, false, "\n"))
     {
-        status_ = "Cannot write " + file_.getFullPathName();
+        status_ = ui::Ls("Impossible d'écrire ", "Cannot write ") + file_.getFullPathName();
         error_ = true;
         return false;
     }
     changed_ = false;
-    status_ = "Saved: " + file_.getFullPathName();
+    error_ = false;
+    status_ = ui::Ls("Enregistré : ", "Saved: ") + file_.getFullPathName();
     return true;
 }
 void JsfxView::choose(bool saving)
 {
     (void)plugin_files::scripts().createDirectory();
     chooser_ = std::make_unique<cydaw::base::FileDialog>(
-        saving ? "Save JSFX" : "Open JSFX",
+        saving ? ui::Ls("Enregistrer le script JSFX", "Save the JSFX script")
+               : ui::Ls("Ouvrir un script JSFX", "Open a JSFX script"),
         file_ == cydaw::base::File() ? plugin_files::scripts().getChildFile("CyDAW Gain.jsfx") : file_,
         saving ? "*.jsfx" : "*");
     chooser_->launchAsync(
@@ -174,7 +199,7 @@ void JsfxView::choose(bool saving)
                 return;
             if (saving)
             {
-                file_ = file.withFileExtension("jsfx");
+                file_ = file.withAddedExtension("jsfx");
                 if (save() && pending_)
                 {
                     auto next = std::move(pending_);
@@ -199,7 +224,8 @@ void JsfxView::compile(bool apply, bool insert)
         return;
     if ((apply || insert) && file_ == cydaw::base::File())
     {
-        status_ = "Save this script before applying it to a track";
+        status_ = ui::Ls("Enregistrez ce script avant de l'appliquer à une piste",
+                         "Save this script before applying it to a track");
         error_ = true;
         choose(true);
         return;
@@ -207,14 +233,14 @@ void JsfxView::compile(bool apply, bool insert)
     auto folder = file_ == cydaw::base::File() ? plugin_files::scripts() : file_.getParentDirectory();
     if (!folder.createDirectory())
     {
-        status_ = "Cannot create compiler workspace";
+        status_ = ui::Ls("Impossible de créer le dossier de compilation", "Cannot create the compiler's folder");
         error_ = true;
         return;
     }
     auto source = folder.getChildFile(".cydaw-jsfx-" + cydaw::base::Uuid().toString() + ".jsfx");
     if (!source.replaceWithText(cydaw::base::Text::fromUTF8(code_.data())))
     {
-        status_ = "Cannot write compiler source";
+        status_ = ui::Ls("Impossible d'écrire la source à compiler", "Cannot write the source to compile");
         error_ = true;
         return;
     }
@@ -222,7 +248,7 @@ void JsfxView::compile(bool apply, bool insert)
     compiler_->compiled = cydaw::base::Text::fromUTF8(code_.data());
     applyAfterCompile_ = apply;
     insertAfterCompile_ = insert;
-    status_ = "Compiling JSFX…";
+    status_ = ui::Ls("Compilation…", "Compiling…");
     error_ = false;
     compiler_->startThread();
 }
@@ -231,18 +257,33 @@ void JsfxView::poll()
     if (!compiler_ || !compiler_->done.load(std::memory_order_acquire))
         return;
     auto &job = *compiler_;
-    status_ = job.message;
+    switch (job.failure)
+    {
+    case Compiler::Failure::start:
+        status_ = ui::Ls("Le compilateur JSFX ne démarre pas : ", "Cannot start the JSFX compiler: ") + job.message;
+        break;
+    case Compiler::Failure::timeout:
+        status_ = ui::Ls("La compilation JSFX a pris trop de temps", "The JSFX compilation timed out");
+        break;
+    case Compiler::Failure::silent:
+        status_ = ui::Ls("Le compilateur JSFX n'a rien répondu", "The JSFX compiler returned no diagnostic");
+        break;
+    case Compiler::Failure::none:
+        status_ = job.success ? job.message + ui::Ls(" canaux", " channels") : job.message;
+        break;
+    }
     error_ = !job.success;
     if (job.success && (applyAfterCompile_ || insertAfterCompile_))
     {
         if (job.compiled != cydaw::base::Text::fromUTF8(code_.data()))
         {
-            status_ = "The source changed during compilation; compile again before applying";
+            status_ = ui::Ls("Le script a changé pendant la compilation : compilez-le de nouveau avant de l'appliquer",
+                             "The source changed during compilation; compile again before applying");
             error_ = true;
         }
         else if (!file_.replaceWithText(job.compiled, false, false, "\n"))
         {
-            status_ = "Cannot save compiled source";
+            status_ = ui::Ls("Impossible d'enregistrer le script compilé", "Cannot save the compiled source");
             error_ = true;
         }
         else
@@ -251,7 +292,8 @@ void JsfxView::poll()
             auto track = state_.selectedTrack;
             if (!track || track->midi || track->master || track->isBus())
             {
-                status_ = "Choose an audio track to insert or reload this JSFX";
+                status_ = ui::Ls("Choisissez une piste audio où insérer ou recharger ce script",
+                                 "Choose an audio track to insert or reload this JSFX");
                 error_ = true;
             }
             else
@@ -281,10 +323,11 @@ void JsfxView::poll()
                         found = true;
                 }
                 if (!found && !error_)
-                    status_ = "Compiled and saved. Insert the script from the library or with Add to track.";
+                    status_ = ui::Ls("Compilé et enregistré. Ajoutez le script depuis la bibliothèque ou avec Ajouter à la piste.",
+                                     "Compiled and saved. Insert the script from the library or with Add to track.");
                 if (found && !error_)
                 {
-                    status_ = "JSFX applied: " + file_.getFileName();
+                    status_ = ui::Ls("Script appliqué : ", "Script applied: ") + file_.getFileName();
                     studio_.markDirty();
                 }
             }
@@ -310,7 +353,8 @@ void JsfxView::draw()
     ImGui::SetNextWindowSize(ImVec2(ui::dp(1000), ui::dp(720)), ImGuiCond_FirstUseEver);
     const auto title =
         ui::Ls("Éditeur JSFX", "JSFX editor") + "###jsfxEditor" + cydaw::base::Text(state_.deviceWindowNamespace);
-    if (ImGui::Begin(title.toRawUTF8(), &state_.showJsfx, ImGuiWindowFlags_NoDocking))
+    auto open = true;
+    if (ImGui::Begin(title.toRawUTF8(), &open, ImGuiWindowFlags_NoDocking))
     {
         if (ImGui::Button(ui::L("Nouveau", "New")))
             request([this] { fresh(); });
@@ -336,7 +380,7 @@ void JsfxView::draw()
         ImGui::EndDisabled();
         ImGui::TextDisabled(
             "%s%s",
-            (file_ == cydaw::base::File() ? cydaw::base::Text("Unsaved JSFX") : file_.getFullPathName()).toRawUTF8(),
+            (file_ == cydaw::base::File() ? ui::Ls("Script non enregistré", "Script not saved") : file_.getFullPathName()).toRawUTF8(),
             changed_ ? " *" : "");
         if (pending_)
             ImGui::OpenPopup("jsfxUnsaved");
@@ -351,7 +395,9 @@ void JsfxView::draw()
             {
                 ImGui::TextUnformatted(
                     ui::L("Conserver les modifications du script ?", "Keep script changes?"));
-                if (ImGui::Button(ui::L("Enregistrer", "Save")) && save())
+                state_.ask(file_ == cydaw::base::File() ? cydaw::base::Text("JSFX") : file_.getFileName(),
+                           {"save", "discard", "cancel"}, frame);
+                if ((ImGui::Button(ui::L("Enregistrer", "Save")) || state_.answered("save")) && save())
                 {
                     auto next = std::move(pending_);
                     pending_ = {};
@@ -359,7 +405,7 @@ void JsfxView::draw()
                     next();
                 }
                 ImGui::SameLine();
-                if (ImGui::Button(ui::L("Ignorer", "Discard")))
+                if (ImGui::Button(ui::L("Ignorer", "Discard")) || state_.answered("discard"))
                 {
                     auto next = std::move(pending_);
                     pending_ = {};
@@ -367,7 +413,7 @@ void JsfxView::draw()
                     next();
                 }
                 ImGui::SameLine();
-                if (ImGui::Button(ui::L("Annuler", "Cancel")))
+                if (ImGui::Button(ui::L("Annuler", "Cancel")) || state_.answered("cancel"))
                 {
                     pending_ = {};
                     quitting_ = false;
@@ -391,6 +437,20 @@ void JsfxView::draw()
                                         "@gfx. Imports resolve relative to the script folder."));
     }
     ImGui::End();
+    // Its cross with work not saved: asked, the window still there.
+    if (!open && !pending_)
+        request([this] { hide(); });
+}
+void JsfxView::hide()
+{
+    if (changed_)
+    {
+        if (file_ != cydaw::base::File() && file_.existsAsFile())
+            load(file_);
+        else
+            fresh();
+    }
+    state_.showJsfx = false;
 }
 cydaw::base::Value JsfxView::command(const cydaw::base::Value &request)
 {

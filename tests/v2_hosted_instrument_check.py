@@ -59,6 +59,35 @@ def arrangement(folder):
     command("transport", action="stop")
     assert frozen_levels["Arrange synth"] <= -100 and frozen_levels[frozen_name] > -40, frozen_levels
     command("return_to_midi", track=frozen_name)
+
+    # In the background: stopping the song leaves the freeze alone, a change
+    # made meanwhile keeps the track in MIDI.
+    def frozen_tracks():
+        return [track["name"] for track in command("status")["audioTracks"] if "Arrange synth - Freeze" in track["name"]]
+
+    def freeze_ends(before, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            made = [name for name in frozen_tracks() if name not in before]
+            if made:
+                return made
+            time.sleep(0.05)
+        return []
+
+    before = frozen_tracks()
+    asked = time.monotonic()
+    command("freeze_midi", track="Arrange synth", tail=60, background=True)
+    command("transport", action="play", position=0)
+    command("transport", action="stop")
+    assert not command("transport")["playing"]
+    written = freeze_ends(before, 60)
+    took = time.monotonic() - asked
+    assert len(written) == 1, (before, written)
+    command("return_to_midi", track=written[0])
+    before = frozen_tracks()
+    command("freeze_midi", track="Arrange synth", tail=60, background=True)
+    command("add_notes", track="Arrange synth", notes=[dict(note=67, start=1.5, length=0.5, velocity=0.8)])
+    assert freeze_ends(before, 3 * took + 2) == [], "a track changed while it was frozen stays MIDI"
     command("transport", action="play", position=0)
     assert levels(0.6)["Arrange synth"] > -40
     command("transport", action="stop")
@@ -153,7 +182,7 @@ def main():
     parser.add_argument("--arrangement", action="store_true")
     parser.add_argument("--port", type=int, default=47947)
     args = parser.parse_args()
-    session.port = args.port
+    session.port = session.free_port(args.port)
     with TemporaryDirectory(prefix="cydaw-hosted-instrument-") as temp:
         folder = Path(temp)
         locations = folder / "locations.json"

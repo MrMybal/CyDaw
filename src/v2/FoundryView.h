@@ -56,7 +56,8 @@ public:
     void chooseOpen();
     void chooseImport();
     void newDocument();
-    void save(bool as);
+    // `then`: run once it is saved (a dialog may ask where first).
+    void save(bool as, std::function<void()> then = {});
     void chooseExport();
     bool undoProcessing(bool redo = false);
     bool undo();
@@ -66,6 +67,8 @@ public:
     void applyTransport(const TransportSync::Update&);
     // A file not saved: its name (the quit asks first).
     [[nodiscard]] cydaw::base::TextList unsaved() const;
+    // The tab shown closed (Ctrl+W), asked about when it is not saved.
+    void closeCurrent() { requestClose(current_); }
     void tickCinemaVideo();
     void showToolsPanel(int panel);
 
@@ -205,6 +208,17 @@ private:
     void stop();
     void measure(Tab& tab, bool force);
     void closeTab(int index);
+    // Not saved: asked first (Save, Don't save, Cancel).
+    void requestClose(int index);
+    void drawClosePrompt();
+    [[nodiscard]] bool unsaved(const Tab& tab) const;
+    // A dialog's answer comes later: the tab it was about, by its document
+    // (its place may have changed), -1 when it is closed.
+    [[nodiscard]] int tabOf(const FoundryDocument* document) const;
+    // The tab whose close is being asked about.
+    const FoundryDocument* closing_ {};
+    const FoundryDocument* closeNext_ {};
+    bool closePromptRequested_ {};
     void report(const cydaw::base::Text& message, bool error);
     [[nodiscard]] cydaw::base::Value tabJson(const Tab& tab) const;
 

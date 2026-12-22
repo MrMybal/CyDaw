@@ -25,7 +25,6 @@ namespace cydaw::app {
 class IsolatedPluginHost final {
 public:
     // The session's metre, told to every plug-in with the tempo (4/4 until set).
-    static void setSessionMetre(int numerator, int denominator) noexcept;
     struct SleepSnapshot {
         bool available {}, sleeping {};
         std::uint32_t processedBlocks {}, skippedBlocks {};
@@ -72,6 +71,20 @@ public:
                                                   int maximumBlockSize,
                                                   int channelCount);
     void stop();
+    // Why a slot holds a plug-in that was not started (none: it runs, or its
+    // worker ended since).
+    enum class Offline { none, missing, failed, notAllowed, stateRefused };
+    // A slot without its plug-in: the file, name and state a project gives
+    // it are kept, so that saving writes them back and a reload finds them.
+    void setOffline(const cydaw::base::File& pluginFile, const cydaw::base::Text& name, const cydaw::base::MemoryBlock& state,
+                    Offline reason, const cydaw::base::Text& message);
+    [[nodiscard]] Offline offlineReason() const noexcept { return offline_; }
+    // Whether the state last given (getState) may miss the latest changes:
+    // the plug-in did not answer, or died before it was read again.
+    [[nodiscard]] bool stateMayBeStale() const noexcept { return stateMayBeStale_; }
+    // How many times its settings were found changed after it said so (a knob
+    // turned in its own window), never less.
+    [[nodiscard]] std::uint64_t stateEdits() const noexcept { return stateEdits_; }
     void pollWorkerHealth();
     void terminateWorkerForTest();
     [[nodiscard]] cydaw::base::Result getState(cydaw::base::MemoryBlock& destination);
@@ -146,6 +159,10 @@ private:
     std::uint64_t nextCommandSequence_ { 1 };
     std::atomic<int> pipelineLatencySamples_ {};
     cydaw::base::MemoryBlock cachedState_;
+    Offline offline_ { Offline::none };
+    bool stateMayBeStale_ {};
+    std::uint64_t stateEdits_ {};
+    void refreshChangedState();
     // A parameter set since the state was last read: read again once the
     // gesture rests (pollWorkerHealth), not at every notch.
     double stateStaleSince_ {};

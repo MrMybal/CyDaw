@@ -6,6 +6,7 @@
 #include <cydaw/integration/CyAudioCoreAudioFormats.h>
 #include "ProjectImport.h"
 #include "ProjectImportShared.h"
+#include <cydaw/base/PathTrust.h>
 
 
 #include <mutex>
@@ -32,6 +33,59 @@ cydaw::base::File importedAudioFolder()
 }
 
 namespace shared {
+
+cydaw::base::Text safeFileName(const cydaw::base::Text& written, const cydaw::base::Text& fallback)
+{
+    auto name = cydaw::base::File::createLegalFileName(fileNameOf(written)).trim();
+    auto stem = name.upToLastOccurrenceOf(".", false, false);
+    auto extension = name.fromLastOccurrenceOf(".", true, false);
+    if (!name.containsChar('.')) {
+        stem = name;
+        extension = {};
+    }
+    stem = cydaw::base::File::createLegalFileName(stem.substring(0, 120)).trim();
+    extension = extension.substring(0, 12);
+    if (stem.isEmpty())
+        stem = fallback;
+    // "con.old.wav" is the console too: what counts is before the first dot.
+    const auto device = stem.upToFirstOccurrenceOf(".", false, false).trim().toUpperCase();
+    auto reserved = false;
+    for (const auto* word : { "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$" })
+        reserved = reserved || device == word;
+    for (const auto* port : { "COM", "LPT" })
+        reserved = reserved || (device.startsWith(port) && device.length() == 4);
+    return (reserved ? "_" + stem : stem) + extension;
+}
+
+ExtractionLimit::ExtractionLimit(const cydaw::base::File& archive)
+{
+    constexpr std::int64_t gigabyte = 1024LL * 1024 * 1024;
+    // Audio itself shrinks by two or so; silence by a thousand. A small
+    // archive keeps a wide margin for silent stems.
+    left_ = std::min(256 * gigabyte, std::max(4 * gigabyte, std::min(gigabyte * 4, archive.getSize()) * 50));
+}
+
+bool ExtractionLimit::take(const std::int64_t bytes, const cydaw::base::File& folder)
+{
+    if (bytes < 0 || bytes > left_ || filesLeft_ <= 0)
+        return false;
+    if (const auto room = folder.getBytesFreeOnVolume(); room > 0 && bytes > room - roomKept)
+        return false;
+    left_ -= bytes;
+    --filesLeft_;
+    return true;
+}
+
+void reportMissing(ImportedProject& out, const cydaw::base::File& projectFolder, const cydaw::base::Text& path)
+{
+    out.missingFiles.addIfNotAlreadyThere(path);
+    if (serverRefused(projectFolder, path)) {
+        const auto warning = "The project names files on the server \"" + cydaw::base::path_trust::networkHost(path)
+                             + "\": CyDAW does not open a server a project names. Copy these files next to the project, "
+                               "then import it again.";
+        out.warnings.addIfNotAlreadyThere(warning);
+    }
+}
 
 cydaw::base::File joinChannels(const cydaw::base::File& left, const cydaw::base::File& right, const cydaw::base::Text& project, const cydaw::base::Text& name,
                         ImportedProject& out)

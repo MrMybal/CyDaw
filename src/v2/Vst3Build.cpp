@@ -5,6 +5,7 @@
 #include "Vst3Build.h"
 
 #include "Locations.h"
+#include "WorkerText.h"
 
 #if defined(_WIN32)
  #ifndef NOMINMAX
@@ -274,7 +275,7 @@ void Vst3Build::run()
         failed|=!success;
         if(threadShouldExit()){finish(Phase::cancelled);return;}
     }
-    finish(failed?Phase::failed:Phase::done,failed?"Certaines cibles ont échoué ; voir les résultats et le journal.":cydaw::base::Text());
+    finish(failed?Phase::failed:Phase::done,failed?ui::workerText("Certaines cibles ont échoué ; voir les résultats et le journal.","Some targets failed; see the results and the log."):cydaw::base::Text());
 }
 
 bool Vst3Build::runJob(const Job& job)

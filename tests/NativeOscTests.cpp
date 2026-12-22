@@ -58,6 +58,17 @@ int main() {
     base::Thread::sleep(60);
     require(calls == before,
             "disconnect joins callbacks before releasing owners");
+    // This machine only: its programs are heard, its own network address is
+    // not (nothing listens there).
+    arrived.reset();
+    require(receiver.connect(0, false) && sender.connect("127.0.0.1", receiver.port()),
+            "an OSC listener for this machine only binds");
+    require(sender.send("/gain", .25f) && arrived.wait(2000),
+            "a program of this machine is heard");
+    base::DatagramSocket everywhere;
+    require(everywhere.bind(receiver.port(), "127.0.0.2"),
+            "the port is taken on 127.0.0.1 alone");
+    receiver.disconnect();
     Clock clock;
     clock.startTimer(2);
     require(clock.ready.wait(1000),

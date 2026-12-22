@@ -29,7 +29,6 @@ import json
 import math
 import os
 import shutil
-import socket
 import struct
 import subprocess
 import sys
@@ -38,22 +37,15 @@ import time
 import wave
 from pathlib import Path
 
+from control_port import exchange, free_port
+
 failures: list[str] = []
 port = 47863
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def request(command: dict) -> dict:
-    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as connection:
-        connection.settimeout(180)
-        connection.sendall((json.dumps(command) + "\n").encode("utf-8"))
-        data = b""
-        while not data.endswith(b"\n"):
-            chunk = connection.recv(1 << 20)
-            if not chunk:
-                break
-            data += chunk
-    return json.loads(data.decode("utf-8"))
+    return exchange(port, command, 180)
 
 
 def need(command: dict, what: str) -> dict:
@@ -103,7 +95,7 @@ def main() -> int:
     parser.add_argument("--exe", required=True)
     parser.add_argument("--port", type=int, default=port)
     args = parser.parse_args()
-    port = args.port
+    port = free_port(args.port)
     scratch = Path(tempfile.mkdtemp(prefix="cydaw-instrument-containers-"))
     locations = scratch / "Locations.json"
     locations.write_text(json.dumps({"format": "CyDAW Locations", "version": 1, "folders": {
@@ -294,6 +286,17 @@ def scenario(scratch: Path) -> None:
     check(len(rack("Layer")["pads"]) == 1, "a layer removed")
     need({"cmd": "presets", "track": "Layer", "nodeId": layer_card, "action": "load", "name": "Two Kicks"}, "load layer preset")
     check(len(rack("Layer")["pads"]) == 2, "its preset brings its layers back")
+
+    # ---- Undo in a layer whose place changed ----
+    need({"cmd": "rack", "track": "Layer", "action": "instrument", "pad": 0, "instrument": "opale-instrument"}, "first layer")
+    for key in ("silex-instrument", "jade-instrument", "quartz-instrument"):
+        need({"cmd": "rack", "track": "Layer", "action": "instrument", "pad": 1, "instrument": key}, key)
+    rack("Layer", action="remove", pad=0)
+    played = []
+    for _ in range(2):
+        need({"cmd": "undo"}, "undo")
+        played.append(rack("Layer")["pads"][0]["devices"][-1])
+    check(played == ["jade-synth", "silex-synth"], f"a layer moved by a removal takes its own steps back, one at a time ({played})")
 
     # ---- Branch names, container presets: on a bus track ----
     need({"cmd": "add_bus_track", "name": "Fx"}, "fx track")

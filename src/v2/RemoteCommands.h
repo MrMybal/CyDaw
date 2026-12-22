@@ -238,6 +238,29 @@ public:
         (void) name;
         return false;
     }
+    // undo / redo without a scope: the last thing done, whatever it was, as
+    // Ctrl+Z does. False when there is nothing to undo.
+    virtual bool undoEdit(bool undo)
+    {
+        (void) undo;
+        return false;
+    }
+    // After each command: what it edited is one step to take back.
+    virtual void editsDone() {}
+    // arrangement_edit: the arrangement's selection and clipboard, as its
+    // keys and menus use them. Its answer, or a string saying what failed.
+    virtual cydaw::base::Value arrangement(const cydaw::base::Value& request)
+    {
+        cydaw::base::ignoreUnused(request);
+        return {};
+    }
+    // question: the question the interface waits an answer to (unsaved
+    // changes...), read, asked or answered.
+    virtual cydaw::base::Value question(const cydaw::base::Value& request)
+    {
+        cydaw::base::ignoreUnused(request);
+        return {};
+    }
     // The VST3 build the workshop runs; none without an interface.
     virtual Vst3Build* vst3Build() { return nullptr; }
     // A project opened as the person opens it: in steps, the interface

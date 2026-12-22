@@ -8,7 +8,7 @@ order: 1
 kind: guide
 previous: welcome
 next: workspace
-revision: c893cebe6884db2b
+revision: ce1161f08b6a882c
 ---
 
 ## Overview {#overview}
@@ -47,6 +47,12 @@ Opening **Help > Check for updates**, then **Open CyInstaller**, leaves the sess
 In Options > Audio settings choose the driver type, device, sample rate and buffer. Enable the output pair connected to the monitors. On multichannel hardware, outputs 1/2 may differ from the pair selected in its hardware mixer. Play a known signal quietly and check track, master, selected output and hardware monitor in that order.
 
 A smaller buffer reduces monitoring latency but raises scheduling pressure. Increase it if playback crackles or overload counters rise. Keep the device rate compatible with the session and other applications using a shared driver. Installing an ASIO driver alone does not add that backend to the distributed WASAPI build.
+
+**Dropouts** counts the blocks computed too late since the start: if it rises during playback, choose a larger buffer. **Render tracks on several cores** spreads independent tracks over the processor; the sound is the same, the switch is only there to compare or to leave cores free.
+
+Takes are placed under what was heard: the latency the interface reports and that of the effects are removed automatically. If an interface reports its own wrong, set **Recording offset**: a positive value moves takes earlier. To find it, connect an output to an input, record a click and compare the two.
+
+If the interface is unplugged, playback stops, the take in progress is kept and CyDAW takes the interface back as soon as it returns.
 
 ## MIDI and monitoring {#midi}
 In Options > Controllers and inputs > Detected hardware, enable the intended MIDI input, select an instrument track and play. An audio track needs a source or recording input; a MIDI clip needs an instrument to turn notes into audio. Arm the intended track and verify input and monitoring before recording. Ctrl+K switches the computer keyboard's note-playing function; octave, velocity and key preview are in the Musical keyboard tab of the same controller window.

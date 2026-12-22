@@ -7,7 +7,7 @@ kind: guide
 previous: sync
 next:
 section: Manual / Connections and assistance
-revision: 132f0efd3e419871
+revision: 4712db96d1e49ab5
 ---
 
 ## Open the assistant {#overview}
@@ -18,7 +18,7 @@ The provider receives your messages and the results of any tools it calls. Attac
 
 ## Connect a terminal or MCP client {#native}
 
-In the assistant, select **Enable local MCP**, then **Copy address**. With the default **Free** profile, a Streamable HTTP client only needs `http://127.0.0.1:PORT/mcp`. Any process on this computer can call the registered operations, including edits, once MCP is enabled. The application still validates arguments and media/export destinations.
+In the assistant, select **Enable local MCP**, then **Copy address**. A new installation uses the **Protected** profile: the Streamable HTTP client also needs the token from **Copy token**, and changes nothing until **Allow session edits** is on. An installation that already used MCP keeps its profile. With the **Free** profile, a client only needs `http://127.0.0.1:PORT/mcp`: any process on this computer can then call the registered operations, including edits. The application still validates arguments and media/export destinations.
 
 | Profile | Connection | Session edits over MCP |
 | --- | --- | --- |
@@ -80,10 +80,14 @@ CyDAW’s original Python MCP server translates requests into commands on a sepa
 3. Set `CYDAW_EXE` to the executable path if automatic discovery does not find your installation. Set `CYDAW_CONTROL_PORT` when the default port `47820` is unavailable.
 4. Connect and request `status` before making edits. The bridge can launch the application when needed.
 
-The application listens on `127.0.0.1`; `--control-port=N` changes the port and `--control-port=0` disables it. If you configure `CYDAW_CONTROL_TOKEN`, the bridge passes the matching shared token when launching the application. Keep client and application settings consistent.
+The application listens on `127.0.0.1`; `--control-port=N` changes the port and `--control-port=0` disables it. Every request carries a token: CyDAW draws one per session and leaves it in its settings folder (`CyDAW/control-47820.token`), in a file only your user account can read. The bridge reads it by itself, so there is nothing to configure. Set `CYDAW_CONTROL_TOKEN` for both programs to impose a token of your own.
 
 ## Operate a session {#workflow}
 Start by checking the project, active workspace and transport. Ask the client to create or select a track, add an instrument or effect, then adjust the intended parameter. Use the returned track/node IDs rather than assuming a track’s visual position is its identity. Confirm a render’s destination before calling `export_mix`.
+
+`render_arrangement` writes a 48 kHz, 24-bit WAV by default. The extension of `path` selects WAV, FLAC, AIFF or OGG. `sampleRate` ranges from 44100 to 192000. `bitsPerSample` accepts 16, 24 or, in a WAV only, 32 (floating point). For one file per track, use `stems: true` with an existing folder and `format`. `render_status` confirms the format, rate and resolution once the files are verified.
+
+`foundry` and `cinema` refuse to `close` a session that is not saved. Save it first, or pass `discard: true` to lose the changes. The Python bridge also offers `missing_files` to find a project’s missing sounds and plug-ins, `arrangement_edit` to copy, paste, split or trim several clips, and `question` to read and answer the confirmation on screen.
 
 For example, ask the chat to list the buses and subtracks in the open Cinema session. The equivalent read-only CLI call is `cinema` with `action: status`. Use `dj`, `foundry` or `workshop` with the same action to inspect those workspaces. To inspect the active Workshop device graph, use `get_track_graph` with `track: workshop`.
 

@@ -103,7 +103,7 @@ ModeProcessing::ModeProcessing(ImGuiHost *host) : host_(host)
         else if (!t.midi)
             studio_.engine().trackNodePeaks(t.audioIndex, n, l, r);
     };
-    source.tempo = [this] { return studio_.engine().tempo(); };
+    source.tempo = [this] { return studio_.engine().tempoNow(); };
     source.stillThere = [this](const TrackRef &t) { return t.master || studio_.isValid(t); };
     signals_ = std::make_unique<DeviceSignals>(std::move(source));
     devices_ = std::make_unique<DevicesView>(studio_, state_, *signals_);
@@ -212,18 +212,22 @@ void ModeProcessing::syncFoundry(const engine::foundry::Session &session)
                         old.push_back(c.id);
                 for (auto id : old)
                     (void)engine.removeMidiClip(track->midiId, id);
-                const auto beatsPerFrame = engine.tempo() / 60.0 / session.rate;
+                const auto beatAt = [&](const std::int64_t frame) { return engine.beatAtTime(static_cast<double>(frame) / session.rate); };
                 for (const auto &c : t.clips)
                 {
-                    const auto id = engine.addMidiClip(track->midiId, cydaw::base::Text::fromUTF8(c.name.c_str()), c.start * beatsPerFrame,
-                                                       c.length * beatsPerFrame, false);
+                    const auto start = beatAt(c.start);
+                    const auto id = engine.addMidiClip(track->midiId, cydaw::base::Text::fromUTF8(c.name.c_str()), start,
+                                                       beatAt(c.start + c.length) - start, false);
                     std::vector<app::AudioTrackController::MidiNote> notes;
                     for (const auto &note : c.notes)
                     {
                         const auto a = std::max<std::int64_t>(c.offset, note.start);
                         const auto b = std::min(c.offset + c.length, note.start + note.length);
                         if (b > a)
-                            notes.push_back({note.id, note.key, (a - c.offset) * beatsPerFrame, (b - a) * beatsPerFrame, note.velocity});
+                        {
+                            const auto from = beatAt(c.start + a - c.offset);
+                            notes.push_back({note.id, note.key, from - start, beatAt(c.start + b - c.offset) - from, note.velocity});
+                        }
                     }
                     (void)engine.replaceMidiNotes(track->midiId, id, std::move(notes));
                 }
@@ -274,7 +278,7 @@ void ModeProcessing::syncFoundry(const engine::foundry::Session &session)
         if (!present.contains(it->first))
         {
             if (auto track = studio_.trackForKey(it->second))
-                studio_.removeTrack(*track);
+                studio_.removeTrack(*track, false);
             it = trackKeys_.erase(it);
         }
         else
@@ -410,7 +414,7 @@ void ModeProcessing::process(const app::ModeInput *inputs, int count, float *lef
     }
     const auto at = timeline_;
     if (timelineActive_)
-        studio_.engine().setModeTimeline(timeline_, frames, insideFoundry_ || count > 0);
+        studio_.engine().setModeTimeline(timeline_, insideFoundry_ || count > 0);
     studio_.engine().renderModeMix({&output_, 0, frames});
     if (timelineActive_)
         timeline_ += frames / rate_;
@@ -608,6 +612,11 @@ void ModeProcessing::draw(const std::function<void()> &editor, const bool visibl
     }
     if(state_.showJsfx||jsfx_){if(!jsfx_)jsfx_=std::make_unique<JsfxView>(studio_,state_);jsfx_->draw();}
 }
+bool ModeProcessing::askAboutScript(std::function<void()> next)
+{
+    return jsfx_ != nullptr && jsfx_->askBeforeClosing(std::move(next));
+}
+bool ModeProcessing::scriptUnsaved() const { return jsfx_ != nullptr && jsfx_->unsaved(); }
 void ModeProcessing::openLibrary()
 {
     state_.showLibrary = true;
@@ -805,6 +814,21 @@ std::uint64_t ModeProcessing::revision() const
 cydaw::base::Value ModeProcessing::command(const cydaw::base::Value &request)
 {
     const auto action = request.getProperty("op", "status").toString();
+    // The script editor of these effects ("script": what jsfx takes as action).
+    if (action == "jsfx")
+    {
+        if (!jsfx_)
+            jsfx_ = std::make_unique<JsfxView>(studio_, state_);
+        auto asked = object();
+        for (const auto *name : {"file", "source", "insert"})
+            if (request.hasProperty(name))
+                put(asked, name, request.getProperty(name, {}));
+        put(asked, "action", request.getProperty("script", "info"));
+        auto answer = object();
+        put(answer, "ok", true);
+        put(answer, "result", jsfx_->command(asked));
+        return answer;
+    }
     cydaw::base::Text error;
     auto track = Studio::masterTrack();
     const auto id = static_cast<std::uint64_t>(num(request, "inputId"));

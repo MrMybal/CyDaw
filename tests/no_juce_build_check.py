@@ -23,11 +23,18 @@ def visit(project):
         if "Include" in reference.attrib:
             visit(project.parent / reference.attrib["Include"])
 
-for name in ("CyDAW2.vcxproj", "CyDAWPluginWorker.vcxproj"):
-    visit(build / name)
+ninja = build / "build.ninja"
+if ninja.is_file():  # One graph for every target: Linux, and Ninja on Windows.
+    seen.add(ninja)
+    for number, line in enumerate(ninja.read_text("utf-8").splitlines(), 1):
+        if re.match(r"\s*(?:build |INCLUDES|DEFINES|LINK_LIBRARIES|LINK_PATH)", line):
+            assert not re.search(r"juce::|juce_[a-z]|[/\\]juce[/\\]", line, re.I), (number, line[:300])
+else:
+    for name in ("CyDAW2.vcxproj", "CyDAWPluginWorker.vcxproj"):
+        visit(build / name)
 assert not (build / "JUCE").exists(), "Strict build unexpectedly configured JUCE"
 assert not (build / "_deps/juce-src").exists(), "Strict build unexpectedly fetched JUCE"
-print(f"Production desktop + worker: {len(seen)} generated dependency projects, no JUCE includes or libraries")
+print(f"Production desktop + worker: {len(seen)} generated dependency graphs, no JUCE includes or libraries")
 
 source = pathlib.Path(__file__).resolve().parents[1]
 for folder in ("src", "include", "tools", "tests", "third_party", "cmake", "scripts"):

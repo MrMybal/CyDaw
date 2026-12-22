@@ -241,7 +241,7 @@ cydaw::base::Value FoundryView::cinemaCommand(const cydaw::base::Value& request)
             const auto factor=static_cast<bool>(request.getProperty("seconds",false))?session.rate:1.0;
             if(!changeCinemaContainer(t,trackId,static_cast<std::int64_t>(number(request,"at",start/factor)*factor),static_cast<std::int64_t>(number(request,"length",(end-start)/factor)*factor),op=="move"))return cydaw::base::Text("invalid container");
             if(request.hasProperty("groupId"))assignCinemaTrack(t,trackId,id("groupId",0));
-        }else if(op=="rename"){auto next=session;next.tracks[index].name=request.getProperty("name","Sous-piste").toString().toStdString();edit(t,std::move(next),ui::Ls("Renommer la sous-piste","Rename subtrack"));}
+        }else if(op=="rename"){auto next=session;next.tracks[index].name=request.getProperty("name",ui::Ls("Sous-piste","Subtrack")).toString().toStdString();edit(t,std::move(next),ui::Ls("Renommer la sous-piste","Rename subtrack"));}
         else if(op=="delete"){auto next=engine::foundry::withoutTrack(session,index);edit(t,std::move(next),ui::Ls("Supprimer le conteneur","Delete container"));}
         else return cydaw::base::Text("container op: focus, select, move, resize, rename, delete");
     }else if(action=="assign"){

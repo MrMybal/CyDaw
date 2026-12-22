@@ -603,6 +603,13 @@ void VirtualBusRouter::setTaps(const std::uint64_t busId, const std::vector<Nati
         found->second->setTaps(taps);
 }
 
+int VirtualBusRouter::latencySamples(const std::uint64_t busId) const
+{
+    const cydaw::base::ScopedLock lock(busesLock_);
+    const auto found = graphs_.find(busId);
+    return found != graphs_.end() && found->second != nullptr ? found->second->latencySamples() : 0;
+}
+
 bool VirtualBusRouter::readTap(const std::uint64_t busId, const std::uint64_t nodeId, const bool input,
                                cydaw::engine::AudioAnalysisFrame& frame) const
 {

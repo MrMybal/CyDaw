@@ -605,7 +605,7 @@ void Controllers::Impl::applyRaw(RawDevice& device)
             return;
         auto port = std::make_unique<OscPort>(*this, device.id);
         if (device.listenPort > 0) {
-            port->listening = port->receiver.connect(device.listenPort);
+            port->listening = port->receiver.connect(device.listenPort, device.network);
             if (!port->listening)
                 device.error = ui::Ls("Le port ", "Port ") + cydaw::base::Text(device.listenPort)
                                + ui::Ls(" est déjà pris.", " is already taken.");
@@ -624,7 +624,7 @@ void Controllers::Impl::closeRaw(RawDevice& device)
 }
 
 Controllers::Impl::RawDevice& Controllers::Impl::addOsc(const cydaw::base::Text& name, const int listenPort, const cydaw::base::Text& sendHost,
-                                                        const int sendPort)
+                                                        const int sendPort, const bool network)
 {
     std::vector<std::string> taken;
     for (const auto& device : raw)
@@ -637,6 +637,7 @@ Controllers::Impl::RawDevice& Controllers::Impl::addOsc(const cydaw::base::Text&
     device.listenPort = listenPort;
     device.sendHost = sendHost.isNotEmpty() ? sendHost : cydaw::base::Text("127.0.0.1");
     device.sendPort = sendPort;
+    device.network = network;
     applyRaw(device);
     changed(true, false);
     return device;
@@ -1290,6 +1291,7 @@ cydaw::base::Value Controllers::Impl::globalState() const
         set(item, "notes", device->notes);
         if (device->kind == RawKind::osc) {
             set(item, "listenPort", device->listenPort);
+            set(item, "network", device->network);
             set(item, "sendHost", device->sendHost);
             set(item, "sendPort", device->sendPort);
             set(item, "cydawAddresses", device->cydawAddresses);
@@ -1368,6 +1370,8 @@ void Controllers::Impl::restoreGlobal(const cydaw::base::Value& state)
                 device.listenPort = static_cast<int>(number(item, "listenPort", 0));
                 device.sendHost = text(item, "sendHost", "127.0.0.1");
                 device.sendPort = static_cast<int>(number(item, "sendPort", 0));
+                // One kept from before this setting was open to the network.
+                device.network = static_cast<bool>(item.getProperty("network", true));
                 device.cydawAddresses = static_cast<bool>(item.getProperty("cydawAddresses", true));
                 applyRaw(device);
             }
@@ -1466,6 +1470,7 @@ cydaw::base::Value Controllers::Impl::describe() const
         set(item, "notes", device->notes);
         if (device->kind == RawKind::osc) {
             set(item, "listenPort", device->listenPort);
+            set(item, "network", device->network);
             set(item, "sendHost", device->sendHost);
             set(item, "sendPort", device->sendPort);
             set(item, "listening", device->osc != nullptr && device->osc->listening);
@@ -1607,7 +1612,7 @@ cydaw::base::Value Controllers::Impl::command(const cydaw::base::Value& request)
     }
     if (action == "add_osc") {
         auto& made = addOsc(text(request, "name", "OSC"), static_cast<int>(number(request, "port", 0)), text(request, "host", "127.0.0.1"),
-                            static_cast<int>(number(request, "sendPort", 0)));
+                            static_cast<int>(number(request, "sendPort", 0)), static_cast<bool>(request.getProperty("network", false)));
         auto result = object();
         set(result, "device", cydaw::base::Text(made.id));
         set(result, "listening", made.osc != nullptr && made.osc->listening);
@@ -1630,6 +1635,8 @@ cydaw::base::Value Controllers::Impl::command(const cydaw::base::Value& request)
             found->listenPort = static_cast<int>(number(request, "port", found->listenPort));
             found->sendHost = text(request, "host", found->sendHost);
             found->sendPort = static_cast<int>(number(request, "sendPort", found->sendPort));
+            if (request.hasProperty("network"))
+                found->network = static_cast<bool>(request.getProperty("network", false));
             if (request.hasProperty("cydawAddresses"))
                 found->cydawAddresses = static_cast<bool>(request.getProperty("cydawAddresses", true));
         }

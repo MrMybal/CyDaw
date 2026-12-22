@@ -17,6 +17,7 @@
 #endif
 #include <cstdio>
 #include <cstring>
+#include <utility>
 namespace cydaw::native
 {
 static Definition metadata = makeDefinition();
@@ -48,6 +49,11 @@ struct ClapExport
     std::array<float *, 8> shiftedOutputs{};
     double rate{48000};
     int64_t position{};
+    // The latency the host knows: it only changes while the plug-in is being
+    // activated, so a block that plays with another asks for that, once.
+    int latency{-1};
+    bool restartAsked{};
+    int latencyPlayed{-1}; // audio thread
     static ClapExport &self(const clap_plugin_t *p) { return *static_cast<ClapExport *>(p->plugin_data); }
     explicit ClapExport(const clap_host_t *h) : host(h)
     {
@@ -73,7 +79,14 @@ struct ClapExport
         {
             auto &s = self(p);
             s.rate = rate;
-            return s.processor.prepare(rate, int(max));
+            if (!s.processor.prepare(rate, int(max)))
+                return false;
+            const auto before = std::exchange(s.latency, s.processor.latency());
+            s.restartAsked = false;
+            if (before >= 0 && before != s.latency)
+                if (auto *known = static_cast<const clap_host_latency_t *>(s.host->get_extension(s.host, CLAP_EXT_LATENCY)))
+                    known->changed(s.host);
+            return true;
         };
         api.deactivate = [](const clap_plugin_t *) {};
         api.start_processing = [](const clap_plugin_t *) { return true; };
@@ -82,7 +95,20 @@ struct ClapExport
         api.process = [](const clap_plugin_t *p, const clap_process_t *block)
         { return self(p).process(*block); };
         api.get_extension = [](const clap_plugin_t *, const char *id) { return extension(id); };
-        api.on_main_thread = [](const clap_plugin_t *p) { if(self(p).editor) self(p).editor->idle(); };
+        api.on_main_thread = [](const clap_plugin_t *p)
+        {
+            auto &s = self(p);
+            if (s.editor)
+                s.editor->idle();
+            // A setting's own latency is what the host is told (at the next
+            // activation); a modulated one is not: it would have the plug-in
+            // started again for as long as it moves.
+            if (s.latency >= 0 && !s.restartAsked && s.processor.latency() != s.latency)
+            {
+                s.restartAsked = true;
+                s.host->request_restart(s.host);
+            }
+        };
     }
     ~ClapExport() { stopEditor(); }
     void stopEditor() {
@@ -164,8 +190,21 @@ struct ClapExport
             native.clock.playing = bool(t.flags & CLAP_TRANSPORT_IS_PLAYING);
             if (t.flags & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE)
                 native.seconds = t.song_pos_seconds / double(CLAP_SECTIME_FACTOR);
+            native.clock.quarterNotes = t.flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE
+                                            ? t.song_pos_beats / double(CLAP_BEATTIME_FACTOR)
+                                            : native.seconds * native.clock.beatsPerMinute / 60;
+            if (t.flags & CLAP_TRANSPORT_HAS_TIME_SIGNATURE)
+            {
+                native.numerator = t.tsig_num;
+                native.denominator = t.tsig_denom;
+            }
             if (t.flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE)
-                native.clock.quarterNotes = t.song_pos_beats / double(CLAP_BEATTIME_FACTOR);
+            {
+                native.barStart = t.bar_start / double(CLAP_BEATTIME_FACTOR);
+                native.looping = bool(t.flags & CLAP_TRANSPORT_IS_LOOP_ACTIVE);
+                native.loopStart = t.loop_start_beats / double(CLAP_BEATTIME_FACTOR);
+                native.loopEnd = t.loop_end_beats / double(CLAP_BEATTIME_FACTOR);
+            }
         }
         for (uint32_t i = 0; i < events; ++i)
         {
@@ -272,6 +311,10 @@ struct ClapExport
         if (!render(block.frames_count))
             return CLAP_PROCESS_ERROR;
         position += block.frames_count;
+        // Another latency than the host knows: a setting was turned, or a
+        // modulation moves it. The main thread tells which.
+        if (const auto now = processor.playedLatency(); now != std::exchange(latencyPlayed, now) && now != latency)
+            host->request_callback(host);
         return CLAP_PROCESS_CONTINUE;
     }
     static const void *extension(const char *id)
@@ -375,7 +418,13 @@ struct ClapExport
                     int(v) < int(s.processor.definition().programs.size()))
                     std::snprintf(text, size, "%s", s.processor.definition().programs[int(v)].name.c_str());
                 else
-                    std::snprintf(text, size, "%.17g", v);
+                {
+                    const auto index = s.processor.parameterIndex(id);
+                    const auto unit = index >= 0 ? s.processor.definition().parameters[size_t(index)].unit : std::string{};
+                    const auto large = std::abs(v);
+                    std::snprintf(text, size, "%.*f%s%s", large >= 1000 ? 0 : large >= 100 ? 1 : large >= 10 ? 2 : 3, v,
+                                  unit.empty() ? "" : " ", unit.c_str());
+                }
                 return true;
             },
             [](const clap_plugin_t *p, clap_id id, const char *text, double *value)
@@ -446,7 +495,10 @@ struct ClapExport
                 return false;
             }};
         static const clap_plugin_latency_t latency{[](const clap_plugin_t *p)
-                                                   { return uint32_t(self(p).processor.latency()); }};
+                                                   {
+                                                       auto &s = self(p);
+                                                       return uint32_t(s.latency >= 0 ? s.latency : s.processor.latency());
+                                                   }};
         static const clap_plugin_tail_t tail{[](const clap_plugin_t *) { return uint32_t(INT32_MAX); }};
         static const clap_plugin_gui_t gui{
             [](const clap_plugin_t *, const char *api, bool floating)

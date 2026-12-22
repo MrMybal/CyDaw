@@ -6,6 +6,7 @@
 #include "SynthTables.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <unordered_map>
@@ -417,6 +418,9 @@ std::vector<float> picture(const Model model, const Values& values, const std::s
 struct Voice::State {
     // One engine a model, made before any note (nothing allocated to play).
     std::array<std::unique_ptr<detail::Engine>, modelCount> engines;
+    // Those prepared, at this rate.
+    std::array<std::atomic<bool>, modelCount> ready {};
+    double rate { 48'000.0 };
     Model model { Model::none };
     double expressionPitch {};
     double expressionGain { 1.0 };
@@ -446,6 +450,13 @@ struct Voice::State {
                 engine->showInto(&live);
     }
     [[nodiscard]] detail::Engine* engine() const noexcept { return engines[static_cast<std::size_t>(model)].get(); }
+    void makeReady(const std::size_t index)
+    {
+        if (engines[index] == nullptr)
+            return;
+        engines[index]->prepare(rate);
+        ready[index].store(true, std::memory_order_release);
+    }
 };
 
 Voice::Voice() : state_(std::make_unique<State>()) {}
@@ -455,9 +466,23 @@ Voice& Voice::operator=(Voice&&) noexcept = default;
 
 void Voice::prepare(const double sampleRate)
 {
-    for (auto& engine : state_->engines)
-        if (engine != nullptr)
-            engine->prepare(sampleRate);
+    state_->rate = sampleRate;
+    for (std::size_t index = 0; index < state_->engines.size(); ++index)
+        state_->makeReady(index);
+}
+
+void Voice::prepare(const double sampleRate, const Model only)
+{
+    state_->rate = sampleRate;
+    for (auto& ready : state_->ready)
+        ready.store(false, std::memory_order_release);
+    state_->makeReady(static_cast<std::size_t>(only));
+}
+
+void Voice::prepareModel(const Model model)
+{
+    if (const auto index = static_cast<std::size_t>(model); !state_->ready[index].load(std::memory_order_acquire))
+        state_->makeReady(index);
 }
 
 void Voice::start(const Model model, const Values& values, const int note, const float velocity, const double glideFrom,
@@ -465,7 +490,7 @@ void Voice::start(const Model model, const Values& values, const int note, const
 {
     if (auto* playing = state_->engine(); playing != nullptr && state_->model != model)
         playing->kill();
-    state_->model = model;
+    state_->model = state_->ready[static_cast<std::size_t>(model)].load(std::memory_order_acquire) ? model : Model::none;
     state_->expressionPitch = 0.0;
     state_->expressionGain = 1.0;
     state_->live.clear();

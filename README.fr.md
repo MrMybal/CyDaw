@@ -68,7 +68,7 @@ Reliez les ports typés audio, MIDI et contrôle, exposez les paramètres et pr�
 - **Contrôleurs** : apprentissage MIDI/OSC, manette ou clavier informatique, plages de valeurs, courbes et retour bidirectionnel.
 - **Échange de projets** : lecteurs pour Ableton Live, Bitwig, Studio One, REAPER, FL Studio, Ardour, LMMS, Zrythm, DAWproject et AAF ; la fidélité varie. Consultez le rapport d’import et comparez à un rendu de référence.
 - **Bibliothèque sonore** : dossiers locaux et banques téléchargeables, catégories, favoris et filtres de tempo/tonalité ; la recherche facultative par description utilise un modèle téléchargé séparément.
-- **Assistant IA et automatisation** — **Aide → Assistant IA**, `cydawctl` et MCP local partagent 50 outils pour Studio, les graphes, Cinéma, Mix DJ, Fonderie et l’Atelier Plugin. Activez MCP local et copiez son adresse pour vous connecter avec le profil **Free** par défaut. [Guide de l’assistant et de MCP](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/fr/mcp).
+- **Assistant IA et automatisation** — **Aide → Assistant IA**, `cydawctl` et MCP local partagent 50 outils pour Studio, les graphes, Cinéma, Mix DJ, Fonderie et l’Atelier Plugin. Activez MCP local, puis copiez son adresse et son jeton pour vous connecter ; le profil **Free** ne demande que l’adresse. [Guide de l’assistant et de MCP](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/fr/mcp).
 - **Anglais et français** : interface et documentation illustrée, avec navigation HTML, recherche, images et schémas.
 
 ## Banques de sons et documentation

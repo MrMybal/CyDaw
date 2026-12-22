@@ -24,6 +24,8 @@ public:
     void draw(int scene);
     // Ctrl+Z on the clip shown: whether there was something to take back.
     bool undo(bool redo);
+    // How many steps its history ever took (EditOrder.h).
+    [[nodiscard]] std::uint64_t steps() const noexcept { return steps_; }
 
 private:
     Studio& studio_;
@@ -46,6 +48,9 @@ private:
     std::vector<Step> undo_;
     std::vector<Step> redo_;
     std::optional<Step> gesture_;
+    std::uint64_t steps_ {};
+    // Another project, or a track gone: the steps kept are of other clips.
+    void dropStaleSteps();
     std::uint64_t refsSerial_ {};
 };
 

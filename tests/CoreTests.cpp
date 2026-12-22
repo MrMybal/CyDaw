@@ -6,6 +6,7 @@
 #include <cydaw/engine/GraphDefinitionCompiler.h>
 #include <cydaw/engine/GraphInstrumentCompiler.h>
 #include <cydaw/engine/NativeDspCompiler.h>
+#include <cydaw/engine/SessionClock.h>
 #include <cydaw/graph/GraphDefinition.h>
 #include <cydaw/graph/GraphPluginExport.h>
 #include <cydaw/graph/PrimitiveRegistry.h>
@@ -1135,6 +1136,29 @@ void typedInstrumentGraphCompilesThroughNestedBoundaries()
                && std::abs(compiled.plan.filterCutoffHz - 4'200.0f) < 0.01f
                && std::abs(compiled.plan.filterResonance - 3.5f) < 0.001f,
            "instrument plan is derived from primitive overrides inside the nested Graph");
+
+    // A MIDI card switched off lets the notes through as they are.
+    const auto transposedBy = [&](const bool cardOff) {
+        auto shifted = synth;
+        shifted.reference = { "project.typed-shifted-poly", { 1, 0, 0 } };
+        auto transpose = primitive(60, "core.midi-transpose");
+        transpose.parameterOverrides["semitones"] = 7.0;
+        transpose.bypassed = cardOff;
+        auto arpeggiator = primitive(70, "core.midi-arpeggiator");
+        arpeggiator.bypassed = cardOff;
+        shifted.nodes.push_back(transpose);
+        shifted.nodes.push_back(arpeggiator);
+        shifted.connections.front() = { { boundaryNodeId, 101 }, { 60, 1 } };
+        shifted.connections.push_back({ { 60, 2 }, { 70, 1 } });
+        shifted.connections.push_back({ { 70, 2 }, { 10, 1 } });
+        GraphLibrary shelf;
+        expect(static_cast<bool>(shelf.install(shifted)), "install an instrument with MIDI cards");
+        const auto result = compileGraphInstrument(shelf, shifted.reference);
+        expect(result.ok(), "an instrument with MIDI cards compiles, switched off or not");
+        return std::pair { result.plan.transposeSemitones, result.plan.midiEffects != nullptr };
+    };
+    expect(transposedBy(false) == std::pair { 7, true }, "MIDI cards act on the notes");
+    expect(transposedBy(true) == std::pair { 0, false }, "MIDI cards switched off let the notes through");
 }
 
 void nativeRuntimeRetainsRealtimeBaselinesAndExtendedSockets()

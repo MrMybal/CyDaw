@@ -667,6 +667,11 @@ struct WorkerPlayHead {
     time.seconds = shared.transportSeconds;
     time.songFrame = std::int64_t(time.seconds * rate);
     time.beats = shared.transportQuarterNotes;
+    time.barStart = shared.transportBarStart;
+    time.barNumber = shared.transportBarNumber;
+    time.looping = shared.transportLooping != 0;
+    time.loopStartBeats = shared.transportLoopStart;
+    time.loopEndBeats = shared.transportLoopEnd;
     time.tempo = shared.transportTempo;
     time.playing = shared.transportPlaying != 0;
     time.numerator = std::uint16_t(shared.transportNumerator);

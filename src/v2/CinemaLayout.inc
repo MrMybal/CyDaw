@@ -65,7 +65,7 @@ void FoundryView::drawCinemaToolbar(Tab& t)
 void FoundryView::drawCinema()
 {
     if(tabs_.empty())newDocument();
-    tickCinemaVideo();drawTabs();auto* current=tab();if(!current)return;auto& t=*current;
+    tickCinemaVideo();drawTabs();drawClosePrompt();auto* current=tab();if(!current)return;auto& t=*current;
     if(playingTab_>=0&&!player().playing())playingTab_=-1;
     t.tracks.resize(t.document->session().tracks.size(),false);syncProcessing(t);
     const auto id=ImGui::GetID("CinemaWorkspaceV2");

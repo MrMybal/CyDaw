@@ -23,13 +23,14 @@ import argparse
 import json
 import os
 import shutil
-import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+from control_port import exchange, free_port
 
 HERE = Path(__file__).resolve().parent
 FIXTURE = HERE / "fixtures" / "two-partials.cysound"
@@ -43,16 +44,7 @@ plugin: str | None = None
 
 
 def request(command: dict) -> dict:
-    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as connection:
-        connection.settimeout(120)
-        connection.sendall((json.dumps(command) + "\n").encode("utf-8"))
-        data = b""
-        while not data.endswith(b"\n"):
-            chunk = connection.recv(1 << 20)
-            if not chunk:
-                break
-            data += chunk
-    return json.loads(data.decode("utf-8"))
+    return exchange(port, command, 120)
 
 
 def need(command: dict, what: str) -> dict:
@@ -266,7 +258,7 @@ def main() -> int:
     parser.add_argument("--host", help="cydaw_graph_runtime_host, to play the compiled runtime plug-in")
     parser.add_argument("--plugin", help="CyDAW Graph Runtime.vst3")
     arguments = parser.parse_args()
-    port = arguments.port
+    port = free_port(arguments.port)
     host = str(Path(arguments.host).resolve()) if arguments.host else None
     plugin = str(Path(arguments.plugin).resolve()) if arguments.plugin else None
     environment = dict(os.environ, CYDAW_NO_RECOVERY="1")

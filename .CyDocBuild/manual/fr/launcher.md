@@ -6,7 +6,7 @@ section: Manuel / Composer et éditer
 parent: studio
 order: 4
 kind: guide
-sourceRevision: ffd590db56d5aae1
+sourceRevision: 3d4495167f2028c4
 ---
 
 ## Vue d’ensemble {#overview}
@@ -27,7 +27,7 @@ Déposer un WAV ou son compatible dans une case de piste audio. Double-cliquer u
 Nommer clips et scènes selon leur rôle. Un clip ouvert dans l'Éditeur reste lié à sa case. Le menu audio propose Reverse et les éditions ; un clip MIDI contient des notes, pas une onde.
 
 ## Lancer en rythme {#launching}
-Régler la quantification au-dessus de la grille, puis lancer clip ou scène. Le changement attend cette frontière musicale. Chaque piste possède son arrêt ; une scène lance ses cases remplies ensemble ; l'arrêt général termine le Lanceur. Vérifier les actions en attente et la quantification avant de multiplier les clics.
+Régler la quantification au-dessus de la grille, puis lancer clip ou scène. Le changement attend cette frontière musicale. Chaque piste possède son arrêt ; une scène lance ses cases remplies ensemble ; l'arrêt général termine le Lanceur. Un clip lancé suit le tempo de l'endroit où en est le morceau, et le garde calé quand celui-ci change. Vérifier les actions en attente et la quantification avant de multiplier les clics.
 
 ## Revenir à l'Arrangement {#arrangement}
 Un lancement peut remplacer la source arrangée. Contrôler son indicateur et revenir explicitement à la lecture Arrangement pour entendre le morceau de la timeline. Les éditions changent le clip ; faders et effets traitent la source qui alimente actuellement la piste.

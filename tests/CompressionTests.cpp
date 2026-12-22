@@ -1,6 +1,8 @@
 #include <cydaw/base/Compression.h>
 #include <iostream>
 #include <stdexcept>
+#define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
+#include <miniz/miniz.h>
 using namespace cydaw::base;
 void require(bool value, const char *message) {
   if (!value)
@@ -74,6 +76,41 @@ int main() {
         require(decoder.getStatus().failed(),
                 "corrupt trailer/checksum rejected");
       }
+    }
+    {
+      // Found by the import fuzzer: 260 bytes whose table of codes is
+      // incomplete, and gave bytes for ever.
+      MemoryBlock compressed;
+      require(compressed.fromBase64Encoding(
+                  "H4sIAAAAAAACCmQAAACCMAyHX2XZA1hnPI4Rgx6Mfy4a7xNKXByb2QbBt3dDIO"
+                  "H2a/v1a8rzvuBNVHJrAAAAEwD/UQMHoSAA/1gEBAIYCAABAAf/VHJrAAAAKQD/"
+                  "AwRMRU5HVEgAAJE8ZIFwPFqBcDwAALEHAOEAQEAA8AN+0aRD55U1GWWrNc0F3z"
+                  "01BmtI4VAGBgABAAIBAAtUcmsAAAATAP9RAwehIAD/WAQEAhgIAP8vAE1UcmsA"
+                  "AAApAP8DBExFTkdUSAAAkTxkgXA8WoFwPAAAsQdAAOEAQADwA35/98cmzrRST2"
+                  "a22Q7icQgjCwsBLNww/wLjn+IHM8OOHxcBAAA="),
+              "fuzzer's input");
+      MemoryInputStream source(compressed, false);
+      InflateStream decoder(&source, false, InflateStream::gzipFormat);
+      MemoryOutputStream result;
+      result.writeFromInputStream(decoder, 64 * 1024 * 1024);
+      require(decoder.getStatus().failed() && result.getDataSize() < 1024 * 1024,
+              "an endless stream is refused");
+      // What compresses best still opens.
+      const std::vector<unsigned char> zeros(32 * 1024 * 1024);
+      std::vector<unsigned char> packed(1024 * 1024);
+      auto size = mz_ulong(packed.size());
+      require(mz_compress2(packed.data(), &size, zeros.data(),
+                           mz_ulong(zeros.size()), 9) == MZ_OK,
+              "zeros compressed");
+      MemoryInputStream zerosSource(packed.data(), size);
+      InflateStream zerosDecoder(&zerosSource, false,
+                                 InflateStream::zlibFormat);
+      MemoryOutputStream whole;
+      whole.writeFromInputStream(zerosDecoder);
+      require(zerosDecoder.getStatus().wasOk() &&
+                  whole.getDataSize() == zeros.size(),
+              "32 MiB of zeros open");
+      std::cout << "Zeros compressed " << zeros.size() / size << " times\n";
     }
     std::cout << "Standard zlib/gzip/raw fixtures, chunk boundaries, rewind "
                  "and corruption passed without JUCE\n";

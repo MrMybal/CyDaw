@@ -1,4 +1,5 @@
 #include <cydaw/engine/BuiltinProcessors.h>
+#include <cydaw/engine/StringLoop.h>
 
 #include <cydsp/processors/Dynamics.h>
 #include <cydsp/math/DspMath.h>
@@ -414,6 +415,7 @@ void StringResonatorProcessor::setDecaySeconds(
 void StringResonatorProcessor::prepare(const ProcessSpec& spec)
 {
     sampleRate_ = std::max(1.0, spec.sampleRate);
+    dcPole_ = dcBlockerPole(sampleRate_);
     // The line is sized for the lowest note the primitive accepts, so the
     // frequency can move without ever reallocating on the audio thread.
     const auto maximumLength = static_cast<std::size_t>(sampleRate_ / 20.0) + 4;
@@ -449,6 +451,7 @@ void StringResonatorProcessor::process(const AudioBlockView input,
     const auto damping = damping_.load(std::memory_order_relaxed);
     const auto decay = decaySeconds_.load(std::memory_order_relaxed);
     const auto period = sampleRate_ / static_cast<double>(frequency);
+    const auto pole = static_cast<float>(dcPole_);
     for (std::uint32_t channel = 0; channel < channels; ++channel) {
         auto& loop = loops_[channel];
         if (loop.line.empty())
@@ -470,10 +473,7 @@ void StringResonatorProcessor::process(const AudioBlockView input,
         // One round trip of the loop should lose the amount of level that
         // gives the requested decay time, so the feedback follows from the
         // period rather than being a number of its own.
-        const auto roundTrips = static_cast<double>(decay) * sampleRate_
-                                / static_cast<double>(length);
-        const auto feedback = static_cast<float>(
-            std::pow(0.001, 1.0 / std::max(1.0, roundTrips)));
+        const auto feedback = stringLoopFeedback(decay, sampleRate_, length, brightness, dcPole_);
         const auto* source = input.channel(channel);
         auto* destination = output.channel(channel);
         for (std::uint32_t frame = 0; frame < frames; ++frame) {
@@ -490,7 +490,7 @@ void StringResonatorProcessor::process(const AudioBlockView input,
             // any offset in the excitation is fed back a thousand times and
             // carries the whole line away with it.
             const auto damped = loop.lowpassState * feedback;
-            loop.dcState = damped - loop.dcPrevious + 0.995f * loop.dcState;
+            loop.dcState = damped - loop.dcPrevious + pole * loop.dcState;
             loop.dcPrevious = damped;
             loop.line[loop.writeIndex] = loop.dcState + source[frame];
             loop.writeIndex = (loop.writeIndex + 1) % size;
@@ -514,8 +514,8 @@ float DriveProcessor::driveDb() const noexcept
     return driveDb_.load(std::memory_order_relaxed);
 }
 
-void DriveProcessor::prepare(const ProcessSpec&) {}
-void DriveProcessor::reset() noexcept {}
+void DriveProcessor::prepare(const ProcessSpec&) { reset(); }
+void DriveProcessor::reset() noexcept { glide_.reset(); }
 
 void DriveProcessor::process(const AudioBlockView input,
                              const AudioBlockView output,
@@ -533,6 +533,22 @@ void DriveProcessor::process(const AudioBlockView input,
             output.channel(channel)[frame] = driveDb > 0.001f
                                                   ? std::tanh(value * gain) * normalisation
                                                   : value;
+        }
+    glide_.begin(driveDb, frames);
+    if (!glide_.moving())
+        return;
+    // The knob turned: the last block's curve fades into this one's. The
+    // curves, not the decibels: at 0 it is another one altogether.
+    const auto before = glide_.from();
+    const auto beforeGain = std::pow(10.0f, before / 20.0f);
+    const auto beforeNormalisation = before > 0.001f ? 1.0f / std::tanh(beforeGain) : 1.0f;
+    for (std::uint32_t channel = 0; channel < channels; ++channel)
+        for (std::uint32_t frame = 0; frame < frames; ++frame) {
+            const auto value = input.channel(channel)[frame];
+            const auto old = before > 0.001f ? std::tanh(value * beforeGain) * beforeNormalisation : value;
+            const auto part = static_cast<float>(frame + 1) / static_cast<float>(frames);
+            auto& out = output.channel(channel)[frame];
+            out = old + (out - old) * part;
         }
 }
 
@@ -812,8 +828,8 @@ float StereoWidthProcessor::width() const noexcept
     return width_.load(std::memory_order_relaxed);
 }
 
-void StereoWidthProcessor::prepare(const ProcessSpec&) {}
-void StereoWidthProcessor::reset() noexcept {}
+void StereoWidthProcessor::prepare(const ProcessSpec&) { reset(); }
+void StereoWidthProcessor::reset() noexcept { glide_.reset(); }
 
 void StereoWidthProcessor::process(const AudioBlockView input,
                                    const AudioBlockView output,
@@ -826,10 +842,10 @@ void StereoWidthProcessor::process(const AudioBlockView input,
         copyAudio(output, input);
         return;
     }
-    const auto width = width_.load(std::memory_order_relaxed);
+    glide_.begin(width_.load(std::memory_order_relaxed), frames);
     for (std::uint32_t frame = 0; frame < frames; ++frame) {
         const auto mid = 0.5f * (input.channel(0)[frame] + input.channel(1)[frame]);
-        const auto side = 0.5f * (input.channel(0)[frame] - input.channel(1)[frame]) * width;
+        const auto side = 0.5f * (input.channel(0)[frame] - input.channel(1)[frame]) * glide_.at(frame);
         output.channel(0)[frame] = mid + side;
         output.channel(1)[frame] = mid - side;
         for (std::uint32_t channel = 2; channel < channels; ++channel)
@@ -853,8 +869,12 @@ float PanProcessor::pan() const noexcept
     return pan_.load(std::memory_order_relaxed);
 }
 
-void PanProcessor::prepare(const ProcessSpec&) {}
-void PanProcessor::reset() noexcept {}
+void PanProcessor::prepare(const ProcessSpec&) { reset(); }
+void PanProcessor::reset() noexcept
+{
+    left_.reset();
+    right_.reset();
+}
 
 void PanProcessor::process(const AudioBlockView input,
                            const AudioBlockView output,
@@ -868,11 +888,11 @@ void PanProcessor::process(const AudioBlockView input,
         return;
     }
     const auto position = pan_.load(std::memory_order_relaxed);
-    const auto leftGain = position > 0.0f ? 1.0f - position : 1.0f;
-    const auto rightGain = position < 0.0f ? 1.0f + position : 1.0f;
+    left_.begin(position > 0.0f ? 1.0f - position : 1.0f, frames);
+    right_.begin(position < 0.0f ? 1.0f + position : 1.0f, frames);
     for (std::uint32_t frame = 0; frame < frames; ++frame) {
-        output.channel(0)[frame] = input.channel(0)[frame] * leftGain;
-        output.channel(1)[frame] = input.channel(1)[frame] * rightGain;
+        output.channel(0)[frame] = input.channel(0)[frame] * left_.at(frame);
+        output.channel(1)[frame] = input.channel(1)[frame] * right_.at(frame);
         for (std::uint32_t channel = 2; channel < channels; ++channel)
             output.channel(channel)[frame] = input.channel(channel)[frame];
     }
@@ -942,6 +962,7 @@ void EnvelopeFollowerProcessor::process(
 
 void DcBlockerProcessor::prepare(const ProcessSpec& spec)
 {
+    pole_ = static_cast<float>(dcBlockerPole(spec.sampleRate));
     previousInput_.assign(spec.channelCount, 0.0f);
     previousOutput_.assign(spec.channelCount, 0.0f);
 }
@@ -960,7 +981,7 @@ void DcBlockerProcessor::process(const AudioBlockView input,
     const auto channels = std::min({ input.channelCount, output.channelCount,
                                      static_cast<std::uint32_t>(previousInput_.size()) });
     const auto frames = std::min(input.frameCount, output.frameCount);
-    constexpr auto pole = 0.995f;
+    const auto pole = pole_;
     for (std::uint32_t channel = 0; channel < channels; ++channel) {
         auto x1 = previousInput_[channel];
         auto y1 = previousOutput_[channel];
@@ -1015,6 +1036,9 @@ void DelayProcessor::reset() noexcept
 {
     delayBuffer_.clear(delayBuffer_.maximumFrameCount());
     writePosition_ = 0;
+    playedDelay_ = 0;
+    feedbackGlide_.reset();
+    mixGlide_.reset();
 }
 
 void DelayProcessor::process(const AudioBlockView input,
@@ -1033,15 +1057,26 @@ void DelayProcessor::process(const AudioBlockView input,
             sampleRate_ * delayMilliseconds_.load(std::memory_order_relaxed)
             / 1'000.0),
         1, ring.frameCount - 1);
-    const auto feedback = feedback_.load(std::memory_order_relaxed);
-    const auto mix = mix_.load(std::memory_order_relaxed);
+    feedbackGlide_.begin(feedback_.load(std::memory_order_relaxed), frames);
+    mixGlide_.begin(mix_.load(std::memory_order_relaxed), frames);
+    // Another time: the echo heard until now fades into the one there.
+    const auto before = playedDelay_ != 0 ? std::min(playedDelay_, ring.frameCount - 1) : delaySamples;
+    if (frames != 0)
+        playedDelay_ = delaySamples;
+    const auto readAt = [this, &ring](const std::uint32_t delay) {
+        return writePosition_ >= delay ? writePosition_ - delay : ring.frameCount + writePosition_ - delay;
+    };
     for (std::uint32_t frame = 0; frame < frames; ++frame) {
-        const auto readPosition = writePosition_ >= delaySamples
-                                      ? writePosition_ - delaySamples
-                                      : ring.frameCount + writePosition_ - delaySamples;
+        const auto feedback = feedbackGlide_.at(frame);
+        const auto mix = mixGlide_.at(frame);
+        const auto readPosition = readAt(delaySamples);
         for (std::uint32_t channel = 0; channel < channels; ++channel) {
             const auto dry = input.channel(channel)[frame];
-            const auto delayed = ring.channel(channel)[readPosition];
+            auto delayed = ring.channel(channel)[readPosition];
+            if (before != delaySamples) {
+                const auto old = ring.channel(channel)[readAt(before)];
+                delayed = old + (delayed - old) * static_cast<float>(frame + 1) / static_cast<float>(frames);
+            }
             ring.channel(channel)[writePosition_] = dry + delayed * feedback;
             output.channel(channel)[frame] = dry * (1.0f - mix) + delayed * mix;
         }

@@ -9,7 +9,7 @@
 namespace cydaw::plugins {
 
 inline constexpr std::uint32_t workerProtocolMagic = 0x43594457; // "CYDW"
-inline constexpr std::uint16_t workerProtocolVersion = 6;
+inline constexpr std::uint16_t workerProtocolVersion = 7;
 inline constexpr std::uint32_t maximumSharedAudioChannels = 8;
 inline constexpr std::uint32_t maximumSharedAudioFrames = 2'048;
 inline constexpr std::uint32_t maximumSharedPluginParameters = 512;
@@ -152,6 +152,12 @@ struct alignas(64) SharedPluginAudio {
     std::uint32_t transportPlaying {};
     std::uint32_t transportNumerator {4};
     std::uint32_t transportDenominator {4};
+    // Appended in protocol 7: its bar and the loop, in quarter notes.
+    double transportBarStart {};
+    double transportLoopStart {};
+    double transportLoopEnd {};
+    std::int32_t transportBarNumber {};
+    std::uint32_t transportLooping {};
 };
 #if defined(_MSC_VER)
 #pragma warning(pop)
@@ -230,7 +236,7 @@ static_assert(offsetof(SharedPluginAudio, automation) == 88'940);
 static_assert(offsetof(SharedPluginAudio, input) == 89'472);
 static_assert(offsetof(SharedPluginAudio, output) == 155'008);
 static_assert(offsetof(SharedPluginAudio, stateData) == 220'544);
-static_assert(sizeof(SharedPluginAudio) == 4'414'912);
+static_assert(sizeof(SharedPluginAudio) == 4'414'976);
 
 struct CrashPolicy {
     std::uint32_t automaticRestartLimit { 3 };

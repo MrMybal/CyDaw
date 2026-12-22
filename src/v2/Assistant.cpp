@@ -342,11 +342,20 @@ cydaw::base::File mcpSettingsFile()
     return assistantDirectory().getChildFile("mcp-settings.json");
 }
 
+// No settings of CyDaw's here when the process started.
+bool isNewInstallation()
+{
+    static const auto isNew = !assistantDirectory().getParentDirectory().getChildFile("CyDAW.settings").existsAsFile();
+    return isNew;
+}
+
 const McpProfile& loadMcpProfile()
 {
     const auto file = mcpSettingsFile();
+    // Nothing chosen yet: Protected, but Free where it has always been so, for
+    // the clients that connect there with the address alone.
     if (!file.existsAsFile())
-        return mcpProfiles.front();
+        return isNewInstallation() ? mcpProfiles.back() : mcpProfiles.front();
     const auto settings = Json::parse(file.loadFileAsString().toStdString(), nullptr, false);
     if (settings.is_object() && (!settings.contains("profile") || settings.at("profile").is_null()))
         return mcpProfiles.front();
@@ -423,7 +432,8 @@ struct Assistant::Impl {
         options.performance = metrics;
         const auto local = access();
         if (local.require_token && secret.size() < 32)
-            throw cymcp::Error("AuthenticationRequired", "Set CYDAW_MCP_TOKEN to at least 32 characters for this MCP profile");
+            throw cymcp::Error("AuthenticationRequired",
+                "Set CYDAW_MCP_TOKEN to at least 32 characters for this MCP profile, or choose another with --mcp-profile");
         try {
             mcpRegistry = local.control_operations ? registry : makeRegistry(mcpProfile->value);
             mcpRegistry->set_performance_monitor(metrics);
@@ -651,6 +661,15 @@ void Assistant::beginCheck(int providerPort)
 #else
     (void) providerPort;
 #endif
+}
+
+void Assistant::noteInstallation(const bool remember)
+{
+    const auto file = mcpSettingsFile();
+    if (!isNewInstallation() || !remember || file.existsAsFile() || file.getParentDirectory().createDirectory().failed())
+        return;
+    const auto contents = Json({{"profile", mcpProfiles.back().key}}).dump(2);
+    (void) file.replaceWithText(cydaw::base::Text::fromUTF8(contents.c_str()));
 }
 
 void Assistant::configure(const AssistantOptions& settings)

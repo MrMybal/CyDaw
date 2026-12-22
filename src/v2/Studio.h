@@ -158,6 +158,8 @@ struct AudioTrackState {
 // plays (-1: its key's own), its level, pan, mute, solo and choke group, a
 // layer's keys and velocities, and its graph (an instrument and its effects).
 struct RackPadState {
+    // Its own number in this session, wherever it stands among the pads.
+    int serial {};
     int note { 36 };
     cydaw::base::Text name;
     int playAs { -1 };
@@ -196,6 +198,7 @@ struct BusState {
 namespace project_io {
 class DocumentLoad;
 }
+class MissingFiles;
 
 class Studio final : public DeviceHost {
     friend class ModeProcessing;
@@ -214,6 +217,8 @@ public:
     // Called about 30 times a second: plugin health, MIDI recording, the
     // master export, the meters, the live values of the shown graph.
     void tick();
+    // A sound card that stopped by itself: said, and taken back when it returns.
+    void watchSoundCard();
 
     [[nodiscard]] app::AudioTrackController& engine() noexcept { return engine_; }
     [[nodiscard]] const app::AudioTrackController& engine() const noexcept { return engine_; }
@@ -431,11 +436,28 @@ public:
     [[nodiscard]] const cydaw::base::File& projectFile() const noexcept { return projectFile_; }
     [[nodiscard]] cydaw::base::Text projectName() const;
     [[nodiscard]] bool isDirty() const noexcept { return dirty_; }
+    // What the session uses and does not have: sounds not found, plug-ins
+    // kept without being loaded. A render goes on without them, and says so.
+    [[nodiscard]] cydaw::base::TextList missingItems() const;
     void markDirty() noexcept { dirty_ = true; }
     // "Don't save": the changes are dropped, with their automatic copy.
     void discardChanges();
     // What the last load could not bring back (missing audio, plugins…).
     [[nodiscard]] const cydaw::base::TextList& loadWarnings() const noexcept { return loadWarnings_; }
+    // Whether a project may start this plug-in by itself: it is in a plug-in
+    // folder (the system's, those of the plug-in list), or the user loaded or
+    // allowed it before. Any other waits for the user's approval.
+    [[nodiscard]] bool pluginAllowed(const cydaw::base::File& file) const;
+    void allowPlugin(const cydaw::base::File& file);
+    // What the project names and is not there, found again.
+    [[nodiscard]] MissingFiles& missingFiles();
+    // The servers a document names (\\server\share\...) that the user never
+    // used are not contacted: their files count as missing until allowed.
+    [[nodiscard]] std::vector<std::string> refusedHosts() const { return refusedHosts_; }
+    void allowHost(const std::string& host);
+    // The plug-ins of the next project opened are all allowed (a command
+    // that says so).
+    void allowPluginsOnce(const bool allowed = true) noexcept { allowPluginsOnce_ = allowed; }
     // The ready-to-play projects next to the executable.
     [[nodiscard]] cydaw::base::Array<cydaw::base::File> templates() const;
     // Another application's project (Ableton, Bitwig, Studio One, DAWproject).
@@ -447,6 +469,11 @@ public:
     [[nodiscard]] static cydaw::base::File recoveryFile();
     // A session left by a crash: when it was written, empty if none.
     [[nodiscard]] cydaw::base::Text pendingRecoveryDescription() const;
+    // While the user has not said what to do with a session found after a
+    // crash, its file is neither replaced nor removed.
+    void setRecoveryPending(bool pending) noexcept { recoveryPending_ = pending; }
+    // Another CyDAW holds the recovery copy: this one keeps none.
+    [[nodiscard]] bool recoveryHeldElsewhere() const { return !auxiliary_ && autosaveEnabled_ && !ownsRecovery(); }
     cydaw::base::Result restoreRecovery();
     void discardRecovery();
     // On quit: written when there are unsaved changes, removed otherwise.
@@ -460,6 +487,7 @@ public:
     // Every track in the order shown: one order for every kind, a new
     // track at its end. Set from a project (its tracks' routing keys).
     [[nodiscard]] std::vector<TrackRef> tracks() const;
+    [[nodiscard]] std::vector<TrackRef> orderedTracks() const;
     void setTrackOrder(std::vector<std::uint64_t> keys);
     // The tracks shown: those a folded group hides left out.
     [[nodiscard]] std::vector<TrackRef> shownTracks() const;
@@ -661,6 +689,8 @@ public:
     cydaw::base::Result renderArrangement(const std::shared_ptr<app::ArrangementRender>& render,
                                           std::optional<TrackRef> onlyTrack, bool asynchronous);
     std::shared_ptr<app::ArrangementRender> renderJob(const base::Text& jobId, const base::File& path = {}) const;
+    // The render going on in the background, or nothing.
+    [[nodiscard]] std::shared_ptr<app::ArrangementRender> activeRender() const;
     cydaw::base::Result collectSessionMedia(const cydaw::base::File& destinationFolder);
     // A project's routing, as read (no checks), then published.
     void restoreTrackRouting(const TrackRef& track, std::vector<TrackOutput> outputs, bool bus);
@@ -953,6 +983,7 @@ public:
     [[nodiscard]] int selectedLayer(const TrackRef& track) const;
     [[nodiscard]] std::size_t rackPadCount(const TrackRef& track) const;
     [[nodiscard]] const RackPadState* rackPad(const TrackRef& track, std::size_t pad) const;
+    [[nodiscard]] std::optional<std::size_t> rackPadOfSerial(const TrackRef& track, int serial) const;
     [[nodiscard]] std::optional<std::size_t> rackPadOfNote(const TrackRef& track, int note) const;
     // A pad on `note` playing an instrument ("silex-instrument"…, or
     // "factory:<key>"): its index. A layer's `note` is not used.
@@ -1147,9 +1178,19 @@ public:
     // A MIDI track with an instrument from the catalogue ("synth-keys"…), or
     // the empty instrument graph when the key is empty.
     std::optional<TrackRef> addMidiTrack(const cydaw::base::Text& name = {}, const cydaw::base::Text& instrumentKey = {});
-    bool removeTrack(const TrackRef& track);
+    // `undoable`: what it was is kept, for undoRemoveTrack (a track made for
+    // the moment, and removed by the same command, is not).
+    bool removeTrack(const TrackRef& track, bool undoable = true);
+    [[nodiscard]] bool canUndoRemoveTrack() const noexcept { return !removedTracks_.empty(); }
+    // The last track removed, back where it was with its clips, devices,
+    // routing and group.
+    bool undoRemoveTrack();
+    // How many removals were kept since the start (never goes down).
+    [[nodiscard]] std::uint64_t removeTrackSteps() const noexcept { return removeTrackSteps_; }
     cydaw::base::Result bounceMidiTrack(const TrackRef& track, bool preFader, double tailSeconds);
-    cydaw::base::Result freezeMidiTrack(const TrackRef& track, double tailSeconds);
+    cydaw::base::Result freezeMidiTrack(const TrackRef& track, double tailSeconds) { return freezeMidiTrack(track, tailSeconds, false); }
+    // In the background: activeRender() is its progress, its cancel changes nothing.
+    cydaw::base::Result freezeMidiTrack(const TrackRef& track, double tailSeconds, bool asynchronous);
     [[nodiscard]] bool bouncingMidi() const noexcept { return pendingMidiBounce_.has_value(); }
     [[nodiscard]] std::optional<TrackRef> midiSourceOfBounce(const TrackRef& track) const;
     [[nodiscard]] std::optional<TrackRef> returnToMidi(const TrackRef& track);
@@ -1235,6 +1276,13 @@ public:
     // Keeps or discards the take; the transport stops if recording started it.
     cydaw::base::Result stopRecording(bool keep);
     [[nodiscard]] bool isRecording() const noexcept;
+    // Added to the sound card's own latency when a take is placed (a card
+    // that reports it wrong), kept with the settings.
+    void setRecordingOffsetMs(double milliseconds);
+    // The tracks rendered by several threads when it is worth it; kept.
+    void setParallelRendering(bool on);
+    // The bar under the playhead.
+    [[nodiscard]] engine::TempoMap::Measure playheadBar() const { return engine_.tempoMap().measureAt(engine_.beatAtTime(engine_.position())); }
     [[nodiscard]] std::optional<TrackRef> recordingTrack() const noexcept { return recordingTrack_; }
 
     // ---- Used by the project reader and writer (ProjectIo.cpp) -----------------
@@ -1280,6 +1328,10 @@ private:
     // The tracks' order on screen, by routing key (kept up to date by
     // tracks(): one gone is dropped, one new comes at the end).
     mutable std::vector<std::uint64_t> trackOrder_;
+    // What tracks() last answered, and what it was made of.
+    mutable std::vector<TrackRef> tracks_;
+    mutable std::uint64_t tracksMark_ {};
+    mutable bool tracksKnown_ {};
     std::uint64_t trackRefsSerial_ {};
     // The groups: each track's group (routing keys), the groups, the folded.
     std::map<std::uint64_t, std::uint64_t> groupOf_;
@@ -1295,15 +1347,47 @@ private:
         double start {};
         bool preFader {};
         bool frozen {};
+        // What the track was when its freeze began (heardOf).
+        cydaw::base::Text heard {};
     };
+    // What a MIDI track sounds like, as text: its notes, its devices, its
+    // levels, its lanes and the tempo. Two alike sound alike.
+    [[nodiscard]] cydaw::base::Text heardOf(const TrackRef& track);
     struct MidiBounceLink {
         std::uint64_t source {};
         bool wasMuted {};
         bool frozen {};
     };
     std::optional<PendingMidiBounce> pendingMidiBounce_;
+    // The render a freeze waits for.
+    std::shared_ptr<app::ArrangementRender> pendingFreeze_;
     std::map<std::uint64_t, MidiBounceLink> midiBounces_;
+    int lastPadSerial_ {};
     void finishMidiBounce(const cydaw::base::Result& result);
+    // A track removed, as undoRemoveTrack brings it back.
+    struct RemovedTrack {
+        cydaw::base::Value document;
+        std::uint64_t key {};
+        bool bus {};
+        std::vector<TrackOutput> outputs;
+        // The tracks that were routed into it, with their outputs then.
+        std::vector<std::pair<std::uint64_t, std::vector<TrackOutput>>> senders;
+        std::uint64_t group {};
+        bool isGroup {};
+        bool folded {};
+        std::vector<std::uint64_t> members;
+        std::vector<std::uint64_t> order;
+        std::uint64_t companionOf {};
+        bool recordsAudio {};
+        std::map<std::uint64_t, MidiBounceLink> bounces;
+        // Its companion, removed with it.
+        std::shared_ptr<RemovedTrack> companion;
+    };
+    [[nodiscard]] std::shared_ptr<RemovedTrack> describeRemoved(const TrackRef& track);
+    std::optional<TrackRef> restoreRemoved(const RemovedTrack& removed);
+    bool dropTrack(const TrackRef& track);
+    std::vector<std::shared_ptr<RemovedTrack>> removedTracks_;
+    std::uint64_t removeTrackSteps_ {};
     // A hybrid track's other part recording with it: the companion, its MIDI
     // clip (0: its sound), the audio track armed before it.
     std::optional<TrackRef> companionRecording_;
@@ -1311,6 +1395,7 @@ private:
     std::optional<std::size_t> armedBeforeCompanion_;
     void startCompanionRecording(const TrackRef& owner, const TrackRef& companion);
     void stopCompanionRecording(bool keep);
+    void endAudioTake();
     [[nodiscard]] cydaw::base::File newRecordingFile(const TrackRef& track) const;
     // A track's own clips alone (not its companion's): the scene playing,
     // the one waiting, stopping them.
@@ -1479,11 +1564,45 @@ private:
 
     cydaw::base::File projectFile_;
     bool auxiliary_ {};
-    bool dirty_ {};
+    // Set by every change; `changes` tells one from the next (an autosave
+    // with nothing new since the last writes nothing).
+    struct DirtyFlag {
+        bool set {};
+        std::uint64_t changes {};
+        DirtyFlag& operator=(const bool value) noexcept
+        {
+            set = value;
+            changes += value ? 1 : 0;
+            return *this;
+        }
+        operator bool() const noexcept { return set; }
+    };
+    DirtyFlag dirty_;
+    std::uint64_t pluginEditsSeen_ {};
+    double loadedAt_ { -10.0 };
+    bool recoveryPending_ {};
+    std::uint64_t autosavedChanges_ {};
+    // The last automatic copy: written, or not (then said once).
+    std::atomic<bool> autosaveFailed_ {};
+    bool autosaveFailureSaid_ {};
     bool virtualIoDirty_ {};
     bool virtualIoSaving_ {};
     double virtualIoChangedAt_ {};
     cydaw::base::TextList loadWarnings_;
+    std::vector<std::string> refusedHosts_;
+    std::unique_ptr<MissingFiles> missing_;
+    bool allowPluginsOnce_ {};
+    // Kept as a setting, one a line; a session that keeps nothing (an
+    // automated one) remembers them until it ends.
+    [[nodiscard]] cydaw::base::TextList trustList(const char* key) const;
+    void addToTrustList(const char* key, const cydaw::base::Text& entry);
+    std::map<std::string, cydaw::base::TextList> sessionTrust_;
+    void refuseUnknownHosts(const cydaw::base::File& file, const cydaw::base::Value& document);
+    void rememberTrusted(const cydaw::base::File& projectFile);
+    [[nodiscard]] cydaw::base::TextList runningPlugins() const;
+    bool keepBackup(const cydaw::base::File& file);
+    cydaw::base::File backedUp_;
+    double lastBackupSeconds_ {};
     std::optional<TrackRef> watched_;
     bool loading_ {};
     // A project being opened in steps (startOpeningProject).
@@ -1503,6 +1622,7 @@ private:
     bool loopEnabled_ {};
     void autosaveIfDue();
     bool autosaveEnabled_ { true };
+    double autosavePause_ { 45.0 };
     double lastAutosaveSeconds_ {};
     std::atomic<bool> autosaveWriting_ { false };
     // One recovery file for every CyDAW 2 open: the first to start owns it,
@@ -1545,6 +1665,11 @@ namespace project_io {
 void applyVirtualIo(Studio& studio, const cydaw::base::Value& document);
 cydaw::base::Result applyDocument(Studio& studio, const cydaw::base::Value& document, const cydaw::base::File& projectFile,
                            cydaw::base::TextList& warnings);
+// One track alone, as the document keeps it (its files by their full path),
+// and back as the last of its kind: an instrument with the id it had, an
+// audio track for 0.
+[[nodiscard]] cydaw::base::Value trackToVar(Studio& studio, const TrackRef& track);
+std::optional<TrackRef> trackFromVar(Studio& studio, const cydaw::base::Value& track, std::uint64_t midiId, cydaw::base::TextList& warnings);
 // The same, a step at a time (the project's settings, a track, the master,
 // the routing, a track's sound prepared…), so the interface can draw
 // between them.

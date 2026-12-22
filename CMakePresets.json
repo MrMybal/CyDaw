@@ -18,6 +18,30 @@
       }
     },
     {
+      "name": "sanitize",
+      "displayName": "Engine, readers and native tests under the address sanitizer",
+      "description": "Windows: run the tests from a developer prompt, where the sanitizer's DLL is on the PATH.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/sanitize",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CYDAW_BUILD_DESKTOP": "OFF",
+        "CYDAW_BUILD_TESTS": "ON",
+        "CYDAW_ENABLE_LTO": "OFF",
+        "CYDAW_SANITIZE": "address"
+      }
+    },
+    {
+      "name": "fuzz",
+      "displayName": "libFuzzer programs of the readers (tests/fuzz)",
+      "description": "Then for instance: cydaw_sfz_fuzzer <new folder> tests/fuzz/corpus/sfz -max_total_time=600",
+      "inherits": "sanitize",
+      "binaryDir": "${sourceDir}/build/fuzz",
+      "cacheVariables": {
+        "CYDAW_FUZZ": "ON"
+      }
+    },
+    {
       "name": "desktop",
       "displayName": "CyDaw native desktop (CyAudioCore + CyUI)",
       "generator": "Ninja",
@@ -176,6 +200,14 @@
     {
       "name": "dev",
       "configurePreset": "dev"
+    },
+    {
+      "name": "sanitize",
+      "configurePreset": "sanitize"
+    },
+    {
+      "name": "fuzz",
+      "configurePreset": "fuzz"
     },
     {
       "name": "desktop",

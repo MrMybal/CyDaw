@@ -38,6 +38,15 @@ public:
   void removeAudioCallback(audio::DeviceCallback *);
   void closeAudioDevice();
   void restartLastAudioDevice();
+  // Its owner's thread, often: a sound card that stopped by itself (pulled
+  // out, taken by another program) is closed, then taken back as soon as it
+  // is there again; without its input when only the output is.
+  enum class Watch { steady, lost, restored, restoredWithoutInput };
+  Watch watch();
+  // The card waited for: empty while there is none.
+  base::Text lostDevice() const;
+  // Blocks that took longer to make than they last: heard as crackles.
+  std::uint32_t overloads() const;
   std::unique_ptr<base::XmlElement> createStateXml() const;
   double getCpuUsage() const;
   void setMidiInputDeviceEnabled(const base::Text &, bool);

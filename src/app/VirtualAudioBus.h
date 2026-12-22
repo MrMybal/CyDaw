@@ -109,6 +109,7 @@ public:
                                      std::array<const float*, 8>& channels, int& channelCount) const noexcept;
     // The bus chain's displays: nodes tapped, and what they saw.
     void setTaps(std::uint64_t busId, const std::vector<NativeDspRuntime::TapRequest>& taps);
+    [[nodiscard]] int latencySamples(std::uint64_t busId) const;
     [[nodiscard]] bool readTap(std::uint64_t busId, std::uint64_t nodeId, bool input,
                                cydaw::engine::AudioAnalysisFrame& frame) const;
 

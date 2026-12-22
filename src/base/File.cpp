@@ -1,9 +1,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <atomic>
 #include <stdexcept>
 #include <cydaw/base/File.h>
+#include <cydaw/base/PathTrust.h>
 #include <cydaw/base/Platform.h>
+#include <cydaw/base/TextEncoding.h>
 #include <random>
 #if defined(_WIN32)
 #define NOMINMAX
@@ -13,6 +16,8 @@
 #include <shellapi.h>
 // clang-format on
 #else
+#include <cerrno>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -71,27 +76,41 @@ Text File::getFileNameWithoutExtension() const {
   return textPath(path_.stem());
 }
 Text File::getFileExtension() const { return textPath(path_.extension()); }
+std::filesystem::path File::pathFrom(const Text &name) {
+  try {
+    return std::filesystem::u8path(name.toStdString());
+  } catch (const std::system_error &) {
+    return std::filesystem::u8path(asUtf8(name).toStdString());
+  }
+}
 File File::withFileExtension(const Text &ext) const {
   auto p = path_;
-  p.replace_extension(std::filesystem::u8path(
-      ext.startsWithChar('.')
-          ? ext.toStdString()
-          : (ext.isEmpty() ? std::string{} : ("." + ext).toStdString())));
+  p.replace_extension(pathFrom(
+      ext.isEmpty() || ext.startsWithChar('.') ? ext : "." + ext));
   return File(p);
+}
+File File::withAddedExtension(const Text &ext) const {
+  const auto wanted = ext.isEmpty() || ext.startsWithChar('.') ? ext : "." + ext;
+  const auto name = getFileName();
+  if (name.isEmpty() || wanted.isEmpty() || name.endsWithIgnoreCase(wanted))
+    return *this;
+  return getSiblingFile(name + wanted);
 }
 bool File::exists() const {
   std::error_code e;
-  return !path_.empty() && std::filesystem::exists(path_, e);
+  return !path_.empty() && !path_trust::isRefused(path_) && std::filesystem::exists(path_, e);
 }
 bool File::existsAsFile() const {
   std::error_code e;
-  return std::filesystem::is_regular_file(path_, e);
+  return !path_trust::isRefused(path_) && std::filesystem::is_regular_file(path_, e);
 }
 bool File::isDirectory() const {
   std::error_code e;
-  return std::filesystem::is_directory(path_, e);
+  return !path_trust::isRefused(path_) && std::filesystem::is_directory(path_, e);
 }
 int64 File::getSize() const {
+  if (path_trust::isRefused(path_))
+    return 0;
   std::error_code e;
   auto n = std::filesystem::file_size(path_, e);
   return e ? 0 : int64(n);
@@ -221,23 +240,102 @@ bool File::copyDirectoryTo(const File &to) const {
                         e);
   return !e;
 }
+bool File::flushToDisk() const {
+#if defined(_WIN32)
+  const auto handle =
+      CreateFileW(path_.c_str(), GENERIC_WRITE,
+                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle == INVALID_HANDLE_VALUE)
+    return false;
+  const auto flushed = FlushFileBuffers(handle) != 0;
+  return CloseHandle(handle) != 0 && flushed;
+#else
+  const auto handle = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+  if (handle < 0)
+    return false;
+  // Some file systems have no fsync: nothing more can be asked of them.
+  const auto flushed = ::fsync(handle) == 0 || errno == EINVAL ||
+                       errno == ENOTSUP;
+  return ::close(handle) == 0 && flushed;
+#endif
+}
+bool File::replaceFileIn(const File &to) const {
+#if defined(_WIN32)
+  // An antivirus or an indexer may hold the old file for a moment.
+  for (int attempt = 0;; ++attempt) {
+    if (moveFileTo(to))
+      return true;
+    const auto error = GetLastError();
+    if (attempt >= 12 ||
+        (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED &&
+         error != ERROR_LOCK_VIOLATION))
+      return false;
+    Sleep(DWORD(10 + 5 * attempt));
+  }
+#else
+  struct stat before {};
+  if (::stat(to.path_.c_str(), &before) == 0)
+    (void)::chmod(path_.c_str(), before.st_mode & 07777);
+  if (!moveFileTo(to))
+    return false;
+  // The new name itself reaches the disk with its folder.
+  (void)to.getParentDirectory().flushToDisk();
+  return true;
+#endif
+}
 bool File::replaceWithText(const Text &text, bool unicode, bool header,
                            const char *newlines) const {
-  FileOutputStream out(*this);
-  if (!out.openedOk() || !out.setPosition(0) || out.truncate().failed())
-    return false;
-  bool ok = out.writeText(text, unicode, header, newlines);
-  out.flush();
-  return ok && out.getStatus().wasOk();
+  MemoryOutputStream bytes;
+  return bytes.writeText(text, unicode, header, newlines) &&
+         replaceWithData(bytes.getData(), bytes.getDataSize());
+}
+// Its own name for each write of each process, two threads at once included.
+TemporaryFile::TemporaryFile(const File &target) : target_(target) {
+  static std::atomic<unsigned> serial{};
+#if defined(_WIN32)
+  const auto process = Text(int64(GetCurrentProcessId()));
+#else
+  const auto process = Text(int64(::getpid()));
+#endif
+  temporary_ = target.getParentDirectory().getNonexistentChildFile(
+      ".cydaw-save-" + process + "-" + Text(int64(++serial)), ".tmp", false);
 }
 bool File::appendText(const Text &text, bool unicode, bool header,
                       const char *newlines) const {
   FileOutputStream out(*this);
   return out.openedOk() && out.writeText(text, unicode, header, newlines);
 }
+// Written beside, flushed, then put in the old file's place: whatever fails (a
+// full disk, a crash, a power cut), one complete file or the other is there.
 bool File::replaceWithData(const void *data, std::size_t n) const {
-  std::ofstream f(path_, std::ios::binary | std::ios::trunc);
-  return bool(f.write(static_cast<const char *>(data), std::streamsize(n)));
+  std::error_code e;
+  if (path_.empty())
+    return false;
+  // A link keeps its place: the file it names is the one replaced.
+  if (std::filesystem::is_symlink(path_, e)) {
+    const auto real = std::filesystem::weakly_canonical(path_, e);
+    return !e && real != path_ && !std::filesystem::is_symlink(real, e) &&
+           File(real).replaceWithData(data, n);
+  }
+  // Neither a folder nor a device has an old content to keep.
+  if (exists() && !existsAsFile())
+    return false;
+  if (existsAsFile() && !hasWriteAccess())
+    return false;
+  const TemporaryFile temporary(*this);
+  {
+    std::ofstream f(temporary.getFile().path_,
+                    std::ios::binary | std::ios::trunc);
+    if (n > 0)
+      f.write(static_cast<const char *>(data), std::streamsize(n));
+    // The close is what tells the last bytes did not fit.
+    f.close();
+    if (!f)
+      return false;
+  }
+  return temporary.getFile().getSize() == int64(n) &&
+         temporary.overwriteTargetFileWithTemporary();
 }
 Text File::loadFileAsString() const {
   FileInputStream in(*this);
@@ -572,7 +670,11 @@ void File::revealToUser() const {
 #endif
 }
 FileInputStream::FileInputStream(const File &f)
-    : stream_(f.path(), std::ios::binary), size_(f.getSize()) {
+    : size_(f.getSize()) {
+  if (!path_trust::isRefused(f.path()))
+    stream_.open(f.path(), std::ios::binary);
+  else
+    stream_.setstate(std::ios::failbit);
   if (!stream_)
     result_ = Result::fail("Cannot open " + f.getFullPathName());
 }

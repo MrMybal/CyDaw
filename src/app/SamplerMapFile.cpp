@@ -1,6 +1,7 @@
 #include <cydaw/base/Thread.h>
 #include <cydaw/integration/AudioFiles.h>
 #include <cydaw/base/File.h>
+#include <cydaw/base/TextEncoding.h>
 #include <cydaw/integration/CyAudioCoreAudioFormats.h>
 #include "SamplerMapFile.h"
 
@@ -1463,7 +1464,7 @@ cydaw::base::Text expandSfz(const cydaw::base::File& file, const cydaw::base::Fi
     if (depth > 16 || !file.existsAsFile())
         return {};
     cydaw::base::TextList lines;
-    lines.addLines(file.loadFileAsString());
+    lines.addLines(cydaw::base::asUtf8(file.loadFileAsString()));
     cydaw::base::Text out;
     for (auto line : lines) {
         // Comments: // to the end of the line (block comments are rare).

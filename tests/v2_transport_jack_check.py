@@ -1,12 +1,14 @@
 """JACK transport adapter contract against TransportJackFixture.cpp, no JACK/audio server needed."""
 import argparse,ctypes,json,socket,time
 from pathlib import Path
+from control_port import read_answer, skip
 p=argparse.ArgumentParser();p.add_argument('--port',type=int,required=True);p.add_argument('--library',type=Path,required=True);a=p.parse_args()
+if not a.library.is_file():skip(f'the JACK fixture (target cydaw_transport_jack_fixture) is not built: {a.library}')
 dll=ctypes.CDLL(str(a.library.resolve()))
 dll.qa_set.argtypes=[ctypes.c_double,ctypes.c_int,ctypes.c_double,ctypes.c_int];dll.qa_number.argtypes=[ctypes.c_int];dll.qa_number.restype=ctypes.c_double
 def raw(**kw):
  with socket.create_connection(('127.0.0.1',a.port),timeout=5) as s:
-  s.settimeout(30);s.sendall((json.dumps(kw)+'\n').encode());return json.loads(s.makefile('rb').readline())
+  s.settimeout(30);s.sendall((json.dumps(kw)+'\n').encode());return read_answer(s, a.port)
 def q(**kw):
  v=raw(**kw);assert v['ok'],v;return v['result']
 def sync(**kw):return q(cmd='transport_sync',**kw)

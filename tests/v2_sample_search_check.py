@@ -32,7 +32,6 @@ import math
 import os
 import random
 import shutil
-import socket
 import struct
 import subprocess
 import sys
@@ -42,6 +41,8 @@ import time
 import wave
 from pathlib import Path
 
+from control_port import exchange, free_port
+
 failures: list[str] = []
 port = 47841
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,16 +50,7 @@ RATE = 44100
 
 
 def request(command: dict, timeout: float = 120.0) -> dict:
-    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as connection:
-        connection.settimeout(timeout)
-        connection.sendall((json.dumps(command) + "\n").encode("utf-8"))
-        data = b""
-        while not data.endswith(b"\n"):
-            chunk = connection.recv(1 << 20)
-            if not chunk:
-                break
-            data += chunk
-    return json.loads(data.decode("utf-8"))
+    return exchange(port, command, timeout)
 
 
 def need(command: dict, what: str, timeout: float = 120.0) -> dict:
@@ -194,7 +186,7 @@ def main() -> int:
     parser.add_argument("--clap-python", default=os.environ.get("CYDAW_TEST_CLAP_PYTHON", ""))
     parser.add_argument("--modelhub-service", default=os.environ.get("CYDAW_TEST_MODELHUB_SERVICE", str(ROOT.parent / "CyModelHub/build/release/CyModelHubService.exe")))
     args = parser.parse_args()
-    port = args.port
+    port = free_port(args.port)
 
     scratch = Path(tempfile.mkdtemp(prefix="cydaw-samplesearch-"))
     process = None
@@ -286,8 +278,11 @@ def main() -> int:
         modelhub_available = service.is_file()
         if modelhub_available:
             own_service = scratch / "hub-bin/CyModelHubService.exe"
-            own_service.parent.mkdir()
-            shutil.copy2(service, own_service)
+            # The service alone does not start: it reads its documentation, its
+            # locales… from beside it. The hub's other programs stay out.
+            shutil.copytree(service.parent, own_service.parent, ignore=lambda folder, names: [
+                name for name in names if Path(folder) == service.parent
+                and (Path(folder, name).is_file() and name != service.name)])
             environment.update(CYMODELHUB_DATA=str(scratch / "hub"), CYMODELHUB_SERVICE=str(own_service),
                 HF_HOME=str(scratch / "hf"), HF_HUB_CACHE=str(scratch / "hf/hub"),
                 OLLAMA_MODELS=str(scratch / "ollama"), USERPROFILE=str(scratch / "home"),

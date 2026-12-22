@@ -56,9 +56,11 @@
 #include "MidiDevices.h"
 #include "SystemLoad.h"
 #include "ThemesView.h"
+#include "MissingFilesView.h"
 #include "SampleCatalog.h"
 #include "Theme.h"
 #include "Widgets.h"
+#include "WorkerText.h"
 #include "BottomPanelControls.h"
 
 #include "ProjectImport.h"
@@ -142,6 +144,8 @@ AppUi::AppUi(Studio& studio, ImGuiHost& host)
     arrangement_ = std::make_unique<ArrangementView>(studio_, state_, waveforms_, host_);
     computerKeyboard_ = std::make_unique<ComputerKeyboard>(studio_);
     themes_ = std::make_unique<ThemesView>(studio_, state_);
+    missingFiles_ = std::make_unique<MissingFilesView>(studio_.missingFiles(), studio_,
+                                                       [this](const cydaw::base::Text& message, const bool error) { notify(message, error); });
     themes_->applySaved();
     host_.setFrameRateLimit(studio_.settings().getIntValue("uiFrameRate", 60));
     state_.manyInstrumentWindows = studio_.settings().getBoolValue("manyInstrumentWindows", true);
@@ -197,7 +201,7 @@ AppUi::AppUi(Studio& studio, ImGuiHost& host)
             else
                 engine.trackNodePeaks(track.audioIndex, nodes, left, right);
         };
-        source.tempo = [session] { return session->engine().tempo(); };
+        source.tempo = [session] { return session->engine().tempoNow(); };
         source.stillThere = [session](const TrackRef& track) {
             return track.isMaster() || session->isValid(track) || (track.isBus() && session->hardwareBus(track.bus));
         };
@@ -236,6 +240,7 @@ AppUi::AppUi(Studio& studio, ImGuiHost& host)
             TransportSync::State s;
             auto& e=studio_.engine();
             if(target==0){s.playing=e.isPlaying();s.seconds=e.position();s.bpm=e.tempo();
+                s.beats=e.beatAtTime(s.seconds);
                 s.numerator=e.timeSignatureNumerator();s.denominator=e.timeSignatureDenominator();s.available=!e.isMasterExporting();}
             else if(target==1)s=foundry_->transportState();
             else if(target==6)s=cinema_->transportState();
@@ -248,7 +253,7 @@ AppUi::AppUi(Studio& studio, ImGuiHost& host)
                 if(u.tempo){e.setTempo(u.state.bpm);
                     if(e.timeSignatureNumerator()!=u.state.numerator||e.timeSignatureDenominator()!=u.state.denominator)
                         e.setTimeSignature(u.state.numerator,u.state.denominator);}
-                if(u.position)e.setPosition(u.state.seconds);
+                if(u.position)e.setPosition(u.state.beats>=0?e.timeAtBeat(u.state.beats):u.state.seconds);
                 if(u.play){if(u.state.playing)studio_.play();else {if(studio_.isRecording())(void)studio_.stopRecording(true);studio_.stopPlayback();}}}
             else if(target==1)foundry_->applyTransport(u);
             else if(target==6)cinema_->applyTransport(u);
@@ -557,7 +562,7 @@ void AppUi::newSynthTrack(const engine::synth::Model model)
     const auto name = cydaw::base::Text::fromUTF8(info.french.c_str());
     const auto track = studio_.addMidiTrack(name, cydaw::base::Text(info.instrument));
     if (!track) {
-        notify(ui::french() ? name + cydaw::base::Text::fromUTF8(" n'a pas pu être créé") : name + " could not be made", true);
+        notify(name + ui::Ls(" n'a pas pu être créé", " could not be made"), true);
         return;
     }
     state_.selectTrack(*track);
@@ -872,6 +877,8 @@ void AppUi::continueOpening()
         dialogTitle_ = ui::Ls("Projet importé", "Project imported");
         dialogLines_ = cydaw::base::TextList::fromLines(studio_.importSummary());
         showWarnings_ = true;
+        if (!studio_.missingFiles().empty())
+            missingFiles_->open();
         notify(ui::Ls("Importé : ", "Imported: ") + file.getFileName());
     }
 }
@@ -908,6 +915,9 @@ void AppUi::projectOpened(const cydaw::base::File& file, const cydaw::base::Resu
         dialogLines_ = studio_.loadWarnings();
         showWarnings_ = true;
     }
+    // What can be found again or allowed: under the message, once it is read.
+    if (!studio_.missingFiles().empty())
+        missingFiles_->open();
 }
 
 void AppUi::chooseOpenProject()
@@ -946,17 +956,60 @@ void AppUi::chooseSaveAsThen(std::function<void()> then)
     chooser_->launchAsync(cydaw::base::FileDialogFlags::saveMode | cydaw::base::FileDialogFlags::canSelectFiles
                               | cydaw::base::FileDialogFlags::warnAboutOverwriting,
                           [this, then = std::move(then)](const cydaw::base::FileDialog& chooser) {
-                              auto file = chooser.getResult();
+                              const auto file = chooser.getResult();
                               if (file == cydaw::base::File {})
                                   return;
-                              file = file.withFileExtension(".cydaw");
-                              const auto result = studio_.saveProject(file);
-                              notify(result.wasOk() ? ui::Ls("Enregistré : ", "Saved: ") + file.getFileName()
-                                                    : result.getErrorMessage(),
-                                     result.failed());
-                              if (result.wasOk() && then)
-                                  then();
+                              withSaveName(file, ".cydaw", [this, then](const cydaw::base::File& named) {
+                                  const auto result = studio_.saveProject(named);
+                                  notify(result.wasOk() ? ui::Ls("Enregistré : ", "Saved: ") + named.getFileName()
+                                                        : result.getErrorMessage(),
+                                         result.failed());
+                                  if (result.wasOk() && then)
+                                      then();
+                              });
                           });
+}
+
+void AppUi::withSaveName(const cydaw::base::File& chosen, const char* extension, std::function<void(const cydaw::base::File&)> then)
+{
+    const auto named = chosen.withAddedExtension(extension);
+    if (named == chosen || !named.existsAsFile()) {
+        then(named);
+        return;
+    }
+    overwriting_ = named;
+    overwriteAction_ = std::move(then);
+    overwritePromptRequested_ = true;
+    host_.wake();
+}
+
+void AppUi::drawOverwritePrompt()
+{
+    if (overwritePromptRequested_) {
+        overwritePromptRequested_ = false;
+        ImGui::OpenPopup("##overwrite");
+    }
+    if (!ImGui::BeginPopupModal("##overwrite", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar))
+        return;
+    state_.ask(overwriting_.getFileName(), { "ok", "cancel" }, ImGui::GetFrameCount());
+    ImGui::PushFont(theme::boldFont(), ImGui::GetStyle().FontSizeBase * 1.1f);
+    ImGui::Text("%s « %s » ?", L("Remplacer", "Replace"), overwriting_.getFileName().toRawUTF8());
+    ImGui::PopFont();
+    ImGui::TextDisabled("%s", L("Un fichier de ce nom existe déjà dans ce dossier.", "A file of that name is already in this folder."));
+    ImGui::Spacing();
+    const ImVec2 button(dp(130.0f), 0.0f);
+    if (ui::primaryButton(L("Remplacer", "Replace"), button) || state_.answered("ok")) {
+        const auto action = std::exchange(overwriteAction_, {});
+        ImGui::CloseCurrentPopup();
+        if (action)
+            action(overwriting_);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(L("Annuler", "Cancel"), button) || ImGui::IsKeyPressed(ImGuiKey_Escape, false) || state_.answered("cancel")) {
+        overwriteAction_ = {};
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
 }
 
 void AppUi::chooseImportProject()
@@ -986,9 +1039,11 @@ void AppUi::chooseExportMix()
                               if (file == cydaw::base::File {})
                                   return;
                               // Rendered in real time through the master, with two seconds of tail.
-                              const auto started = studio_.engine().startMasterExport(file.withFileExtension(".wav"));
-                              notify(started.wasOk() ? ui::Ls("Export en cours…", "Exporting…") : started.getErrorMessage(),
-                                     started.failed());
+                              withSaveName(file, ".wav", [this](const cydaw::base::File& named) {
+                                  const auto started = studio_.engine().startMasterExport(named);
+                                  notify(started.wasOk() ? ui::Ls("Export en cours…", "Exporting…") : started.getErrorMessage(),
+                                         started.failed());
+                              });
                           });
 }
 
@@ -1022,18 +1077,203 @@ void AppUi::chooseOfflineRender(const bool stems)
                 }
         }
     }
-    chooser_ = std::make_unique<cydaw::base::FileDialog>(
-        stems ? L("Exporter les stems", "Export stems") : L("Rendu WAV hors ligne", "Offline WAV render"),
-        studio_.projectFile().getParentDirectory(), stems ? "*" : "*.wav");
+    // As the last time.
+    auto& settings = studio_.settings();
+    RenderChoice choice { from, to, stems, onlyTrack };
+    choice.format = settings.getValue("renderFormat", "wav").toStdString();
+    choice.rate = settings.getIntValue("renderRate", 48'000);
+    choice.bits = settings.getIntValue("renderBits", 24);
+    renderAsked_ = choice;
+    renderPromptRequested_ = true;
+    host_.wake();
+}
+
+void AppUi::drawRenderOptions()
+{
+    if (std::exchange(renderPromptRequested_, false))
+        ImGui::OpenPopup("##renderOptions");
+    if (!ImGui::BeginPopupModal("##renderOptions", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar))
+        return;
+    if (!renderAsked_) {
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+    auto& choice = *renderAsked_;
+    const auto* title = choice.stems ? L("Exporter les stems", "Export stems") : L("Rendu hors ligne", "Offline render");
+    state_.ask(title, { "ok", "cancel" }, ImGui::GetFrameCount());
+    ImGui::PushFont(theme::boldFont(), ImGui::GetStyle().FontSizeBase * 1.1f);
+    ImGui::TextUnformatted(title);
+    ImGui::PopFont();
+    // What it covers.
+    const auto clock = [](const double seconds) {
+        char text[24];
+        std::snprintf(text, sizeof(text), "%d:%04.1f", static_cast<int>(seconds / 60.0), std::fmod(std::max(0.0, seconds), 60.0));
+        return cydaw::base::Text(text);
+    };
+    auto covers = ui::Ls("De ", "From ") + clock(choice.from) + ui::Ls(" à ", " to ") + clock(choice.to);
+    if (choice.onlyTrack && studio_.isValid(*choice.onlyTrack))
+        covers << ui::Ls(", la piste ", ", the track ") << studio_.trackName(*choice.onlyTrack);
+    ImGui::TextDisabled("%s", covers.toRawUTF8());
+    ImGui::Spacing();
+    const auto row = [](const char* label) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(theme::vec(theme::palette().textDim), "%s", label);
+        ImGui::SameLine(dp(130.0f));
+        ImGui::SetNextItemWidth(dp(280.0f));
+    };
+    const auto pick = [](const char* id, auto& value, const auto& options) {
+        const char* current = "";
+        for (const auto& [option, label] : options)
+            if (option == value)
+                current = label;
+        if (!ImGui::BeginCombo(id, current))
+            return;
+        for (const auto& [option, label] : options)
+            if (ImGui::Selectable(label, option == value))
+                value = option;
+        ImGui::EndCombo();
+    };
+    row(L("Format", "Format"));
+    pick("##renderFormat", choice.format,
+         std::array<std::pair<std::string, const char*>, 4> { {
+             { "wav", "WAV" },
+             { "flac", L("FLAC (sans perte, plus léger)", "FLAC (lossless, smaller)") },
+             { "aiff", "AIFF" },
+             { "ogg", L("Ogg Vorbis (avec perte, très léger)", "Ogg Vorbis (lossy, very small)") } } });
+    row(L("Fréquence", "Sample rate"));
+    pick("##renderRate", choice.rate,
+         std::array<std::pair<int, const char*>, 6> { { { 44'100, "44.1 kHz" }, { 48'000, "48 kHz" }, { 88'200, "88.2 kHz" },
+                                                        { 96'000, "96 kHz" }, { 176'400, "176.4 kHz" }, { 192'000, "192 kHz" } } });
+    // 32 bits are a WAV's; a compressed Ogg has no such choice.
+    if (choice.bits == 32 && choice.format != "wav")
+        choice.bits = 24;
+    ImGui::BeginDisabled(choice.format == "ogg");
+    row(L("Résolution", "Resolution"));
+    std::vector<std::pair<int, const char*>> depths { { 16, "16 bits" }, { 24, "24 bits" } };
+    if (choice.format == "wav")
+        depths.emplace_back(32, L("32 bits (virgule flottante)", "32 bits (floating point)"));
+    pick("##renderBits", choice.bits, depths);
+    ImGui::EndDisabled();
+    app::ArrangementRender check;
+    check.format = cydaw::base::Text(choice.format);
+    check.rate = choice.rate;
+    check.bits = choice.bits;
+    const auto wrong = check.invalidFormat();
+    if (wrong.isNotEmpty())
+        ImGui::TextColored(theme::vec(theme::palette().record), "%s", wrong.toRawUTF8());
+    ImGui::Spacing();
+    ImGui::BeginDisabled(wrong.isNotEmpty());
+    const auto accepted = ui::primaryButton(choice.stems ? L("Choisir le dossier…", "Choose the folder…") : L("Choisir le fichier…", "Choose the file…"),
+                                            ImVec2(dp(180.0f), 0.0f))
+                          || state_.answered("ok");
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (accepted && wrong.isEmpty()) {
+        const auto chosen = *std::exchange(renderAsked_, std::nullopt);
+        auto& settings = studio_.settings();
+        settings.setValue("renderFormat", cydaw::base::Text(chosen.format));
+        settings.setValue("renderRate", chosen.rate);
+        settings.setValue("renderBits", chosen.bits);
+        ImGui::CloseCurrentPopup();
+        chooseRenderDestination(chosen);
+    } else if (ImGui::Button(L("Annuler", "Cancel"), ImVec2(dp(110.0f), 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)
+               || state_.answered("cancel")) {
+        renderAsked_.reset();
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+void AppUi::chooseRenderDestination(const RenderChoice& choice)
+{
     using Flags = cydaw::base::FileDialogFlags;
-    chooser_->launchAsync(stems ? Flags::openMode | Flags::canSelectDirectories
-                                : Flags::saveMode | Flags::canSelectFiles | Flags::warnAboutOverwriting,
-        [this, stems, from, to, onlyTrack](const auto& dialog) {
-            if (const auto file = dialog.getResult(); file != cydaw::base::File {}) {
-                const auto result = studio_.renderArrangement(stems ? file : file.withFileExtension(".wav"), from, to, stems, onlyTrack);
-                notify(result.wasOk() ? ui::Ls("Rendu terminé", "Render complete") : result.getErrorMessage(), result.failed());
-            }
+    const auto extension = "." + choice.format;
+    const auto project = studio_.projectFile();
+    auto suggested = project != cydaw::base::File {}
+                         ? project.getParentDirectory()
+                         : cydaw::base::File::getSpecialLocation(cydaw::base::File::userMusicDirectory);
+    if (!choice.stems) {
+        auto name = project != cydaw::base::File {} ? project.getFileNameWithoutExtension() : cydaw::base::Text("CyDAW");
+        if (choice.onlyTrack && studio_.isValid(*choice.onlyTrack))
+            name << " - " << studio_.trackName(*choice.onlyTrack);
+        suggested = suggested.getChildFile(cydaw::base::File::createLegalFileName(name) + extension.c_str());
+    }
+    chooser_ = std::make_unique<cydaw::base::FileDialog>(
+        choice.stems ? L("Exporter les stems", "Export stems") : L("Rendu hors ligne", "Offline render"), suggested,
+        choice.stems ? cydaw::base::Text("*") : cydaw::base::Text(choice.format == "aiff" ? "*.aiff;*.aif" : "*" + extension));
+    chooser_->launchAsync(choice.stems ? Flags::openMode | Flags::canSelectDirectories
+                                       : Flags::saveMode | Flags::canSelectFiles | Flags::warnAboutOverwriting,
+        [this, choice, extension](const auto& dialog) {
+            const auto file = dialog.getResult();
+            if (file == cydaw::base::File {})
+                return;
+            if (choice.stems || (choice.format == "aiff" && file.hasFileExtension("aif")))
+                startRender(file, choice);
+            else
+                withSaveName(file, extension.c_str(), [this, choice](const cydaw::base::File& named) { startRender(named, choice); });
         });
+}
+
+void AppUi::startRender(const cydaw::base::File& destination, const RenderChoice& choice)
+{
+    // Written in the background, faster than it plays: the session stays
+    // usable, the status bar says how far it is.
+    auto job = std::make_shared<app::ArrangementRender>();
+    job->destination = destination;
+    job->stems = choice.stems;
+    job->format = cydaw::base::Text(choice.format);
+    job->rate = choice.rate;
+    job->bits = choice.bits;
+    job->ranges.push_back({ choice.from, choice.to });
+    if (const auto started = studio_.renderArrangement(job, choice.onlyTrack, true); started.failed()) {
+        notify(started.getErrorMessage(), true);
+        return;
+    }
+    render_ = std::move(job);
+    notify(ui::Ls("Rendu en cours : ", "Rendering: ") + destination.getFileName());
+}
+
+void AppUi::followRender()
+{
+    using State = app::ArrangementRender::State;
+    // One started another way (the control port, a frozen track) shows too.
+    if (!render_)
+        render_ = studio_.activeRender();
+    if (!render_)
+        return;
+    host_.wake(2);
+    const auto state = render_->state.load();
+    if (state != State::completed && state != State::failed && state != State::cancelled)
+        return;
+    const auto job = std::exchange(render_, nullptr);
+    if (state == State::completed)
+        notify(ui::Ls("Rendu terminé : ", "Render complete: ") + job->destination.getFileName());
+    else if (state == State::cancelled)
+        notify(ui::Ls("Rendu annulé", "Render cancelled"));
+    else
+        notify(job->error.isNotEmpty() ? job->error : ui::Ls("Le rendu a échoué", "The render failed"), true);
+}
+
+void AppUi::drawRenderProgress()
+{
+    if (!render_)
+        return;
+    const auto& p = theme::palette();
+    ImGui::SameLine(0.0f, dp(18.0f));
+    ImGui::TextColored(theme::vec(p.accent), "%s", (ui::Ls("Rendu : ", "Render: ") + render_->destination.getFileName()).toRawUTF8());
+    ImGui::SameLine(0.0f, dp(6.0f));
+    const auto progress = static_cast<float>(std::clamp(render_->progress.load(), 0.0, 1.0));
+    char text[16];
+    std::snprintf(text, sizeof(text), "%d %%", static_cast<int>(std::round(progress * 100.0f)));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(dp(4.0f), 0.0f));
+    ImGui::ProgressBar(progress, ImVec2(dp(140.0f), 0.0f), text);
+    ImGui::PopStyleVar();
+    ImGui::SameLine(0.0f, dp(6.0f));
+    ImGui::BeginDisabled(render_->state.load() == app::ArrangementRender::State::cancelling);
+    if (ImGui::SmallButton(ui::labelId(L("Annuler", "Cancel"), "cancelRender").c_str()))
+        render_->cancel();
+    ImGui::EndDisabled();
 }
 
 void AppUi::chooseCollectMedia()
@@ -1143,83 +1383,145 @@ void AppUi::toggleRecording()
     notify(result.wasOk() ? ui::Ls("Enregistrement…", "Recording…") : result.getErrorMessage(), result.failed());
 }
 
-void AppUi::undo()
+void AppUi::undoOrRedo(const bool redo)
 {
-    if(state_.mode==AppMode::cinema){if(!cinema_->undoProcessing())cinema_->undo();return;}
-    auto& engine = studio_.engine();
-    if (state_.mode == AppMode::foundry) {
-        if(!foundry_->undoProcessing())(void) foundry_->undo();
+    // Each mode with documents of its own has its own history.
+    if (state_.mode == AppMode::cinema || state_.mode == AppMode::foundry) {
+        auto& view = state_.mode == AppMode::cinema ? *cinema_ : *foundry_;
+        if (!view.undoProcessing(redo))
+            (void) (redo ? view.redo() : view.undo());
         return;
     }
-    if (state_.mode == AppMode::dj) { (void)dj_->undo();return; }
+    if (state_.mode == AppMode::dj) {
+        (void) dj_->undo(redo);
+        return;
+    }
     if (state_.focused == Panel::workshop || state_.inWorkshop()) {
         if (auto* slot = studio_.workshopGraph())
-            (void) slot->graph().editorUndo();
+            (void) (redo ? slot->graph().editorRedo() : slot->graph().editorUndo());
         return;
     }
-    if (state_.focused == Panel::graph || state_.focused == Panel::devices) {
-        if (state_.selectedTrack)
-            if (auto* slot = studio_.graphFor(*state_.selectedTrack); slot != nullptr && slot->graph().editorUndo())
-                return;
-    }
-    if (state_.focused == Panel::editor && clipEditor_->undoLauncherAudio(false))
+    // A gesture in progress ends first: its editor keeps it whole.
+    if (ImGui::IsAnyMouseDown())
         return;
-    // A master clip open: its history, or nothing (never another edit's).
-    if (state_.focused == Panel::editor && !state_.editedClip && state_.editedMasterScene) {
-        (void) clipEditor_->undoMasterClip(false);
-        return;
-    }
-    if (state_.focused == Panel::editor && engine.canUndoMidiEdit()) {
-        (void) engine.undoMidiEdit();
-        return;
-    }
-    if (state_.focused == Panel::arrangement && arrangement_->undoAutomation())
-        return;
-    if (state_.focused == Panel::arrangement && arrangement_->undoMidiClips())
-        return;
-    if (engine.canUndoArrangementEdit())
-        (void) engine.undoArrangementEdit();
-    else if (engine.canUndoMidiEdit())
-        (void) engine.undoMidiEdit();
+    (void) undoEdit(!redo);
 }
 
-void AppUi::redo()
+EditOrder::Counts AppUi::editCounts() const
 {
-    if(state_.mode==AppMode::cinema){if(!cinema_->undoProcessing(true))cinema_->redo();return;}
+    using Kind = EditOrder::Kind;
+    EditOrder::Counts counts;
+    const auto& engine = studio_.engine();
+    counts[{ Kind::arrangement }] = engine.arrangementEditSteps();
+    counts[{ Kind::notes }] = engine.midiEditSteps();
+    counts[{ Kind::midiClips }] = arrangement_->midiClipSteps();
+    counts[{ Kind::automation }] = arrangement_->automationSteps();
+    counts[{ Kind::launcherAudio }] = clipEditor_->launcherAudioSteps();
+    counts[{ Kind::masterClip }] = clipEditor_->masterClipSteps();
+    counts[{ Kind::removedTrack }] = studio_.removeTrackSteps();
+    const auto graph = [&](const TrackRef& track, const std::uint64_t key, const int pad) {
+        if (const auto* slot = std::as_const(studio_).graphFor(track))
+            counts[{ Kind::graph, key, pad }] = slot->graph().editorHistorySteps();
+    };
+    graph(Studio::masterTrack(), 0, -1);
+    for (const auto& track : studio_.allTracks()) {
+        const auto key = studio_.routingKey(track);
+        graph(track, key, -1);
+        if (track.midi)
+            for (std::size_t pad = 0; const auto* state = studio_.rackPad(track, pad); ++pad) {
+                auto inside = track;
+                inside.pad = static_cast<int>(pad);
+                graph(inside, key, state->serial);
+            }
+    }
+    // The software's buses, by their id (a pad of -2 says so).
+    if (state_.selectedTrack && state_.selectedTrack->isBus())
+        graph(*state_.selectedTrack, state_.selectedTrack->bus, -2);
+    return counts;
+}
+
+bool AppUi::takeBack(const EditOrder::Source& step, const bool redo)
+{
+    using Kind = EditOrder::Kind;
     auto& engine = studio_.engine();
-    if (state_.mode == AppMode::foundry) {
-        if(!foundry_->undoProcessing(true))(void) foundry_->redo();
-        return;
+    switch (step.kind) {
+    case Kind::arrangement: return redo ? engine.redoArrangementEdit() : engine.undoArrangementEdit();
+    case Kind::notes: return redo ? engine.redoMidiEdit() : engine.undoMidiEdit();
+    case Kind::midiClips: return redo ? arrangement_->redoMidiClips() : arrangement_->undoMidiClips();
+    case Kind::automation: return redo ? arrangement_->redoAutomation() : arrangement_->undoAutomation();
+    case Kind::launcherAudio: return clipEditor_->undoLauncherAudio(redo);
+    case Kind::masterClip: return clipEditor_->undoMasterClip(redo);
+    case Kind::removedTrack: return !redo && studio_.undoRemoveTrack();
+    case Kind::graph: break;
     }
-    if (state_.mode == AppMode::dj) { (void)dj_->undo(true);return; }
-    if (state_.focused == Panel::workshop || state_.inWorkshop()) {
-        if (auto* slot = studio_.workshopGraph())
-            (void) slot->graph().editorRedo();
-        return;
+    auto track = step.pad == -2 ? std::optional(TrackRef::ofBus(step.key))
+                 : step.key == 0 ? std::optional(Studio::masterTrack()) : studio_.trackForKey(step.key);
+    if (!track)
+        return false;
+    if (step.pad >= 0) {
+        const auto pad = studio_.rackPadOfSerial(*track, step.pad);
+        if (!pad)
+            return false;
+        track->pad = static_cast<int>(*pad);
     }
-    if (state_.focused == Panel::graph || state_.focused == Panel::devices) {
-        if (state_.selectedTrack)
-            if (auto* slot = studio_.graphFor(*state_.selectedTrack); slot != nullptr && slot->graph().editorRedo())
-                return;
+    auto* slot = studio_.graphFor(*track);
+    return slot != nullptr && (redo ? slot->graph().editorRedo() : slot->graph().editorUndo());
+}
+
+cydaw::base::Text AppUi::editName(const EditOrder::Source& step) const
+{
+    using Kind = EditOrder::Kind;
+    switch (step.kind) {
+    case Kind::arrangement: return ui::Ls("clips audio", "audio clips");
+    case Kind::notes: return ui::Ls("notes", "notes");
+    case Kind::midiClips: return ui::Ls("clips MIDI", "MIDI clips");
+    case Kind::automation: return ui::Ls("automation", "automation");
+    case Kind::launcherAudio: return ui::Ls("clip du lanceur", "launcher clip");
+    case Kind::masterClip: return ui::Ls("clip du master", "master clip");
+    case Kind::removedTrack: return ui::Ls("piste supprimée", "deleted track");
+    case Kind::graph: break;
     }
-    if (state_.focused == Panel::editor && clipEditor_->undoLauncherAudio(true))
-        return;
-    if (state_.focused == Panel::editor && !state_.editedClip && state_.editedMasterScene) {
-        (void) clipEditor_->undoMasterClip(true);
-        return;
+    const auto track = step.pad == -2 ? std::optional(TrackRef::ofBus(step.key))
+                       : step.key == 0 ? std::optional(Studio::masterTrack()) : studio_.trackForKey(step.key);
+    const auto devices = ui::Ls("périphériques", "devices");
+    return track ? devices + " (" + studio_.trackName(*track) + ")" : devices;
+}
+
+void AppUi::editsDone()
+{
+    // (A gesture under way is one step with what is done meanwhile.)
+    if (!studio_.openingProject() && !editsFromNow_ && !ImGui::IsAnyMouseDown())
+        edits_.watch(editCounts());
+}
+
+bool AppUi::undoEdit(const bool undo)
+{
+    if (studio_.openingProject() || editsFromNow_)
+        return false;
+    // What the last frame has not seen yet (the control port's edits).
+    edits_.watch(editCounts());
+    // The clips of a track that records stay as they are till it stops.
+    if (studio_.engine().isMidiRecording() && edits_.nextIs(!undo, EditOrder::Kind::midiClips)) {
+        notify(ui::Ls("Arrêtez l'enregistrement pour revenir sur les clips MIDI", "Stop recording to go back on the MIDI clips"));
+        return false;
     }
-    if (state_.focused == Panel::editor && engine.canRedoMidiEdit()) {
-        (void) engine.redoMidiEdit();
-        return;
+    const auto done = edits_.run(!undo, [this, undo](const EditOrder::Source& step) { return takeBack(step, !undo); },
+                                 [this] { return editCounts(); });
+    host_.wake();
+    if (done.empty()) {
+        notify(undo ? ui::Ls("Rien à annuler", "Nothing to undo") : ui::Ls("Rien à rétablir", "Nothing to redo"));
+        return false;
     }
-    if (state_.focused == Panel::arrangement && !engine.canRedoArrangementEdit() && arrangement_->redoMidiClips())
-        return;
-    if (state_.focused == Panel::arrangement && !engine.canRedoArrangementEdit() && arrangement_->redoAutomation())
-        return;
-    if (engine.canRedoArrangementEdit())
-        (void) engine.redoArrangementEdit();
-    else if (engine.canRedoMidiEdit())
-        (void) engine.redoMidiEdit();
+    // A graph says itself what it changed (a bus's is the software's, not
+    // the project's).
+    cydaw::base::TextList names;
+    for (const auto& step : done) {
+        if (step.kind != EditOrder::Kind::graph)
+            studio_.markDirty();
+        names.addIfNotAlreadyThere(editName(step));
+    }
+    notify((undo ? ui::Ls("Annulé : ", "Undone: ") : ui::Ls("Rétabli : ", "Redone: ")) + names.joinIntoString(", "));
+    return true;
 }
 
 // ---- Frame ----------------------------------------------------------------------------------
@@ -1273,6 +1575,7 @@ void AppUi::frame()
         InspectorView* view;
         ~InspectorFrameEnd() { if (view) view->finishFrame(); }
     } inspectorFrameEnd {inspector_.get()};
+    ui::workersWriteFrench.store(ui::french(), std::memory_order_relaxed);
     // A project opening: its window only, until it is open.
     if (studio_.openingProject()) {
         continueOpening();
@@ -1286,6 +1589,21 @@ void AppUi::frame()
         refsSerial_ = studio_.trackRefsSerial();
         state_.forgetTrackRefs();
     }
+    // What was done since the last frame, in the session's order of edits (a
+    // gesture is one step: it waits for its end).
+    if (editsFromNow_) {
+        editsFromNow_ = false;
+        edits_.reset(editCounts());
+    } else if (!ImGui::IsAnyMouseDown()) {
+        edits_.watch(editCounts());
+    }
+    if (const auto redo = std::exchange(state_.undoRequest, std::nullopt))
+        undoOrRedo(*redo);
+    state_.canUndo = edits_.canUndo();
+    state_.canRedo = edits_.canRedo();
+    // An answer nobody was asking for is forgotten.
+    if (state_.question.frame < ImGui::GetFrameCount() - 2)
+        state_.question.answer.clear();
     // Where a sampler pane is, said again by the panel that draws it.
     state_.samplerDrop.reset();
     if (state_.focused != lastFocused_) {
@@ -1343,6 +1661,12 @@ void AppUi::frame()
     // What finished in the background: a download, a folder moved.
     for (const auto& [message, failed] : studio_.takeNotices())
         notify(message, failed);
+    if (!noRecoverySaid_ && studio_.recoveryHeldElsewhere()) {
+        noRecoverySaid_ = true;
+        notify(ui::Ls("CyDAW est déjà ouvert : cette fenêtre ne garde pas de copie de récupération, enregistrez souvent",
+                      "CyDAW is already open: this window keeps no recovery copy, save often"), true);
+    }
+    followRender();
     drawStatusBar();
     drawDockSpace();
     drawWindows();
@@ -1656,6 +1980,7 @@ void AppUi::resetUiState()
     state_ = UiState {};
     state_.bottomPanelsVisible = visibility;
     refsSerial_ = studio_.trackRefsSerial();
+    editsFromNow_ = true;
 }
 
 void AppUi::toggleBottomPanel()
@@ -1971,7 +2296,7 @@ void AppUi::drawAudioDevice()
     const auto row = [](const char* label) {
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored(theme::vec(theme::palette().textDim), "%s", label);
-        ImGui::SameLine(dp(130.0f));
+        ImGui::SameLine(dp(176.0f));
         ImGui::SetNextItemWidth(-1.0f);
     };
     auto changed = cydaw::base::Text();
@@ -2054,14 +2379,54 @@ void AppUi::drawAudioDevice()
         row(L("Latence", "Latency"));
         ImGui::TextDisabled("%s %d / %s %d %s", L("entrée", "in"), device->getInputLatencyInSamples(), L("sortie", "out"),
                             device->getOutputLatencyInSamples(), L("échantillons", "samples"));
+        // What a take is moved by beyond what the driver and the effects say.
+        auto& engine = studio_.engine();
+        row(L("Décalage d'enregistrement", "Recording offset"));
+        auto offset = static_cast<float>(engine.recordingOffsetMs());
+        if (ui::dragNumber("##recordingOffset", &offset, 0.1f, -500.0f, 500.0f, "%+.1f ms", dp(96.0f))) {
+            engine.setRecordingOffsetMs(offset);
+            recordingOffsetMoved_ = true;
+        }
+        // The settings file is written once, the pointer let go.
+        if (recordingOffsetMoved_ && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            recordingOffsetMoved_ = false;
+            studio_.setRecordingOffsetMs(engine.recordingOffsetMs());
+        }
+        ui::tooltip(L("Pour une interface qui annonce mal sa latence : une valeur positive avance les prises, une négative les retarde. "
+                      "Glisser, ou double-clic pour taper une valeur.",
+                      "For an interface that reports its latency wrong: a positive value moves the takes earlier, a negative one later. "
+                      "Drag, or double click to type."));
+        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled(L("+ %.1f ms compensées d'office", "+ %.1f ms compensated automatically"),
+                            engine.recordingLatencySamples(true) * 1'000.0 / std::max(1.0, device->getCurrentSampleRate())
+                                - engine.recordingOffsetMs());
+        row(L("Craquements", "Dropouts"));
+        const auto overloads = manager.overloads();
+        ImGui::TextColored(theme::vec(overloads > 0 ? theme::palette().warn : theme::palette().textDim), "%u %s", static_cast<unsigned>(overloads),
+                           L("bloc(s) en retard depuis le démarrage", "block(s) late since the start"));
+        ui::tooltip(L("Un bloc de son calculé trop tard s'entend comme un craquement : un tampon plus grand les évite.",
+                      "A block of sound made too late is heard as a crackle: a larger buffer avoids them."));
         if (device->hasControlPanel()) {
-            ImGui::Dummy(ImVec2(dp(126.0f), 0.0f));
-            ImGui::SameLine();
+            ImGui::Dummy(ImVec2(0.0f, 0.0f));
+            ImGui::SameLine(dp(176.0f));
             if (ImGui::Button(L("Panneau du pilote…", "Driver control panel…")))
                 device->showControlPanel();
         }
     } else {
         ImGui::TextColored(theme::vec(theme::palette().record), "%s", L("Aucun périphérique ouvert.", "No device open."));
+    }
+    if (const auto lost = manager.lostDevice(); lost.isNotEmpty())
+        ImGui::TextColored(theme::vec(theme::palette().record), "%s",
+                           (ui::Ls("La carte ne répond plus, elle est reprise dès qu'elle revient : ",
+                                   "The card no longer answers, it is taken back as soon as it returns: ") + lost).toRawUTF8());
+    row(L("Calcul", "Processing"));
+    auto parallel = studio_.engine().parallelRendering();
+    if (ImGui::Checkbox(L("Rendre les pistes sur plusieurs cœurs", "Render tracks on several cores"), &parallel))
+        studio_.setParallelRendering(parallel);
+    if (const auto helpers = studio_.engine().renderHelpers(); helpers > 0) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%d %s", helpers + 1, L("cœurs", "cores"));
     }
     if (setupChanged) {
         changed = manager.setAudioDeviceSetup(setup, true);
@@ -2314,6 +2679,7 @@ void AppUi::drawDialogs()
     processing_->drawApply();
     banks_->draw();
     themes_->draw();
+    missingFiles_->draw();
     semanticView_->draw();
     library_->draw();
     sampler_->drawEditor();
@@ -2323,20 +2689,33 @@ void AppUi::drawDialogs()
     batterie_->drawEditor();
     drawUnsavedPrompt();
     drawFoundryPrompt();
+    drawOverwritePrompt();
+    drawRenderOptions();
+    drawTrackDeletionPrompt();
     // A session a crash left behind: offered once, at the start.
     if (!recoveryChecked_) {
         recoveryChecked_ = true;
         recoveryWhen_ = studio_.pendingRecoveryDescription();
-        if (recoveryWhen_.isNotEmpty())
-            ImGui::OpenPopup("##recovery");
+        if (recoveryWhen_.isNotEmpty()) {
+            // Kept until this is answered: quitting without a word leaves it
+            // for the next time.
+            studio_.setRecoveryPending(true);
+        }
     }
+    // Asked until it is answered: another window opened meanwhile (what a
+    // project could not load) closes it, and nothing is copied till then.
+    if (recoveryWhen_.isNotEmpty() && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
+        ImGui::OpenPopup("##recovery");
     if (ImGui::BeginPopupModal("##recovery", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
         ImGui::PushFont(theme::boldFont(), ImGui::GetStyle().FontSizeBase * 1.1f);
         ImGui::TextUnformatted(L("Session non enregistrée retrouvée", "Unsaved session found"));
         ImGui::PopFont();
         ImGui::TextDisabled("%s %s", L("Copie automatique du", "Automatic copy from"), recoveryWhen_.toRawUTF8());
         ImGui::Spacing();
-        if (ui::primaryButton(L("Restaurer", "Restore"), ImVec2(dp(110.0f), 0.0f))) {
+        state_.ask("recovery", { "restore", "discard" }, ImGui::GetFrameCount());
+        if (ui::primaryButton(L("Restaurer", "Restore"), ImVec2(dp(110.0f), 0.0f)) || state_.answered("restore")) {
+            studio_.setRecoveryPending(false);
+            recoveryWhen_.clear();
             const auto result = studio_.restoreRecovery();
             resetUiState();
             waveforms_.clear();
@@ -2344,7 +2723,9 @@ void AppUi::drawDialogs()
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button(L("Ignorer", "Discard"), ImVec2(dp(110.0f), 0.0f))) {
+        if (ImGui::Button(L("Ignorer", "Discard"), ImVec2(dp(110.0f), 0.0f)) || state_.answered("discard")) {
+            studio_.setRecoveryPending(false);
+            recoveryWhen_.clear();
             studio_.discardRecovery();
             ImGui::CloseCurrentPopup();
         }
@@ -2364,7 +2745,6 @@ void AppUi::drawDialogs()
         ImGui::PushFont(theme::boldFont(), ImGui::GetStyle().FontSizeBase * 1.4f);
         ImGui::TextUnformatted("CyDAW 2");
         ImGui::PopFont();
-        ImGui::TextDisabled("%s", L("Nouvelle interface : Dear ImGui sur Direct3D 11.", "New interface: Dear ImGui on Direct3D 11."));
         ImGui::TextDisabled("%s", host_.rendererDescription().toRawUTF8());
         ImGui::TextDisabled("FFmpeg : LGPL-3.0-or-later — Licenses/FFmpeg");
         ImGui::Spacing();
@@ -2373,7 +2753,7 @@ void AppUi::drawDialogs()
         ImGui::EndGroup();
         ImGui::EndPopup();
     }
-    if (showWarnings_) {
+    if (showWarnings_ && recoveryWhen_.isEmpty()) {
         ImGui::OpenPopup("##messages");
         showWarnings_ = false;
     }
@@ -2405,6 +2785,12 @@ void AppUi::whenSaved(std::function<void()> action)
     pendingAction_ = std::move(action);
     unsavedPromptRequested_ = true;
     host_.wake();
+}
+
+bool AppUi::unsavedWork() const
+{
+    return studio_.isDirty() || studio_.workshopAtRisk() || !foundry_->unsaved().isEmpty() || !cinema_->unsaved().isEmpty()
+           || JsfxView::anyUnsaved();
 }
 
 void AppUi::askBeforeQuit()
@@ -2442,16 +2828,19 @@ void AppUi::drawFoundryPrompt()
     ImGui::PopFont();
     for (const auto& name : foundry_->unsaved())
         ImGui::BulletText("%s", name.toRawUTF8());
-    for(const auto& name:cinema_->unsaved())ImGui::BulletText("Cinéma : %s",name.toRawUTF8());
+    for (const auto& name : cinema_->unsaved())
+        ImGui::BulletText("%s", (ui::Ls("Cinéma : ", "Cinema: ") + name).toRawUTF8());
     ImGui::Spacing();
+    state_.ask("sessions", { "cancel", "discard" }, ImGui::GetFrameCount());
     const ImVec2 button(dp(170.0f), 0.0f);
-    if (ui::primaryButton(L("Revenir aux sessions", "Back to sessions"), button) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+    if (ui::primaryButton(L("Revenir aux sessions", "Back to sessions"), button) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)
+        || state_.answered("cancel")) {
         foundryAction_ = {};
         state_.mode = cinema_->unsaved().isEmpty()?AppMode::foundry:AppMode::cinema;
         ImGui::CloseCurrentPopup();
     }
     ImGui::SameLine();
-    if (ImGui::Button(L("Quitter sans les enregistrer", "Quit without saving them"), button)) {
+    if (ImGui::Button(L("Quitter sans les enregistrer", "Quit without saving them"), button) || state_.answered("discard")) {
         auto action = std::move(foundryAction_);
         foundryAction_ = {};
         ImGui::CloseCurrentPopup();
@@ -2475,7 +2864,8 @@ void AppUi::drawUnsavedPrompt()
     ImGui::TextDisabled("%s", L("Sinon, elles seront perdues.", "Otherwise they are lost."));
     ImGui::Spacing();
     const ImVec2 button(dp(130.0f), 0.0f);
-    if (ui::primaryButton(L("Enregistrer", "Save"), button) || ImGui::IsKeyPressed(ImGuiKey_Enter, false)) {
+    state_.ask(studio_.projectName(), { "save", "discard", "cancel" }, ImGui::GetFrameCount());
+    if (ui::primaryButton(L("Enregistrer", "Save"), button) || ImGui::IsKeyPressed(ImGuiKey_Enter, false) || state_.answered("save")) {
         auto action = std::move(pendingAction_);
         pendingAction_ = {};
         ImGui::CloseCurrentPopup();
@@ -2491,7 +2881,7 @@ void AppUi::drawUnsavedPrompt()
         }
     }
     ImGui::SameLine();
-    if (ImGui::Button(L("Ne pas enregistrer", "Don't save"), button)) {
+    if (ImGui::Button(L("Ne pas enregistrer", "Don't save"), button) || state_.answered("discard")) {
         auto action = std::move(pendingAction_);
         pendingAction_ = {};
         ImGui::CloseCurrentPopup();
@@ -2500,10 +2890,117 @@ void AppUi::drawUnsavedPrompt()
             action();
     }
     ImGui::SameLine();
-    if (ImGui::Button(L("Annuler", "Cancel"), button) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+    if (ImGui::Button(L("Annuler", "Cancel"), button) || ImGui::IsKeyPressed(ImGuiKey_Escape, false) || state_.answered("cancel")) {
         pendingAction_ = {};
         ImGui::CloseCurrentPopup();
     }
+    ImGui::EndPopup();
+}
+
+cydaw::base::Value AppUi::arrangement(const cydaw::base::Value& request)
+{
+    host_.wake();
+    return arrangement_->command(request);
+}
+
+cydaw::base::Value AppUi::question(const cydaw::base::Value& request)
+{
+    auto& asked = state_.question;
+    if (request.getProperty("ask", {}).toString() == "quit" && unsavedWork())
+        askBeforeQuit();
+    if (request.getProperty("ask", {}).toString() == "close_tab")
+        (state_.mode == AppMode::cinema ? *cinema_ : *foundry_).closeCurrent();
+    if (const auto answer = request.getProperty("answer", {}).toString(); answer.isNotEmpty())
+        asked.answer = answer;
+    host_.wake(3);
+    const auto open = asked.frame >= 0 && asked.frame >= ImGui::GetFrameCount() - 1;
+    auto* result = new cydaw::base::Object();
+    result->setProperty("open", open);
+    result->setProperty("text", open ? asked.text : cydaw::base::Text());
+    cydaw::base::Array<cydaw::base::Value> answers;
+    if (open)
+        for (const auto& answer : asked.answers)
+            answers.add(answer);
+    result->setProperty("answers", answers);
+    result->setProperty("unsaved", unsavedWork());
+    return cydaw::base::Value(result);
+}
+
+// ---- A track deleted ------------------------------------------------------------------------------
+
+void AppUi::deleteTrack(const TrackRef& track)
+{
+    const auto name = studio_.trackName(track);
+    state_.selectedClips.clear();
+    state_.editedClip.reset();
+    if (!studio_.removeTrack(track))
+        return;
+    state_.selectedTrack.reset();
+    notify(ui::Ls("Piste supprimée : ", "Track deleted: ") + name
+           + (studio_.canUndoRemoveTrack() ? ui::Ls(" (Ctrl+Z pour la retrouver)", " (Ctrl+Z brings it back)") : cydaw::base::Text()));
+}
+
+void AppUi::drawTrackDeletionPrompt()
+{
+    if (const auto asked = std::exchange(state_.deleteTrackRequest, std::nullopt); asked && studio_.isValid(*asked)) {
+        const auto& track = *asked;
+        if (!studio_.settings().getBoolValue("confirmTrackDeletion", true)) {
+            deleteTrack(track);
+        } else {
+            // Its clips of both kinds, those of its hidden half with them.
+            const auto& engine = studio_.engine();
+            auto clips = 0;
+            auto launcher = 0;
+            const auto count = [&](const TrackRef& part) {
+                if (!part.midi) {
+                    if (const auto* list = engine.audioClipsView(part.audioIndex))
+                        clips += static_cast<int>(list->size());
+                    for (auto scene = 0; scene < app::AudioTrackController::maximumLauncherScenes; ++scene)
+                        launcher += engine.launcherClip(part.audioIndex, scene).has_value() ? 1 : 0;
+                } else if (const auto* list = engine.midiClipsView(part.midiId)) {
+                    for (const auto& clip : *list)
+                        ++(clip.launcherScene < 0 ? clips : launcher);
+                }
+            };
+            count(track);
+            if (const auto companion = studio_.companionOf(track))
+                count(*companion);
+            deletingContent_ = ui::Ls("Clips dans l'arrangement : ", "Clips in the arrangement: ") + cydaw::base::Text(clips)
+                               + ui::Ls(", dans le lanceur : ", ", in the launcher: ") + cydaw::base::Text(launcher);
+            deletingTrack_ = studio_.routingKey(track);
+            deletionAsksNoMore_ = false;
+            ImGui::OpenPopup("##deleteTrack");
+        }
+    }
+    if (!ImGui::BeginPopupModal("##deleteTrack", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar))
+        return;
+    const auto track = studio_.trackForKey(deletingTrack_);
+    if (!track) {
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+    const auto name = studio_.trackName(*track);
+    state_.ask(name, { "ok", "cancel" }, ImGui::GetFrameCount());
+    ImGui::PushFont(theme::boldFont(), ImGui::GetStyle().FontSizeBase * 1.1f);
+    ImGui::Text("%s « %s » ?", L("Supprimer la piste", "Delete the track"), name.toRawUTF8());
+    ImGui::PopFont();
+    ImGui::TextUnformatted(deletingContent_.toRawUTF8());
+    ImGui::TextDisabled("%s", L("Ses périphériques, ses réglages et son automation partent avec elle ; Ctrl+Z ramène le tout.",
+                                "Its devices, settings and automation go with it; Ctrl+Z brings it all back."));
+    ImGui::Checkbox(L("Ne plus demander", "Don't ask again"), &deletionAsksNoMore_);
+    ui::tooltip(L("Se remet dans le menu Options.", "Put back in the Options menu."));
+    ImGui::Spacing();
+    const ImVec2 button(dp(130.0f), 0.0f);
+    if (ui::primaryButton(L("Supprimer", "Delete"), button) || ImGui::IsKeyPressed(ImGuiKey_Enter, false) || state_.answered("ok")) {
+        if (deletionAsksNoMore_)
+            studio_.settings().setValue("confirmTrackDeletion", false);
+        ImGui::CloseCurrentPopup();
+        deleteTrack(*track);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(L("Annuler", "Cancel"), button) || ImGui::IsKeyPressed(ImGuiKey_Escape, false) || state_.answered("cancel"))
+        ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
 }
 
@@ -2869,6 +3366,8 @@ void AppUi::handleShortcuts()
         else
             whenSaved([this] { newProject(); });
     }
+    if (foundry && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_W, false))
+        sessionView->closeCurrent();
     if (io.WantTextInput)
         return;
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_J, false))
@@ -3011,7 +3510,7 @@ void AppUi::drawMenuBar()
         if (ImGui::MenuItem(L("Enregistrer", "Save"), "Ctrl+S")){
             if(fileView)fileView->save(false);else save();
         }
-        if (ImGui::MenuItem(L("Enregistrer sous…", "Save as…"), "Ctrl+Maj+S")){
+        if (ImGui::MenuItem(L("Enregistrer sous…", "Save as…"), L("Ctrl+Maj+S", "Ctrl+Shift+S"))){
             if(fileView)fileView->save(true);else chooseSaveAs();
         }
         ImGui::Separator();
@@ -3019,6 +3518,8 @@ void AppUi::drawMenuBar()
             whenSaved([this] { chooseImportProject(); });
         if (ImGui::MenuItem(L("Importer un fichier MIDI…", "Import a MIDI file…")))
             chooseImportMidi();
+        if (ImGui::MenuItem(L("Fichiers manquants…", "Missing files…"), nullptr, false, !studio_.missingFiles().empty()))
+            missingFiles_->open();
         const auto exporting = studio_.engine().isMasterExporting();
         if (ImGui::MenuItem(exporting ? (studio_.bouncingMidi() ? L("Annuler le bounce", "Cancel the bounce") : L("Annuler l'export", "Cancel the export"))
                                      : L("Exporter le mix (WAV)…", "Export the mix (WAV)…"))) {
@@ -3029,7 +3530,7 @@ void AppUi::drawMenuBar()
                 chooseExportMix();
         }
         if (!fileView && state_.mode == AppMode::studio) {
-            if (ImGui::MenuItem(L("Rendu WAV hors ligne…", "Offline WAV render…"), nullptr, false, !exporting))
+            if (ImGui::MenuItem(L("Rendu hors ligne…", "Offline render…"), nullptr, false, !exporting))
                 chooseOfflineRender(false);
             if (ImGui::MenuItem(L("Exporter les stems…", "Export stems…"), nullptr, false, !exporting))
                 chooseOfflineRender(true);
@@ -3051,7 +3552,13 @@ void AppUi::drawMenuBar()
             arrangement_->duplicateSelection();
         if (ImGui::MenuItem(L("Scinder à la tête de lecture", "Split at the playhead"), "S"))
             arrangement_->splitSelectionAtPlayhead();
-        if (ImGui::MenuItem(L("Supprimer", "Delete"), "Suppr"))
+        if (ImGui::MenuItem(L("Couper", "Cut"), "Ctrl+X"))
+            arrangement_->cutSelection();
+        if (ImGui::MenuItem(L("Copier", "Copy"), "Ctrl+C"))
+            arrangement_->copySelection();
+        if (ImGui::MenuItem(L("Coller à la tête de lecture", "Paste at the playhead"), "Ctrl+V", false, arrangement_->canPaste()))
+            arrangement_->paste();
+        if (ImGui::MenuItem(L("Supprimer", "Delete"), L("Suppr", "Del")))
             arrangement_->deleteSelection();
         if (ImGui::MenuItem(L("Tout sélectionner", "Select all"), "Ctrl+A"))
             arrangement_->selectAll();
@@ -3067,8 +3574,10 @@ void AppUi::drawMenuBar()
                 const auto pre = ImGui::MenuItem(L("Pré-fader", "Pre-fader"));
                 const auto post = ImGui::MenuItem(L("Post-fader", "Post-fader"));
                 if (ImGui::MenuItem(L("Geler hors ligne (post-fader)", "Freeze offline (post-fader)"))) {
-                    const auto result = studio_.freezeMidiTrack(track, midiBounceTailSeconds_);
-                    notify(result.wasOk() ? ui::Ls("Piste gelée", "Track frozen") : result.getErrorMessage(), result.failed());
+                    // Written in the background as any render: Studio says
+                    // when the track is frozen.
+                    const auto result = studio_.freezeMidiTrack(track, midiBounceTailSeconds_, true);
+                    notify(result.wasOk() ? ui::Ls("La piste se gèle…", "Freezing the track…") : result.getErrorMessage(), result.failed());
                 }
                 if (pre || post) {
                     const auto result = studio_.bounceMidiTrack(track, pre, midiBounceTailSeconds_);
@@ -3154,7 +3663,7 @@ void AppUi::drawMenuBar()
             const auto& info = engine::synth::info(model);
             if (info.parameters.empty())
                 continue;
-            const auto label = cydaw::base::Text::fromUTF8(ui::french() ? "Nouveau " : "New ")
+            const auto label = ui::Ls("Nouveau ", "New ")
                                + cydaw::base::Text::fromUTF8((ui::french() ? info.french : info.english).c_str());
             if (ImGui::MenuItem(label.toRawUTF8()))
                 newSynthTrack(model);
@@ -3173,12 +3682,8 @@ void AppUi::drawMenuBar()
         drawFactoryInstrumentsMenu();
         ImGui::Separator();
         const auto canDelete = state_.selectedTrack.has_value();
-        if (ImGui::MenuItem(L("Supprimer la piste sélectionnée", "Delete the selected track"), nullptr, false, canDelete)) {
-            state_.selectedClips.clear();
-            state_.editedClip.reset();
-            if (studio_.removeTrack(*state_.selectedTrack))
-                state_.selectedTrack.reset();
-        }
+        if (ImGui::MenuItem(L("Supprimer la piste sélectionnée", "Delete the selected track"), nullptr, false, canDelete))
+            state_.deleteTrackRequest = state_.selectedTrack;
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu(ui::labelId(L("Affichage", "View"), "menuView").c_str())) {
@@ -3358,6 +3863,9 @@ void AppUi::drawMenuBar()
                       "remplace la dernière.",
                       "Opening an instrument's window keeps the others' open (one each); unchecked, it replaces the "
                       "last one."));
+        const auto asksDeletion = studio_.settings().getBoolValue("confirmTrackDeletion", true);
+        if (ImGui::MenuItem(L("Demander avant de supprimer une piste", "Ask before deleting a track"), nullptr, asksDeletion))
+            studio_.settings().setValue("confirmTrackDeletion", !asksDeletion);
         if (ImGui::BeginMenu(L("Langue", "Language"))) {
             // The interface and the engine's texts (node names, messages)
             // change together.
@@ -3541,11 +4049,15 @@ void AppUi::drawTransportBar()
             ImGui::PopFont();
 
             ui::toolbarSeparator();
-            auto bpm = static_cast<float>(engine.tempo());
-            if (ui::dragNumber("##tempo", &bpm, 0.1f, 20.0f, 300.0f, "%.2f BPM", dp(96.0f))) {
+            // Past a tempo change the song plays at that one, only read here.
+            const auto elsewhere = std::abs(engine.tempoNow() - engine.tempo()) > 1.0e-6;
+            auto bpm = static_cast<float>(elsewhere ? engine.tempoNow() : engine.tempo());
+            ImGui::BeginDisabled(elsewhere);
+            if (ui::dragNumber("##tempo", &bpm, 0.1f, 20.0f, 300.0f, "%.2f BPM", dp(96.0f)) && !elsewhere) {
                 engine.setTempo(bpm);
                 studio_.markDirty();
             }
+            ImGui::EndDisabled();
             ui::learnItem(learnKey("tempo"), "Transport · Tempo");
             ui::tooltip(L("Tempo : glisser, ou double-clic pour taper une valeur", "Tempo: drag, or double click to type"));
             ImGui::SameLine();
@@ -3692,8 +4204,17 @@ void AppUi::drawSystemStatus(const float endX)
     const auto pairWidth = [&](const char* label) { return textWidth(label) + inner + light + inner + light; };
     const auto barWidth = dp(26.0f);
     const auto barHeight = dp(5.0f);
+    // Said beside the audio load: the card gone, or the blocks made too late.
+    const auto lost = devices.lostDevice();
+    const auto overloads = devices.overloads();
+    char trouble[48] {};
+    if (lost.isNotEmpty())
+        std::snprintf(trouble, sizeof(trouble), "%s", L("Carte absente", "Card missing"));
+    else if (overloads > 0)
+        std::snprintf(trouble, sizeof(trouble), "%s %u", L("Craquements", "Dropouts"), static_cast<unsigned>(overloads));
     const auto width = pairWidth("MIDI") + gap + pairWidth("SYNC") + gap + textWidth(icon::connect) + inner + textWidth(count) + gap
-                       + textWidth(cpu) + gap + textWidth(ram) + gap + textWidth(dspText) + 3.0f * (inner + barWidth);
+                       + textWidth(cpu) + gap + textWidth(ram) + gap + textWidth(dspText) + 3.0f * (inner + barWidth)
+                       + (trouble[0] != 0 ? gap + textWidth(trouble) : 0.0f);
     // Only where the toolbar leaves it room.
     const auto start = endX - width - dp(14.0f);
     if (ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + dp(12.0f) > start) {
@@ -3802,6 +4323,18 @@ void AppUi::drawSystemStatus(const float endX)
     reading(dspText, dsp, 70.0, 90.0,
             L("Charge audio : la part du temps de chaque bloc que le calcul du son prend ; au-delà de 100 %, le son craque",
               "Audio load: the share of each block's time the sound takes to compute; past 100 %, the sound crackles"));
+    if (trouble[0] != 0) {
+        const auto from = x;
+        label(trouble, lost.isNotEmpty() ? p.record : p.warn);
+        if (hovering(from, x))
+            ui::tooltip(lost.isNotEmpty()
+                            ? (ui::Ls("Carte son attendue : ", "Sound card waited for: ") + lost
+                               + ui::Ls("\nElle est reprise dès qu'elle revient.", "\nIt is taken back as soon as it returns.")).toRawUTF8()
+                            : L("Blocs de son calculés trop tard depuis le démarrage : chacun s'entend comme un craquement. Un tampon plus grand "
+                                "(Options › Réglages audio) les évite.",
+                                "Blocks of sound made too late since the start: each is heard as a crackle. A larger buffer (Options › Audio "
+                                "settings) avoids them."));
+    }
     ImGui::Dummy(ImVec2(width, height));
     ImGui::PopFont();
 }
@@ -3836,8 +4369,17 @@ void AppUi::drawStatusBar()
                                static_cast<int>(std::round(studio_.engine().masterExportProgress() * 100.0)));
             host_.wake(2);
         }
+        drawRenderProgress();
         ImGui::SameLine(0.0f, dp(18.0f));
         ImGui::TextColored(theme::vec(p.textFaint), "%s", studio_.audioStatus().toRawUTF8());
+        if (studio_.recoveryHeldElsewhere()) {
+            ImGui::SameLine(0.0f, dp(18.0f));
+            ImGui::TextColored(theme::vec(p.record), "%s", L("Sans copie de récupération", "No recovery copy"));
+            ui::tooltip(L("Une autre fenêtre de CyDAW est ouverte et tient la copie de récupération : après un arrêt brutal, seul "
+                          "ce que vous avez enregistré ici sera retrouvé.",
+                          "Another CyDAW window is open and holds the recovery copy: after a crash, only what you saved here "
+                          "is found again."));
+        }
         char text[64];
         std::snprintf(text, sizeof(text), "%.0f i/s", ImGui::GetIO().Framerate);
         ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - ImGui::CalcTextSize(text).x);

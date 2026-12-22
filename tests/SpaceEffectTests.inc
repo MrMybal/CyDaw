@@ -194,6 +194,27 @@ void empreinteSwapsWhilePlaying()
                      && std::isfinite(output.channel(1)[frame]) && std::abs(output.channel(1)[frame]) < 8.0f;
         ++block;
     };
+    // A change asked for at once, before the worker may have begun to run, is
+    // not lost.
+    for (int time = 0; time < 12; ++time) {
+        auto early = spaceProcessor(node);
+        if (early == nullptr)
+            return;
+        auto changed = node;
+        setSpaceValue(changed, "empreinte.space", 1.0f);
+        (void) updateEffectProcessor(*early, changed);
+        auto made = false;
+        for (int i = 0; i < 400 && !made; ++i) {
+            in.view(256);
+            early->process(in.view(256), out.view(256), {});
+            made = empreinteReadings(*early)[empreinteReadingBuilding] == 0.0f;
+            std::this_thread::sleep_for(std::chrono::milliseconds(i < 100 ? 1 : 50));
+        }
+        if (!made) {
+            expect(false, "Empreinte makes the space asked for before its worker runs");
+            break;
+        }
+    }
     for (int i = 0; i < 40; ++i)
         play();
     // A change of space, length or direction while it plays: the new one
@@ -204,7 +225,9 @@ void empreinteSwapsWhilePlaying()
         auto heard = -1;
         for (int i = 0; i < 250 && heard < 0; ++i) {
             play();
-            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            // Longer once it should have come: a busy machine (a build) may
+            // give the worker nothing for many seconds.
+            std::this_thread::sleep_for(std::chrono::milliseconds(i < 60 ? 3 : 150));
             const auto readings = empreinteReadings(*processor);
             if (std::abs(readings[empreinteReadingSeconds] - seconds) < 0.01 && readings[empreinteReadingBuilding] == 0.0f)
                 heard = i;

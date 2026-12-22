@@ -410,6 +410,26 @@ def main():
         audio_settings = client.tool("audio_settings")
         print("audio:", audio_settings["type"], audio_settings["output"],
               audio_settings["sampleRate"], audio_settings["bufferSize"])
+        for field in ("overloads", "cpuUsage", "parallelRendering", "renderThreads",
+                      "tracksRenderedTogether", "chainsResting"):
+            if field not in audio_settings:
+                failures.append("audio_settings lacks %s" % field)
+        # Asked alone, it leaves the sound card as it is.
+        together = audio_settings["parallelRendering"]
+        switched = client.tool("set_audio_device", parallelRendering=not together)
+        if switched["parallelRendering"] == together or switched["output"] != audio_settings["output"]:
+            failures.append("set_audio_device parallelRendering: %s" % switched)
+        client.tool("set_audio_device", parallelRendering=together)
+
+        missing = client.tool("missing_files")
+        if missing["audio"] or missing["plugins"] or missing["servers"] or missing["searching"]:
+            failures.append("missing_files on a whole project: %s" % missing)
+        edit = client.tool("arrangement_edit")
+        if "selected" not in edit or "clipboard" not in edit:
+            failures.append("arrangement_edit status: %s" % edit)
+        asked = client.tool("question")
+        if asked["open"] or not asked["unsaved"]:
+            failures.append("question on an edited project: %s" % asked)
         print("launch quantization:", client.tool("set_launch_quantization", value="beat"))
 
         exported = client.tool("export_midi", track="Nappes", clip="Nappes",

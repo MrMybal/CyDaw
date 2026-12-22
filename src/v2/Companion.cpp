@@ -270,10 +270,18 @@ cydaw::base::TextList Companion::commandLine(const cydaw::base::TextList& argume
     auto command = cydaw::base::TextList::fromTokens(pythonCommand(), " ", "\"");
     command.removeEmptyStrings();
     const auto folder = packageFolder().getFullPathName().replaceCharacter('\\', '/');
+    // Its own environment runs isolated: no variable, no folder of the user's
+    // changes what it loads. Another Python may keep its packages in the
+    // user's folder, which -I hides: there only the current folder (an empty
+    // entry of the path, in front of everything) is taken out.
+    if (!command.isEmpty() && cydaw::base::File::isAbsolutePath(command[0])
+        && cydaw::base::File(command[0]) == environmentPython())
+        command.add("-I");
     command.add("-X");
     command.add("utf8");
     command.add("-c");
-    command.add("import sys; sys.path.insert(0, r'" + folder + "'); from cydaw_companion.__main__ import main; sys.exit(main())");
+    command.add("import sys; sys.path[:] = [p for p in sys.path if p]; sys.path.insert(0, r'" + folder
+                + "'); from cydaw_companion.__main__ import main; sys.exit(main())");
     command.addArray(arguments);
     return command;
 }

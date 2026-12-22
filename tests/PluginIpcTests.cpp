@@ -233,6 +233,22 @@ int main(const int argc, char* argv[])
     passed = expect(vstHost.refreshParameters(parameters).wasOk() && findGain() != parameters.end()
                         && std::abs(findGain()->value - .25f) < 1e-5f,
                     "saved stopped edit reaches the processor state") && passed;
+    {
+        // Settings that change at rest are counted once; the same ones are not.
+        const auto settled = [&vstHost] {
+            for (int attempt = 0; attempt < 60; ++attempt) {
+                cydaw::base::Thread::sleep(10);
+                vstHost.pollWorkerHealth();
+            }
+            return vstHost.stateEdits();
+        };
+        const auto before = settled();
+        const auto turned = vstHost.setParameter(gainIndex, .75f).wasOk() ? settled() : before;
+        const auto same = vstHost.setParameter(gainIndex, .75f).wasOk() ? settled() : before;
+        const auto back = vstHost.setParameter(gainIndex, .25f).wasOk() ? settled() : before;
+        passed = expect(turned == before + 1 && same == turned && back == same + 1,
+                        "changed plugin settings are told apart from the same ones") && passed;
+    }
     buffer.clear();
     for(int channel=0;channel<buffer.getNumChannels();++channel)
         for(int sample=0;sample<buffer.getNumSamples();++sample)buffer.setSample(channel,sample,.4f);

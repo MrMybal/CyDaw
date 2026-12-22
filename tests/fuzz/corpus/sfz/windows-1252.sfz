@@ -1,0 +1,3 @@
+<global>default_path=Batterie été/
+<region>sample=Caisse clàire.wav key=38
+#include "réglages.sfz"

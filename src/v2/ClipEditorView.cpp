@@ -67,7 +67,8 @@ void clip_reference::draw(Studio& studio, const UiState& state, const TrackRef& 
     if (state.clipReferences.empty() || maximum.x <= minimum.x)
         return;
     auto& engine = studio.engine();
-    const auto secondsPerBeat = 60.0 / std::max(20.0, engine.tempo());
+    // A beat of the song where it plays, its tempo changes followed.
+    const auto xOfBeat = [&](const double beat) { return xOf(engine.timeAtBeat(beat)); };
     auto row = 0;
     list.PushClipRect(minimum, maximum, true);
     for (const auto key : state.clipReferences) {
@@ -110,12 +111,12 @@ void clip_reference::draw(Studio& studio, const UiState& state, const TrackRef& 
             if (part.midi) {
                 if (const auto* clips = engine.midiClipsView(part.midiId))
                     for (const auto& clip : *clips) {
-                        if (clip.launcherScene >= 0 || xOf((clip.startBeats + clip.lengthBeats) * secondsPerBeat) <= minimum.x
-                            || xOf(clip.startBeats * secondsPerBeat) >= maximum.x)
+                        if (clip.launcherScene >= 0 || xOfBeat(clip.startBeats + clip.lengthBeats) <= minimum.x
+                            || xOfBeat(clip.startBeats) >= maximum.x)
                             continue;
                         for (const auto& note : clip.notes) {
-                            const auto left = xOf((clip.startBeats + note.startBeats) * secondsPerBeat);
-                            const auto right = xOf((clip.startBeats + std::min(clip.lengthBeats, note.startBeats + note.durationBeats)) * secondsPerBeat);
+                            const auto left = xOfBeat(clip.startBeats + note.startBeats);
+                            const auto right = xOfBeat(clip.startBeats + std::min(clip.lengthBeats, note.startBeats + note.durationBeats));
                             const auto y = yOf ? yOf(note.noteNumber) : center + (60 - note.noteNumber) * dp(.38f);
                             const auto height = yOf ? std::max(dp(2.0f), noteHeight * .52f) : dp(3.0f);
                             if (right >= minimum.x && left <= maximum.x && y + height >= minimum.y && y <= maximum.y)
@@ -159,6 +160,16 @@ std::string noteName(const int note)
     char text[16];
     std::snprintf(text, sizeof(text), "%s%d", ui::french() ? namesFr[pc] : namesEn[pc], note / 12 - 1);
     return text;
+}
+
+// How long a beat of the clip lasts there: the song's tempo where it plays, or
+// for a launcher clip the project's.
+double beatSeconds(const app::AudioTrackController& engine, const app::AudioTrackController::MidiClip& clip, const double beat = 0.0)
+{
+    if (clip.launcherScene >= 0)
+        return 60.0 / std::max(1.0, engine.tempo());
+    const auto at = std::max(0.0, clip.startBeats + beat);
+    return std::max(1.0e-6, engine.timeAtBeat(at + 1.0) - engine.timeAtBeat(at));
 }
 
 const app::AudioTrackController::MidiClip* findMidiClip(const app::AudioTrackController& engine, const std::uint64_t trackId,
@@ -363,14 +374,14 @@ double ClipEditorView::snapBeat(const double beat) const
 
 void ClipEditorView::playKey(const int note, const bool on)
 {
-    auto& keyboard = studio_.engine().keyboardState();
+    auto& engine = studio_.engine();
     if (on) {
         if (auditioning_ >= 0)
-            keyboard.noteOff(1, auditioning_, 0.0f);
-        keyboard.noteOn(1, note, defaultVelocity_);
+            engine.screenKeyboardNote(auditioning_, 0.0f, false);
+        engine.screenKeyboardNote(note, defaultVelocity_, true);
         auditioning_ = note;
     } else if (auditioning_ >= 0) {
-        keyboard.noteOff(1, auditioning_, 0.0f);
+        engine.screenKeyboardNote(auditioning_, 0.0f, false);
         auditioning_ = -1;
     }
 }
@@ -705,7 +716,7 @@ void ClipEditorView::drawNoteBar(const TrackRef& track, const MidiClip& clip)
     ImGui::SameLine(0.0f, dp(2.0f));
     if (ImGui::SmallButton(L("Hasard temps", "Random time"))) {
         auto& random = cydaw::base::Random::getSystemRandom();
-        const auto beats = timingRandom_ / 1'000.0 / (60.0 / std::max(1.0, engine.tempo()));
+        const auto beats = timingRandom_ / 1'000.0 / beatSeconds(engine, clip);
         apply([&random, beats](MidiNote& note, std::size_t) { note.startBeats += (random.nextDouble() * 2.0 - 1.0) * beats; });
     }
     ui::tooltip(L("Décale chaque note d'un écart au hasard (millisecondes)", "Moves each note by a random offset (milliseconds)"));
@@ -795,7 +806,8 @@ void ClipEditorView::drawMidi(const TrackRef& track, const MidiClip& clip)
     const ImVec2 laneMin(gridMin_.x, gridMax_.y + splitter);
     const ImVec2 laneMax(gridMax_.x, origin.y + size.y);
     const auto rowH = dp(rowHeight_);
-    const auto spb = 60.0 / std::max(1.0, engine.tempo());
+    // As the launcher plays it now.
+    const auto spb = 60.0 / std::max(1.0, engine.tempoNow());
     const auto colour = theme::fromArgb(clip.colour != 0 ? clip.colour : 0xff4fd3aeu);
 
     // First view: the notes in the middle, or C4.
@@ -888,9 +900,8 @@ void ClipEditorView::drawMidi(const TrackRef& track, const MidiClip& clip)
 
     // Input over the grid.
     if (clip.launcherScene < 0) {
-        const auto secondsPerBeat = 60.0 / std::max(20.0, engine.tempo());
         clip_reference::draw(studio_, state_, track, waveforms_, host_, *list, gridMin_, gridMax_,
-                             [&](const double seconds) { return beatToX(seconds / secondsPerBeat - clip.startBeats); },
+                             [&](const double seconds) { return beatToX(engine.beatAtTime(seconds) - clip.startBeats); },
                              [&](const int note) { return noteToY(note) + rowH * .24f; }, rowH);
     }
     ImGui::SetCursorScreenPos(gridMin_);
@@ -1465,7 +1476,7 @@ void ClipEditorView::drawMidi(const TrackRef& track, const MidiClip& clip)
             if (studio_.playingScene(track) == clip.launcherScene)
                 playing = clip.playStartBeats + engine.midiLauncherClipPositionSeconds(track.midiId) / spb;
         } else if (engine.arrangementPlaybackEnabled()) {
-            playing = engine.position() / spb - clip.startBeats;
+            playing = engine.beatAtTime(engine.position()) - clip.startBeats;
         }
         if (playing && clip.looping && clip.loopEndBeats > clip.loopStartBeats && *playing > clip.loopEndBeats)
             playing = clip.loopStartBeats + std::fmod(*playing - clip.loopStartBeats, clip.loopEndBeats - clip.loopStartBeats);
@@ -2432,13 +2443,12 @@ void ClipEditorView::applyShape(const TrackRef& track, const MidiClip& clip, con
     if (current == nullptr)
         return;
     const auto onlyOne = shapeTarget_ != 0 && !selection_.contains(shapeTarget_);
-    const auto secondsPerBeat = 60.0 / std::max(1.0, engine.tempo());
     const auto notes = current->notes;
     (void) engine.beginMidiEdit(track.midiId, clip.id);
     for (const auto& note : notes) {
         if (onlyOne ? note.id != shapeTarget_ : !selection_.contains(note.id))
             continue;
-        const auto seconds = std::max(1.0e-3, note.durationBeats * secondsPerBeat);
+        const auto seconds = std::max(1.0e-3, note.durationBeats * beatSeconds(engine, *current, note.startBeats));
         const auto at = [seconds](const double time) { return static_cast<float>(std::clamp(time / seconds, 0.0, 1.0)); };
         std::vector<NotePoint> add;
         auto pitch = true;
@@ -2600,7 +2610,6 @@ void ClipEditorView::humanise(const TrackRef& track, const MidiClip& clip)
     const auto* current = findMidiClip(engine, track.midiId, clip.id);
     if (current == nullptr)
         return;
-    const auto secondsPerBeat = 60.0 / std::max(1.0, engine.tempo());
     const auto uniform = [this] {
         humanSeed_ ^= humanSeed_ << 13;
         humanSeed_ ^= humanSeed_ >> 17;
@@ -2614,7 +2623,7 @@ void ClipEditorView::humanise(const TrackRef& track, const MidiClip& clip)
     for (const auto& note : notes) {
         if (!selection_.empty() && !selection_.contains(note.id))
             continue;
-        const auto start = std::max(0.0, note.startBeats + soft() * humanTiming_ / 1'000.0 / secondsPerBeat);
+        const auto start = std::max(0.0, note.startBeats + soft() * humanTiming_ / 1'000.0 / beatSeconds(engine, clip, note.startBeats));
         const auto velocity = std::clamp(note.velocity * static_cast<float>(1.0 + soft() * humanVelocity_ / 100.0), 0.05f, 1.0f);
         const auto length = std::max(0.03, note.durationBeats * (1.0 + soft() * humanLength_ / 100.0));
         (void) engine.updateMidiNote(track.midiId, clip.id, note.id, note.noteNumber, start, length, velocity);
@@ -2746,13 +2755,17 @@ void ClipEditorView::drawAudio(const TrackRef& track, const app::AudioTrackContr
 
 bool ClipEditorView::undoMasterClip(const bool redo)
 {
-    return master_ != nullptr && !state_.editedClip && state_.editedMasterScene && master_->undo(redo);
+    return master_ != nullptr && master_->undo(redo);
 }
 
 bool ClipEditorView::undoLauncherAudio(const bool redo)
 {
-    return audio_ != nullptr && state_.editedClip && state_.editedClip->launcherAudio() && audio_->undoLauncher(redo);
+    return audio_ != nullptr && audio_->undoLauncher(redo);
 }
+
+std::uint64_t ClipEditorView::launcherAudioSteps() const noexcept { return audio_ != nullptr ? audio_->launcherSteps() : 0; }
+
+std::uint64_t ClipEditorView::masterClipSteps() const noexcept { return master_ != nullptr ? master_->steps() : 0; }
 
 void ClipEditorView::drawLauncherAudio(const TrackRef& track, const int scene, const app::AudioTrackController::LauncherClip& clip)
 {

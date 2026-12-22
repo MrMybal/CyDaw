@@ -1,4 +1,5 @@
 #include <cydaw/base/FileDialog.h>
+#include <cydaw/base/PathTrust.h>
 #if defined(__linux__)
 #include <cydaw/base/Process.h>
 #include <atomic>
@@ -13,6 +14,14 @@
 #include <windows.h>
 #endif
 namespace cydaw::base {
+namespace {
+// Picked by the user: its server may be contacted from now on.
+void allowServers(const Array<File> &files) {
+  for (const auto &file : files)
+    if (path_trust::isRefused(file.path()))
+      path_trust::allowHost(path_trust::hostOf(file.path()));
+}
+} // namespace
 struct FileDialog::State {
 #if defined(__linux__)
   std::atomic_bool alive{true};
@@ -68,7 +77,7 @@ void FileDialog::launchAsync(int flags,
     }
     EventLoop::post([this,state,results=std::move(results),callback=std::move(callback)]()mutable {
       if(!state->alive)return;
-      results_=std::move(results);if(callback)callback(*this);
+      results_=std::move(results);allowServers(results_);if(callback)callback(*this);
     });
   }).detach();
   return;
@@ -170,6 +179,7 @@ void FileDialog::launchAsync(int flags,
     if (!state->alive)
       return;
     results_ = std::move(results);
+    allowServers(results_);
     if (callback)
       callback(*this);
   });

@@ -1,0 +1,34 @@
+name: Windows libraries of the desktop build
+description: The pinned shared FFmpeg SDK (SHA-256 checked) and a static libcurl using Windows' own TLS.
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: |
+          output/ffmpeg-dependency
+          third_party/ffmpeg
+        key: windows-ffmpeg-${{ hashFiles('third_party/ffmpeg-sdk.json', 'tools/setup_ffmpeg.py') }}
+    - name: Prepare shared LGPL FFmpeg SDK
+      shell: pwsh
+      run: python tools/setup_ffmpeg.py
+    # The assistant's SDK needs libcurl's development files: the runner has
+    # vcpkg, whose ports check what they download.
+    - name: Find the vcpkg revision
+      id: vcpkg
+      shell: pwsh
+      run: |
+        $revision = git -C "$env:VCPKG_INSTALLATION_ROOT" rev-parse HEAD
+        "revision=$revision" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+    - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: .dependencies/vcpkg
+        key: windows-curl-${{ steps.vcpkg.outputs.revision }}
+    - name: Prepare libcurl
+      shell: pwsh
+      run: |
+        $installed = Join-Path $env:GITHUB_WORKSPACE '.dependencies/vcpkg'
+        & (Join-Path $env:VCPKG_INSTALLATION_ROOT 'vcpkg.exe') install 'curl[core,schannel]:x64-windows-static-md' "--x-install-root=$installed" --clean-after-build
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $root = (Join-Path $installed 'x64-windows-static-md') -replace '\\', '/'
+        "CURL_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append

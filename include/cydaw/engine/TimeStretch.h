@@ -86,6 +86,10 @@ private:
     // Where near `nominal` (file frames) a slice taking over from the sound
     // at `continuing` best lines up with it (the waveforms alike).
     [[nodiscard]] double alignedCut(StretchSource& source, double continuing, double nominal);
+    // The first `count` frames of scanChannels_ added up; or, `opposed`, the
+    // odd channels taken away; and whether the plain sum cancels out.
+    void mixScan(int count, float* into, bool opposed) const noexcept;
+    [[nodiscard]] bool scanOpposed(int count) const noexcept;
     void restartAt(std::int64_t intermediate);
     void keepFrom(std::int64_t intermediate);
     // The stretched sound's frame an output frame reads, and back (the
@@ -129,7 +133,11 @@ private:
     cydsp::ComplexFft<float> fft_;
     std::vector<std::vector<float>> read_;                 // a window of the file, per channel
     std::vector<std::vector<std::complex<float>>> spectra_; // per channel
-    std::vector<std::complex<float>> reference_;
+    // What the phases follow: the channels' sum, or their difference while
+    // they cancel each other in it; and the other one, kept a frame for the
+    // moment it takes over.
+    std::vector<std::complex<float>> reference_, other_;
+    bool followsDifference_ {};
     std::vector<float> magnitude_, previousMagnitude_;
     std::vector<float> analysisPhase_, previousAnalysisPhase_, synthesisPhase_;
     std::vector<int> peaks_, owner_;

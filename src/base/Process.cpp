@@ -1,7 +1,10 @@
 #include <chrono>
 #include <cydaw/base/Process.h>
 #include <cydaw/base/Thread.h>
+#include <algorithm>
+#include <cstdlib>
 #include <limits>
+#include <string_view>
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -44,6 +47,71 @@ struct ChildProcess::Native {
 };
 ChildProcess::ChildProcess() : native_(std::make_unique<Native>()) {}
 ChildProcess::~ChildProcess() = default;
+Text ChildProcess::findProgram(const Text &name) {
+  const auto asked = name.trim();
+  if (asked.isEmpty() || asked.containsAnyOf("/\\:"))
+    return asked;
+#if defined(_WIN32)
+  std::vector<std::wstring> folders;
+  const auto add = [&folders](std::wstring folder) {
+    std::erase(folder, L'"');
+    // Relative entries of PATH lead to the current folder.
+    const bool drive = folder.size() > 2 && folder[1] == L':' &&
+                       (folder[2] == L'\\' || folder[2] == L'/');
+    const bool share = folder.size() > 2 && folder[0] == L'\\' && folder[1] == L'\\';
+    if (drive || share)
+      folders.push_back(std::move(folder));
+  };
+  const auto systemFolder = [&add](UINT(WINAPI * get)(LPWSTR, UINT)) {
+    wchar_t buffer[MAX_PATH]{};
+    if (const auto length = get(buffer, MAX_PATH); length > 0 && length < MAX_PATH)
+      add(buffer);
+  };
+  add(File::getSpecialLocation(File::currentExecutableFile)
+          .getParentDirectory()
+          .getFullPathName()
+          .toWideString());
+  systemFolder(GetSystemDirectoryW);
+  systemFolder(GetWindowsDirectoryW);
+  std::wstring path(GetEnvironmentVariableW(L"PATH", nullptr, 0), L'\0');
+  path.resize(path.empty() ? 0
+                           : GetEnvironmentVariableW(L"PATH", path.data(),
+                                                     DWORD(path.size())));
+  for (std::size_t begin = 0; begin < path.size();) {
+    const auto end = std::min(path.find(L';', begin), path.size());
+    add(path.substr(begin, end - begin));
+    begin = end + 1;
+  }
+  auto file = asked.toWideString();
+  if (file.find(L'.') == std::wstring::npos)
+    file += L".exe";
+  for (const auto &folder : folders) {
+    const auto full = folder + (folder.back() == L'\\' || folder.back() == L'/' ? L"" : L"\\") + file;
+    // The attributes, not an opened file: the Store's aliases (python.exe) can
+    // be started but not opened.
+    if (const auto attributes = GetFileAttributesW(full.c_str());
+        attributes != INVALID_FILE_ATTRIBUTES &&
+        (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+      return Text(full.c_str());
+  }
+#else
+  const char *path = std::getenv("PATH");
+  std::string_view left(path ? path : "/usr/local/bin:/usr/bin:/bin");
+  while (!left.empty()) {
+    const auto end = std::min(left.find(':'), left.size());
+    const auto folder = left.substr(0, end);
+    left.remove_prefix(std::min(end + 1, left.size()));
+    if (folder.empty() || folder.front() != '/')
+      continue;
+    const auto full = std::string(folder) + "/" + asked.toStdString();
+    struct stat status{};
+    if (::stat(full.c_str(), &status) == 0 && S_ISREG(status.st_mode) &&
+        ::access(full.c_str(), X_OK) == 0)
+      return Text::fromUTF8(full.data(), int(full.size()));
+  }
+#endif
+  return {};
+}
 bool ChildProcess::start(const Text &command, int flags) {
   auto arguments = TextList::fromTokens(command, true);
   for (auto &argument : arguments)
@@ -53,12 +121,16 @@ bool ChildProcess::start(const Text &command, int flags) {
 bool ChildProcess::start(const TextList &arguments, int flags) {
   if (arguments.isEmpty() || arguments[0].isEmpty() || isRunning())
     return false;
+  const auto program = findProgram(arguments[0]);
+  if (program.isEmpty())
+    return false;
   native_ = std::make_unique<Native>();
 #if defined(_WIN32)
   std::wstring command;
   // Inverse of CommandLineToArgvW/CRT parsing: preserve quotes and backslashes,
   // including an empty argument and a trailing slash in a quoted path.
-  for (const auto &argument : arguments) {
+  for (int index = 0; index < arguments.size(); ++index) {
+    const auto &argument = index == 0 ? program : arguments[index];
     if (!command.empty())
       command += L' ';
     command += L'"';
@@ -138,6 +210,7 @@ bool ChildProcess::start(const TextList &arguments, int flags) {
   for (auto &argument : strings)
     argv.push_back(argument.data());
   argv.push_back(nullptr);
+  const auto executable = program.toStdString();
   const auto child = ::fork();
   if (child == 0) {
     int null = ::open("/dev/null", O_RDWR);
@@ -150,7 +223,7 @@ bool ChildProcess::start(const TextList &arguments, int flags) {
       ::close(descriptors[0]);
       ::close(descriptors[1]);
     }
-    ::execvp(argv[0], argv.data());
+    ::execv(executable.c_str(), argv.data());
     ::_exit(127);
   }
   if (flags)
@@ -332,11 +405,30 @@ void DynamicLibrary::close() {
 bool DynamicLibrary::open(const Text &path) {
   close();
 #if defined(_WIN32)
-  handle_ = LoadLibraryW(path.toWideString().c_str());
+  auto name = path.toWideString();
+  std::replace(name.begin(), name.end(), L'/', L'\\');
+  if (name.find(L'\\') == std::wstring::npos && name.find(L':') == std::wstring::npos) {
+    handle_ = LoadLibraryExW(name.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    return handle_ != nullptr;
+  }
+  // The flags below ask for a full path.
+  std::wstring full(GetFullPathNameW(name.c_str(), 0, nullptr, nullptr), L'\0');
+  if (full.empty())
+    return false;
+  full.resize(GetFullPathNameW(name.c_str(), DWORD(full.size()), full.data(), nullptr));
+  handle_ = LoadLibraryExW(full.c_str(), nullptr,
+                           LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 #else
   handle_ = ::dlopen(path.toRawUTF8(), RTLD_NOW | RTLD_LOCAL);
 #endif
   return handle_ != nullptr;
+}
+void DynamicLibrary::ignoreCurrentFolder() {
+#if defined(_WIN32)
+  SetDllDirectoryW(L"");
+  // The same for programs looked up by SearchPath, by any library.
+  SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT);
+#endif
 }
 void *DynamicLibrary::getFunction(const Text &symbol) const {
   if (!handle_)

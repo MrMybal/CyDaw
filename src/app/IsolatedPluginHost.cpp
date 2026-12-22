@@ -6,6 +6,7 @@
 #include "IsolatedPluginHost.h"
 #include "OfflineRender.h"
 #include <cydaw/base/DispatchPause.h>
+#include <cydaw/engine/SessionClock.h>
 #include "NativeHostedPlugin.h"
 #include <filesystem>
 
@@ -25,9 +26,6 @@
 namespace cydaw::app {
 
 namespace {
-std::atomic<int> sessionNumerator { 4 };
-std::atomic<int> sessionDenominator { 4 };
-
 // This process: its workers end when it is gone (a crash leaves none behind).
 cydaw::base::Text processId()
 {
@@ -38,12 +36,6 @@ cydaw::base::Text processId()
 #endif
 }
 } // namespace
-
-void IsolatedPluginHost::setSessionMetre(const int numerator, const int denominator) noexcept
-{
-    sessionNumerator.store(std::max(1, numerator), std::memory_order_relaxed);
-    sessionDenominator.store(std::max(1, denominator), std::memory_order_relaxed);
-}
 
 IsolatedPluginHost::IsolatedPluginHost() = default;
 
@@ -377,6 +369,28 @@ void IsolatedPluginHost::stop()
     sampleRate_ = 0.0;
     blockSize_ = 0;
     cachedState_.reset();
+    stateStaleSince_ = 0.0;
+    stateMayBeStale_ = false;
+    offline_ = Offline::none;
+}
+
+void IsolatedPluginHost::setOffline(const cydaw::base::File& pluginFile, const cydaw::base::Text& name,
+                                    const cydaw::base::MemoryBlock& state, const Offline reason, const cydaw::base::Text& message)
+{
+    stop();
+    pluginFile_ = pluginFile;
+    pluginName_ = name.isNotEmpty() ? name : pluginFile.getFileNameWithoutExtension();
+    cachedState_ = state;
+    offline_ = reason;
+    lastStatus_ = message;
+}
+
+void IsolatedPluginHost::refreshChangedState()
+{
+    const auto before = cachedState_;
+    cydaw::base::MemoryBlock fresh;
+    if (getState(fresh).wasOk() && !stateMayBeStale_ && fresh != before)
+        ++stateEdits_;
 }
 
 void IsolatedPluginHost::pollWorkerHealth()
@@ -404,18 +418,19 @@ void IsolatedPluginHost::pollWorkerHealth()
             if (stateStaleSince_ > 0 &&
                 cydaw::base::Time::getMillisecondCounterHiRes() * .001 - stateStaleSince_ > .4) {
                 stateStaleSince_ = 0;
-                cydaw::base::MemoryBlock fresh;
-                (void)getState(fresh);
+                refreshChangedState();
             }
         } else {
             const auto file = pluginFile_;
             const auto name = pluginName_;
             const auto state = cachedState_;
             const auto misses = missedBlockCount();
+            const auto changed = stateStaleSince_ > 0.0;
             stop();
             pluginFile_ = file;
             pluginName_ = name;
             cachedState_ = state;
+            stateMayBeStale_ = changed;
             missedBlocks_ = misses;
             lastStatus_ = "CyAudioCore worker unavailable - safety bypass active (status " +
                           cydaw::base::Text(int(status)) + ")";
@@ -452,8 +467,7 @@ void IsolatedPluginHost::pollWorkerHealth()
         // restarted worker gets back, what an autosave writes) follows.
         if (stateStaleSince_ > 0.0 && cydaw::base::Time::getMillisecondCounterHiRes() * 0.001 - stateStaleSince_ > 0.4) {
             stateStaleSince_ = 0.0;
-            cydaw::base::MemoryBlock fresh;
-            (void) getState(fresh);
+            refreshChangedState();
         }
         return;
     }
@@ -461,6 +475,7 @@ void IsolatedPluginHost::pollWorkerHealth()
     const auto retainedFile = pluginFile_;
     const auto retainedName = pluginName_;
     const auto retainedState = cachedState_;
+    const auto retainedChanges = stateStaleSince_ > 0.0;
     auto failure = state == cydaw::plugins::SharedPluginState::error
                        ? cydaw::base::Text::fromUTF8(shared->statusMessage)
                    : hung ? cydaw::base::Text("Plugin stopped answering")
@@ -471,6 +486,7 @@ void IsolatedPluginHost::pollWorkerHealth()
     pluginFile_ = retainedFile;
     pluginName_ = retainedName;
     cachedState_ = retainedState;
+    stateMayBeStale_ = retainedChanges;
     lastStatus_ = failure + " — safety bypass active";
 }
 
@@ -521,18 +537,24 @@ cydaw::base::Result IsolatedPluginHost::getState(cydaw::base::MemoryBlock& desti
 {
     if (native_) {
         const auto result = nativeControl([&] { native_->getStateInformation(destination); });
+        stateMayBeStale_ = result.failed();
         if (result.wasOk()) cachedState_ = destination;
         else if (!cachedState_.isEmpty()) { destination = cachedState_; return cydaw::base::Result::ok(); }
         return result;
     }
+    // Not running: what it last gave (or what its project kept) is all there is.
+    if (active_.load(std::memory_order_acquire) == nullptr)
+        return getCachedState(destination);
     const auto result = sendCommand(cydaw::plugins::SharedPluginCommand::getState);
     auto* shared = active_.load(std::memory_order_acquire);
     if (result.wasOk() && shared != nullptr
         && shared->stateBytes <= cydaw::plugins::maximumSharedPluginStateBytes) {
         destination.replaceAll(shared->stateData, shared->stateBytes);
         cachedState_ = destination;
+        stateMayBeStale_ = false;
         return cydaw::base::Result::ok();
     }
+    stateMayBeStale_ = true;
     if (!cachedState_.isEmpty()) {
         destination = cachedState_;
         return cydaw::base::Result::ok();
@@ -628,7 +650,9 @@ cydaw::base::Result IsolatedPluginHost::getPrograms(cydaw::base::TextList& names
     auto* shared = active_.load(std::memory_order_acquire);
     if (result.failed() || shared == nullptr)
         return result;
-    const auto count = static_cast<int>(shared->commandParameterValue);
+    // The worker's own limit; a number that is none at all counts as nothing.
+    const auto announced = shared->commandParameterValue;
+    const auto count = announced > 0.0f ? static_cast<int>(std::min(announced, 4096.0f)) : 0;
     const auto bytes = std::min(shared->stateBytes, static_cast<std::uint32_t>(cydaw::plugins::maximumSharedPluginStateBytes));
     const auto text = cydaw::base::Text::fromUTF8(reinterpret_cast<const char*>(shared->stateData), static_cast<int>(bytes));
     auto start = 0;
@@ -750,6 +774,12 @@ bool IsolatedPluginHost::processBlock(cydaw::audio::SampleBuffer<float>& buffer,
                                       const cydaw::midi::EventBuffer* midi) noexcept
 {
     callbacksInFlight_.fetch_add(1);
+    // Where the song is, by its tempo map: seconds times the tempo of the
+    // moment is only right in a song that never changes it.
+    using cydaw::engine::SessionClock;
+    const auto beat = SessionClock::beatAt(timelineSeconds, tempo);
+    const auto bar = SessionClock::barAt(beat);
+    const auto loop = SessionClock::loop();
     if (auto* native = nativeActive_.load()) {
         const auto& parameters = native->getParameters();
         for (std::size_t i = 0; i < pendingRealtimeParameterCount_; ++i)
@@ -760,10 +790,15 @@ bool IsolatedPluginHost::processBlock(cydaw::audio::SampleBuffer<float>& buffer,
         time.seconds = std::isfinite(timelineSeconds) ? timelineSeconds : 0.;
         time.songFrame = std::int64_t(time.seconds * sampleRate_);
         time.tempo = std::isfinite(tempo) && tempo > 0 ? tempo : 120.;
-        time.beats = time.seconds * time.tempo / 60.;
+        time.beats = beat;
+        time.barStart = bar.start;
+        time.barNumber = bar.number;
+        time.looping = loop.on;
+        time.loopStartBeats = loop.start;
+        time.loopEndBeats = loop.end;
         time.playing = playing;
-        time.numerator = std::uint16_t(sessionNumerator.load());
-        time.denominator = std::uint16_t(sessionDenominator.load());
+        time.numerator = SessionClock::numerator();
+        time.denominator = SessionClock::denominator();
         time.hasSeconds = time.hasSongFrame = time.hasBeats = time.hasTempo = time.hasSignature = true;
         const auto processed = native->processRealtime(buffer, startSample, numSamples, time, midi);
         missedBlocks_.store(native->missedBlocks(), std::memory_order_relaxed);
@@ -796,10 +831,15 @@ bool IsolatedPluginHost::processBlock(cydaw::audio::SampleBuffer<float>& buffer,
     if (requestSequence == responseSequence) {
         shared->transportSeconds = std::isfinite(timelineSeconds) ? timelineSeconds : 0.0;
         shared->transportTempo = std::isfinite(tempo) && tempo > 0 ? tempo : 120.0;
-        shared->transportQuarterNotes = shared->transportSeconds * shared->transportTempo / 60.0;
+        shared->transportQuarterNotes = beat;
+        shared->transportBarStart = bar.start;
+        shared->transportBarNumber = bar.number;
+        shared->transportLooping = loop.on ? 1u : 0u;
+        shared->transportLoopStart = loop.start;
+        shared->transportLoopEnd = loop.end;
         shared->transportPlaying = playing ? 1u : 0u;
-        shared->transportNumerator = static_cast<std::uint32_t>(sessionNumerator.load(std::memory_order_relaxed));
-        shared->transportDenominator = static_cast<std::uint32_t>(sessionDenominator.load(std::memory_order_relaxed));
+        shared->transportNumerator = SessionClock::numerator();
+        shared->transportDenominator = SessionClock::denominator();
         if (pendingRealtimeParameterCount_ > 0) {
             for (std::size_t valueIndex = 0;
                  valueIndex < pendingRealtimeParameterCount_;

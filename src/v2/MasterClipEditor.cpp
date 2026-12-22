@@ -44,12 +44,7 @@ void MasterClipEditor::draw(const int scene)
     auto clip = *found;
     auto changed = false;
     // Another project: the steps kept were of its clips.
-    if (refsSerial_ != studio_.trackRefsSerial()) {
-        refsSerial_ = studio_.trackRefsSerial();
-        undo_.clear();
-        redo_.clear();
-        gesture_.reset();
-    }
+    dropStaleSteps();
     const auto before = clip;
     const auto choices = studio_.masterLaneChoices();
     if (shownScene_ != scene) {
@@ -276,11 +271,23 @@ void MasterClipEditor::draw(const int scene)
         if (undo_.size() > 64)
             undo_.erase(undo_.begin());
         redo_.clear();
+        ++steps_;
     }
+}
+
+void MasterClipEditor::dropStaleSteps()
+{
+    if (refsSerial_ == studio_.trackRefsSerial())
+        return;
+    refsSerial_ = studio_.trackRefsSerial();
+    undo_.clear();
+    redo_.clear();
+    gesture_.reset();
 }
 
 bool MasterClipEditor::undo(const bool redo)
 {
+    dropStaleSteps();
     auto& from = redo ? redo_ : undo_;
     auto& to = redo ? undo_ : redo_;
     if (from.empty())

@@ -359,7 +359,7 @@ public:
   File() = default;
   explicit File(const char *name) : File(Text(name)) {}
   explicit File(const Text &name)
-      : path_(std::filesystem::u8path(name.toStdString())) {}
+      : path_(pathFrom(name)) {}
   explicit File(std::filesystem::path p) : path_(std::move(p)) {}
   template <class T>
     requires(requires(const T &t) { t.getFullPathName().toStdString(); })
@@ -380,18 +380,25 @@ public:
     return out.trimCharactersAtEnd(" .");
   }
   const std::filesystem::path &path() const noexcept { return path_; }
+  // The path a text names. What is no UTF-8 in it (an old project's code
+  // page) is read as Windows-1252: the system would refuse it with an
+  // exception.
+  static std::filesystem::path pathFrom(const Text &name);
   Text getFullPathName() const;
   Text getFileName() const;
   Text getFileNameWithoutExtension() const;
   Text getFileExtension() const;
   File getParentDirectory() const { return File(path_.parent_path()); }
   File getChildFile(const Text &child) const {
-    return File(path_ / std::filesystem::u8path(child.toStdString()));
+    return File(path_ / pathFrom(child));
   }
   File getSiblingFile(const Text &name) const {
     return getParentDirectory().getChildFile(name);
   }
   File withFileExtension(const Text &ext) const;
+  // "Song v1.2" is a whole name: the extension is added to it, unless it is
+  // already there (whatever its case).
+  File withAddedExtension(const Text &ext) const;
   bool exists() const;
   bool existsAsFile() const;
   bool isDirectory() const;
@@ -421,6 +428,10 @@ public:
   bool appendText(const Text &, bool unicode = false, bool header = false,
                   const char *newlines = "\n") const;
   bool replaceWithData(const void *, std::size_t) const;
+  // What was written to this file reaches the disk itself, not just its cache.
+  bool flushToDisk() const;
+  // This file takes the other's name in one step (the other stays on failure).
+  bool replaceFileIn(const File &to) const;
   Text loadFileAsString() const;
   bool loadFileAsData(MemoryBlock &) const;
   std::unique_ptr<FileInputStream> createInputStream() const;
@@ -437,7 +448,7 @@ public:
         getFileNameWithoutExtension(), getFileExtension(), brackets);
   }
   static bool isAbsolutePath(const Text &t) {
-    return std::filesystem::u8path(t.toStdString()).is_absolute();
+    return pathFrom(t).is_absolute();
   }
   static File getCurrentWorkingDirectory() {
     return File(std::filesystem::current_path());
@@ -533,15 +544,11 @@ class TemporaryFile {
   File target_, temporary_;
 
 public:
-  explicit TemporaryFile(const File &target)
-      : target_(target),
-        temporary_(target.getParentDirectory().getNonexistentChildFile(
-            ".cydaw-save-" + Text(Time::getMillisecondCounterHiRes()), ".tmp",
-            false)) {}
+  explicit TemporaryFile(const File &target);
   ~TemporaryFile() { (void)temporary_.deleteFile(); }
   const File &getFile() const { return temporary_; }
   bool overwriteTargetFileWithTemporary() const {
-    return temporary_.moveFileTo(target_);
+    return temporary_.flushToDisk() && temporary_.replaceFileIn(target_);
   }
 };
 struct SystemStats {

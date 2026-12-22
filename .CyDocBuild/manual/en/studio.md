@@ -7,7 +7,7 @@ order: 3
 kind: guide
 previous: workspace
 next: midi
-revision: 5dadfcc015d8f81b
+revision: 6c1459e18735f554
 ---
 
 ## Overview {#overview}
@@ -25,7 +25,7 @@ Arrangement builds a song on a shared musical timeline. Audio tracks play record
 ## Add tracks and clips {#clips}
 Use the plus/Track menu or drag files from Browser or the file manager. An audio file dropped on an audio lane becomes a clip at that time. A sound used on a MIDI track becomes a sampler source instead. Double-click an empty MIDI lane to create a note clip; double-click a clip to open Editor.
 
-Drag a clip to move it in time or to a compatible track. Its edges trim it. Split at the playhead, duplicate with Ctrl+D and delete a selection with Delete. Use short fades at audio joins. Reverse reverses time; polarity inversion changes waveform sign and is a separate operation.
+Drag a clip to move it in time or to a compatible track. Its edges trim it. Split at the playhead with S (audio and MIDI clips), copy, cut and paste with Ctrl+C, X and V, duplicate with Ctrl+D and delete a selection with Delete. Ctrl+Z takes Studio actions back in the order they were done, a removed track included. Use short fades at audio joins. Reverse reverses time; polarity inversion changes waveform sign and is a separate operation.
 
 ## Record {#recording}
 

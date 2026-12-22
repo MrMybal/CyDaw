@@ -906,6 +906,7 @@ cydaw::base::Value pluginsToVar(Engine& engine, const std::size_t trackIndex, co
     for (std::size_t pluginIndex = 0; pluginIndex < info.plugins.size(); ++pluginIndex) {
         auto value = makeObject();
         value->setProperty(keys::file, projectAssetPath(info.plugins[pluginIndex].file, projectFile));
+        value->setProperty(keys::name, info.plugins[pluginIndex].name);
         cydaw::base::MemoryBlock pluginState;
         const auto stateResult = refreshPluginState
                                      ? engine.getTrackPluginState(trackIndex, pluginIndex, pluginState)
@@ -962,7 +963,8 @@ void warn(cydaw::base::TextList& warnings, const cydaw::base::Text& line)
 
 cydaw::base::Text missingAudio(const cydaw::base::File& audio)
 {
-    return "Missing audio file: " + (audio == cydaw::base::File {} ? cydaw::base::Text("(no path)") : audio.getFullPathName());
+    return ui::Ls("Fichier audio introuvable : ", "Missing audio file: ")
+           + (audio == cydaw::base::File {} ? ui::Ls("(aucun chemin)", "(no path)") : audio.getFullPathName());
 }
 
 // A stored path: absolute, or relative to the project's folder. A file
@@ -1016,8 +1018,8 @@ void restoreGainPoints(const cydaw::base::Value& points, Add&& add, SetCurve&& s
     }
 }
 
-// False when an event is unreadable or its file is missing: v1 then leaves
-// the clip's events as they are.
+// False when an event is unreadable: the clip's events are then left as they
+// are. An event whose file is missing is kept, silent until it is found.
 bool readEvents(const cydaw::base::Array<cydaw::base::Value>& saved, const cydaw::base::File& fallbackSource, const cydaw::base::File& projectFile,
                 cydaw::base::TextList& warnings, std::vector<Engine::AudioEvent>& events)
 {
@@ -1027,10 +1029,8 @@ bool readEvents(const cydaw::base::Array<cydaw::base::Value>& saved, const cydaw
         if (event == nullptr)
             return false;
         const auto sourceFile = resolveAsset(event->getProperty(keys::source).toString(), projectFile, fallbackSource);
-        if (!sourceFile.existsAsFile()) {
+        if (!sourceFile.existsAsFile())
             warn(warnings, missingAudio(sourceFile));
-            return false;
-        }
         Engine::AudioEvent restored;
         restored.id = idOf(event->getProperty(keys::id));
         restored.name = event->getProperty(keys::name).toString();
@@ -1117,20 +1117,29 @@ cydaw::base::Value readLauncherActions(const cydaw::base::Value& saved)
 void restoreAudioClip(Engine& engine, const std::size_t trackIndex, const cydaw::base::Object& clip,
                       const cydaw::base::File& trackFile, const cydaw::base::File& projectFile, cydaw::base::TextList& warnings)
 {
-    const auto clipSource = resolveAsset(clip.getProperty(keys::source).toString(), projectFile, trackFile);
-    if (!clipSource.existsAsFile()) {
+    // A clip that holds its sounds (or its automation) as events may have no
+    // file of its own; one whose file is missing stays where it is, silent
+    // until the file is found, and is saved again with its path.
+    const auto sourcePath = clip.getProperty(keys::source).toString();
+    const auto container = sourcePath.isEmpty() && clip.hasProperty(keys::source)
+                           && static_cast<bool>(clip.getProperty(keys::eventTimeline));
+    const auto clipSource = container ? cydaw::base::File {} : resolveAsset(sourcePath, projectFile, trackFile);
+    if (!container && !clipSource.existsAsFile())
         warn(warnings, missingAudio(clipSource));
-        return;
-    }
     const auto startSeconds = number(clip, keys::start);
     const auto offsetSeconds = number(clip, keys::offset);
     const auto durationSeconds = number(clip, keys::duration);
     const auto fadeInSeconds = number(clip, keys::fadeIn);
     const auto fadeOutSeconds = number(clip, keys::fadeOut);
-    const auto clipId = engine.addAudioClip(trackIndex, startSeconds, offsetSeconds, durationSeconds,
-                                            clip.getProperty(keys::name).toString(), colourOf(clip), clipSource,
-                                            fadeInSeconds, fadeOutSeconds);
-    if (clipId != 0) {
+    const auto clipName = clip.getProperty(keys::name).toString();
+    const auto clipId = container ? engine.addEmptyAudioClip(trackIndex, startSeconds, durationSeconds, clipName, colourOf(clip))
+                                  : engine.addAudioClip(trackIndex, startSeconds, offsetSeconds, durationSeconds, clipName,
+                                                        colourOf(clip), clipSource, fadeInSeconds, fadeOutSeconds, true);
+    if (clipId == 0) {
+        warn(warnings, ui::Ls("Clip non rechargé : ", "Clip not restored: ") + clipName);
+        return;
+    }
+    if (!container) {
         (void) engine.updateAudioClip(trackIndex, clipId, startSeconds, offsetSeconds, durationSeconds, fadeInSeconds,
                                       fadeOutSeconds, numberOr(clip, keys::sourceDuration, durationSeconds));
         const auto stretchMode = cydaw::base::limit(0, Engine::stretchModeCount - 1, clip.hasProperty(keys::stretchMode)
@@ -1146,7 +1155,7 @@ void restoreAudioClip(Engine& engine, const std::size_t trackIndex, const cydaw:
     }
 
     const auto* savedTakes = clip.getProperty(keys::takes).getArray();
-    if (clipId != 0 && savedTakes != nullptr && !savedTakes->isEmpty()) {
+    if (savedTakes != nullptr && !savedTakes->isEmpty()) {
         std::vector<Engine::AudioTake> takes;
         takes.reserve(static_cast<std::size_t>(savedTakes->size()));
         auto allTakesAvailable = true;
@@ -1157,11 +1166,8 @@ void restoreAudioClip(Engine& engine, const std::size_t trackIndex, const cydaw:
                 break;
             }
             const auto takeFile = resolveAsset(take->getProperty(keys::source).toString(), projectFile);
-            if (!takeFile.existsAsFile()) {
+            if (!takeFile.existsAsFile())
                 warn(warnings, missingAudio(takeFile));
-                allTakesAvailable = false;
-                break;
-            }
             takes.push_back({ take->getProperty(keys::name).toString(), takeFile, 0.0, numberOr(*take, "shift", 0.0) });
         }
         if (allTakesAvailable && !takes.empty()) {
@@ -1173,8 +1179,6 @@ void restoreAudioClip(Engine& engine, const std::size_t trackIndex, const cydaw:
                 warn(warnings, "Audio takes could not be restored: " + replaced.getErrorMessage());
         }
     }
-    if (clipId == 0)
-        return;
     if (const auto pitch = numberOr(clip, "pitch", 0.0); pitch != 0.0)
         (void) engine.setAudioClipPitch(trackIndex, clipId, pitch);
     if (const auto* comp = clip.getProperty("comp").getArray()) {
@@ -1189,9 +1193,8 @@ void restoreAudioClip(Engine& engine, const std::size_t trackIndex, const cydaw:
         std::vector<Engine::SourceVersion> history;
         for (const auto& version : *versions)
             if (const auto* object = version.getDynamicObject()) {
+                // Kept even when its file is gone: `version` counts them all.
                 const auto file = resolveAsset(object->getProperty(keys::source).toString(), projectFile);
-                if (!file.existsAsFile())
-                    continue; // an edit's file gone: that version too
                 history.push_back({ object->getProperty(keys::label).toString(), file, number(*object, keys::offset),
                                     number(*object, keys::duration), number(*object, keys::sourceDuration),
                                     numberOr(*object, "sourceLength", 0.0) });
@@ -1230,30 +1233,58 @@ void restoreAudioClip(Engine& engine, const std::size_t trackIndex, const cydaw:
         (void) engine.setAudioClipLanes(trackIndex, clipId, std::move(lanes));
 }
 
-void restorePlugin(Engine& engine, const std::size_t trackIndex, const cydaw::base::Text& path,
+// Why a project's plug-in is not started, none when it may be.
+struct PluginRefusal {
+    app::IsolatedPluginHost::Offline reason {};
+    cydaw::base::Text message;
+};
+PluginRefusal refusalOf(const Studio& studio, const cydaw::base::File& file)
+{
+    using Offline = app::IsolatedPluginHost::Offline;
+    // Where it may load from comes first: a refused server is not asked.
+    if (!studio.pluginAllowed(file))
+        return { Offline::notAllowed, ui::Ls("Ce plug-in n'est pas dans vos dossiers de plug-ins : il attend votre accord.",
+                                             "This plug-in is outside your plug-in folders: it waits for your approval.") };
+    // A plugin may be a bundle, a folder.
+    if (!file.exists())
+        return { Offline::missing, ui::Ls("Plug-in introuvable.", "Plug-in not found.") };
+    return {};
+}
+
+void restorePlugin(Studio& studio, const std::size_t trackIndex, const cydaw::base::Text& path, const cydaw::base::Text& savedName,
                    const cydaw::base::Text& stateBase64, const cydaw::base::Value& automationLanes, const cydaw::base::File& projectFile,
                    cydaw::base::TextList& warnings)
 {
     if (path.isEmpty())
         return;
-    // A plugin may be a bundle, a folder.
+    using Offline = app::IsolatedPluginHost::Offline;
+    auto& engine = studio.engine();
     const auto pluginFile = resolveAsset(path, projectFile);
-    if (!pluginFile.exists()) {
-        warn(warnings, "Missing plugin: " + pluginFile.getFullPathName());
-        return;
-    }
+    const auto name = savedName.isNotEmpty() ? savedName : pluginFile.getFileNameWithoutExtension();
+    cydaw::base::MemoryBlock pluginState;
+    if (stateBase64.isNotEmpty() && !cydaw::base::decodeLegacyStateBytes(stateBase64, pluginState))
+        warn(warnings, ui::Ls("Réglages illisibles : ", "Unreadable settings: ") + name);
     std::size_t pluginIndex {};
-    if (const auto inserted = engine.setTrackPlugin(trackIndex, pluginFile, &pluginIndex); inserted.failed()) {
-        warn(warnings, "Plugin could not be loaded (" + pluginFile.getFileName() + "): " + inserted.getErrorMessage());
-        return;
+    auto refusal = refusalOf(studio, pluginFile);
+    if (refusal.reason == Offline::none) {
+        if (const auto inserted = engine.setTrackPlugin(trackIndex, pluginFile, &pluginIndex); inserted.failed())
+            refusal = { Offline::failed, inserted.getErrorMessage() };
+        else if (!pluginState.isEmpty())
+            if (const auto restored = engine.setTrackPluginState(trackIndex, pluginIndex, pluginState); restored.failed()) {
+                // Playing on with other settings, it would be saved with them.
+                engine.clearTrackPlugin(trackIndex, pluginIndex);
+                refusal = { Offline::stateRefused, restored.getErrorMessage() };
+            }
     }
-    if (stateBase64.isNotEmpty()) {
-        cydaw::base::MemoryBlock pluginState;
-        if (cydaw::base::decodeLegacyStateBytes(stateBase64, pluginState))
-            if (const auto restored = engine.setTrackPluginState(trackIndex, pluginIndex, pluginState);
-                restored.failed())
-                warn(warnings, "Plugin state could not be restored (" + pluginFile.getFileName()
-                                   + "): " + restored.getErrorMessage());
+    if (refusal.reason != Offline::none) {
+        warn(warnings, ui::Ls("Plug-in non chargé, gardé à sa place : ", "Plug-in not loaded, kept in its place: ") + name + " ("
+                           + refusal.message + ")");
+        if (const auto kept = engine.addOfflineTrackPlugin(trackIndex, pluginFile, name, pluginState, refusal.reason, refusal.message,
+                                                           &pluginIndex);
+            kept.failed()) {
+            warn(warnings, name + " : " + kept.getErrorMessage());
+            return;
+        }
     }
     const auto* lanes = automationLanes.getArray();
     if (lanes == nullptr)
@@ -1289,15 +1320,18 @@ void restoreLauncherClip(Engine& engine, const std::size_t trackIndex, const cyd
     const auto* savedEvents = clip.getProperty(keys::events).getArray();
     const auto usesTimeline = static_cast<bool>(clip.getProperty(keys::eventTimeline)) || savedEvents != nullptr;
     auto created = false;
-    if (usesTimeline)
+    if (usesTimeline) {
         created = engine.createEmptyLauncherClip(trackIndex, sceneIndex, clipName, durationSeconds, clipColour);
-    else if (clipSource.existsAsFile())
+    } else {
+        if (!clipSource.existsAsFile())
+            warn(warnings, missingAudio(clipSource));
         created = engine.setLauncherClip(trackIndex, sceneIndex, clipName, number(clip, keys::offset), durationSeconds,
-                                         looping, clipColour, clipSource);
-    else
-        warn(warnings, missingAudio(clipSource));
-    if (!created)
+                                         looping, clipColour, clipSource, true);
+    }
+    if (!created) {
+        warn(warnings, ui::Ls("Clip du lanceur non rechargé : ", "Launcher clip not restored: ") + clipName);
         return;
+    }
 
     const auto playStart = numberOr(clip, keys::playStart, 0.0);
     const auto playEnd = numberOr(clip, keys::playEnd, durationSeconds);
@@ -1390,8 +1424,8 @@ std::optional<std::size_t> restoreAudioTrack(Studio& studio, const SavedAudioTra
 {
     auto& engine = studio.engine();
     const auto audioFile = resolveAsset(saved.audioPath, projectFile);
-    // v1 dropped a track whose file was missing; it is kept, empty, so its
-    // mixer, plugins, graph and index survive.
+    // A track whose file is missing is kept, with its mixer, plugins, graph
+    // and index; its clips name their files themselves.
     auto useFile = saved.audioPath.isNotEmpty();
     if (useFile && !audioFile.existsAsFile()) {
         warn(warnings, missingAudio(audioFile));
@@ -1401,6 +1435,7 @@ std::optional<std::size_t> restoreAudioTrack(Studio& studio, const SavedAudioTra
     auto created = useFile ? engine.addAudioTrack(audioFile, &trackIndex) : engine.addEmptyAudioTrack(&trackIndex);
     if (created.failed() && useFile) {
         warn(warnings, "Audio file could not be opened (" + audioFile.getFullPathName() + "): " + created.getErrorMessage());
+        useFile = false;
         created = engine.addEmptyAudioTrack(&trackIndex);
     }
     if (created.failed()) {
@@ -1443,6 +1478,10 @@ std::optional<std::size_t> restoreAudioTrack(Studio& studio, const SavedAudioTra
         for (const auto& clipValue : *clips)
             if (const auto* clip = clipValue.getDynamicObject())
                 restoreAudioClip(engine, trackIndex, *clip, audioFile, projectFile, warnings);
+    } else if (!useFile && saved.audioPath.isNotEmpty()) {
+        // The same, its file missing: the clip stays where it was.
+        (void) engine.addAudioClip(trackIndex, saved.clipStart, saved.sourceOffset, saved.clipDuration > 0.0 ? saved.clipDuration : 10.0,
+                                   audioFile.getFileNameWithoutExtension(), 0xff53d0c2, audioFile, 0.0, 0.0, true);
     } else {
         // The single clip of projects older than multi-clip tracks.
         const auto info = engine.trackInfo(trackIndex);
@@ -1457,11 +1496,11 @@ std::optional<std::size_t> restoreAudioTrack(Studio& studio, const SavedAudioTra
     if (const auto* plugins = saved.plugins.getArray(); plugins != nullptr && !plugins->isEmpty()) {
         for (const auto& pluginValue : *plugins)
             if (const auto* plugin = pluginValue.getDynamicObject())
-                restorePlugin(engine, trackIndex, plugin->getProperty(keys::file).toString(),
+                restorePlugin(studio, trackIndex, plugin->getProperty(keys::file).toString(), plugin->getProperty(keys::name).toString(),
                               plugin->getProperty(keys::state).toString(), plugin->getProperty(keys::automation),
                               projectFile, warnings);
     } else {
-        restorePlugin(engine, trackIndex, saved.legacyPluginPath, saved.legacyPluginState, {}, projectFile, warnings);
+        restorePlugin(studio, trackIndex, saved.legacyPluginPath, {}, saved.legacyPluginState, {}, projectFile, warnings);
     }
     if (auto points = readGainPoints(saved.automation); !points.empty())
         engine.replaceAutomationPoints(trackIndex, std::move(points));
@@ -1478,8 +1517,8 @@ std::optional<std::size_t> restoreAudioTrack(Studio& studio, const SavedAudioTra
         state.modulationSlot.reset(); // made again from it when needed
     }
     state.modulationAssignments = readAssignments(saved.modulationAssignments);
-    // Each loaded plug-in's pinned knobs (a plug-in that did not load is
-    // skipped: the next saved one is matched by its file).
+    // Each plug-in's pinned knobs (one the chain had no room for is skipped:
+    // the next saved one is matched by its file).
     state.pluginPins.clear();
     if (const auto* plugins = saved.plugins.getArray()) {
         const auto loaded = engine.trackPlugins(trackIndex);
@@ -1631,11 +1670,11 @@ void restoreMidiClip(Engine& engine, const std::uint64_t trackId, const cydaw::b
 // Returns the armed track's id, 0 when none is.
 // One MIDI track of the file; its id when it is armed, else 0.
 std::uint64_t restoreMidiTrack(Studio& studio, const cydaw::base::Object& saved,
-                              const cydaw::base::File& projectFile, cydaw::base::TextList& warnings)
+                              const cydaw::base::File& projectFile, cydaw::base::TextList& warnings, const std::uint64_t wantedId = 0)
 {
     auto& engine = studio.engine();
     const auto trackName = saved.getProperty(keys::name).toString();
-    const auto trackId = engine.addMidiTrack(trackName);
+    const auto trackId = engine.addMidiTrack(trackName, wantedId);
     if (trackId == 0) {
         warn(warnings, "MIDI track \"" + trackName + "\" could not be created");
         return 0;
@@ -1667,12 +1706,25 @@ std::uint64_t restoreMidiTrack(Studio& studio, const cydaw::base::Object& saved,
     const auto graph = saved.getProperty(keys::nodeGraph);
     auto& state = studio.adoptMidiTrack(trackId, graph.getDynamicObject() != nullptr ? graph : cydaw::base::Value());
     if (const auto* external = saved.getProperty("externalInstrument").getDynamicObject()) {
-        const auto path = external->getProperty(keys::file).toString();
-        const auto file = resolveAsset(path, projectFile);
+        using Offline = app::IsolatedPluginHost::Offline;
+        const auto file = resolveAsset(external->getProperty(keys::file).toString(), projectFile);
+        const auto savedName = external->getProperty(keys::name).toString();
+        const auto name = savedName.isNotEmpty() ? savedName : file.getFileNameWithoutExtension();
         cydaw::base::MemoryBlock pluginState;
-        (void) cydaw::base::decodeLegacyStateBytes(external->getProperty(keys::state).toString(), pluginState);
-        if (const auto result = engine.setMidiTrackPlugin(trackId, file, &pluginState); result.failed())
-            warn(warnings, trackName + " — " + path + ": " + result.getErrorMessage());
+        if (const auto stored = external->getProperty(keys::state).toString();
+            stored.isNotEmpty() && !cydaw::base::decodeLegacyStateBytes(stored, pluginState))
+            warn(warnings, ui::Ls("Réglages illisibles : ", "Unreadable settings: ") + name);
+        auto refusal = refusalOf(studio, file);
+        if (refusal.reason == Offline::none)
+            if (const auto result = engine.setMidiTrackPlugin(trackId, file, &pluginState); result.failed())
+                refusal = { Offline::failed, result.getErrorMessage() };
+        if (refusal.reason != Offline::none) {
+            warn(warnings, trackName + " : " + ui::Ls("instrument non chargé, gardé à sa place : ", "instrument not loaded, kept in its place: ")
+                               + name + " (" + refusal.message + ")");
+            if (const auto kept = engine.setMidiTrackPluginOffline(trackId, file, name, pluginState, refusal.reason, refusal.message);
+                kept.failed())
+                warn(warnings, name + " : " + kept.getErrorMessage());
+        }
     }
     // CyDAW 2's own keys; CyDAW 1 ignores them.
     if (const auto savedColour = colourOf(saved); savedColour != 0)
@@ -1743,6 +1795,167 @@ void restoreInterfaceState(Studio& studio, const cydaw::base::Object& root)
 
 // ---- Saving ----------------------------------------------------------------------------------
 
+namespace {
+
+// One audio track, with its graph as serialised (the factory one when it has none).
+cydaw::base::Value audioTrackToVar(Studio& studio, const std::size_t index, const cydaw::base::Value& graph,
+                                   const bool refreshPluginState, const cydaw::base::File& projectFile)
+{
+    auto& engine = studio.engine();
+    auto& audioStates = studio.audioStates();
+    const auto info = engine.trackInfo(index);
+    const auto* state = index < audioStates.size() ? &audioStates[index] : nullptr;
+    auto track = makeObject();
+    track->setProperty(keys::audioFile, projectAssetPath(info.file, projectFile));
+    track->setProperty(keys::name, state != nullptr && state->name.isNotEmpty()
+                                       ? state->name
+                                       : "Audio " + cydaw::base::Text(static_cast<int>(index + 1)));
+    track->setProperty(keys::colour, static_cast<std::int64_t>(
+                                         state != nullptr ? state->colour
+                                                          : studio.trackColour(TrackRef { false, index, 0 })));
+    track->setProperty(keys::audioChannels, state != nullptr ? state->audioChannels : 2);
+    track->setProperty(keys::gainDb, info.gainDb);
+    track->setProperty(keys::pan, info.pan);
+    track->setProperty(keys::mute, info.muted);
+    track->setProperty(keys::solo, info.solo);
+    track->setProperty(keys::armed, info.armed);
+    track->setProperty(keys::inputBusId, static_cast<std::int64_t>(info.inputBusId));
+    if (const auto bus = engine.virtualBus(info.inputBusId))
+        track->setProperty("inputBusName", bus->name);
+    if (!engine.trackMixState(index).inputAfterEffects)
+        track->setProperty("inputAfterEffects", false);
+    if (state != nullptr && state->bus)
+        track->setProperty("bus", true);
+    track->setProperty("outputs", outputsToVar(studio, TrackRef { false, index, 0 }));
+    if (state != nullptr && state->launcherStopOff.any())
+        track->setProperty("launcherStopOff", stopsOffToVar(studio, TrackRef { false, index, 0 }));
+    track->setProperty(keys::laneHeight, state != nullptr ? state->laneHeight : 88);
+    track->setProperty(keys::automationVisible, state != nullptr && state->automationVisible);
+    track->setProperty(keys::clipStart, info.clipStartSeconds);
+    track->setProperty(keys::sourceOffset, info.sourceOffsetSeconds);
+    track->setProperty(keys::clipDuration, info.clipDurationSeconds);
+    cydaw::base::Array<cydaw::base::Value> audioClips;
+    for (const auto& clip : info.clips)
+        audioClips.add(audioClipToVar(clip, projectFile));
+    track->setProperty(keys::audioClips, audioClips);
+    track->setProperty(keys::driveDb, info.driveDb);
+    track->setProperty(keys::filterCutoffHz, info.filterCutoffHz);
+    // Inline classes only; the library is written once, at the top level.
+    track->setProperty(keys::nodeGraph,
+                       Studio::withoutSharedModules(graph.getDynamicObject() != nullptr
+                                                        ? graph
+                                                        : studio.factoryAudioGraph()));
+    const auto hasModulationGraph = state != nullptr && state->modulationGraph.getDynamicObject() != nullptr;
+    track->setProperty(keys::modulationGraph,
+                       Studio::withoutSharedModules(hasModulationGraph ? state->modulationGraph
+                                                                       : studio.factoryModulationGraph()));
+    track->setProperty(keys::modulationAssignments,
+                       state != nullptr && state->modulationAssignments.isArray()
+                           ? state->modulationAssignments
+                           : cydaw::base::Value(cydaw::base::Array<cydaw::base::Value>()));
+    {
+        auto plugins = pluginsToVar(engine, index, info, refreshPluginState, projectFile);
+        // The knobs pinned on each plug-in's card.
+        if (auto* list = plugins.getArray(); list != nullptr && state != nullptr)
+            for (int at = 0; at < list->size() && at < static_cast<int>(state->pluginPins.size()); ++at)
+                if (const auto& pins = state->pluginPins[static_cast<std::size_t>(at)])
+                    if (auto* plugin = (*list)[at].getDynamicObject()) {
+                        cydaw::base::Array<cydaw::base::Value> pinned;
+                        for (const auto pin : *pins)
+                            pinned.add(static_cast<int>(pin));
+                        plugin->setProperty("pinned", pinned);
+                    }
+        track->setProperty(keys::plugins, plugins);
+    }
+    track->setProperty(keys::gainAutomation, automationPointsToVar(engine.automationPoints(index)));
+    if (state != nullptr) {
+        track->setProperty(keys::parameterAutomation, parameterLanesToVar(state->parameterLanes));
+        track->setProperty(keys::shownAutomation, state->parameterLanes.shown);
+    }
+    cydaw::base::Array<cydaw::base::Value> launcherClips;
+    for (const auto& clip : engine.launcherClips(index))
+        launcherClips.add(launcherClipToVar(clip, projectFile));
+    track->setProperty(keys::launcherClips, launcherClips);
+    return cydaw::base::Value(track.get());
+}
+
+cydaw::base::Value midiTrackToVar(Studio& studio, const Engine::MidiTrackInfo& info, const cydaw::base::Value& graph,
+                                  const bool refreshPluginState, const cydaw::base::File& projectFile)
+{
+    auto& engine = studio.engine();
+    const auto found = studio.midiStates().find(info.id);
+    const auto* state = found != studio.midiStates().end() ? &found->second : nullptr;
+    auto track = makeObject();
+    track->setProperty("outputs", outputsToVar(studio, TrackRef { true, 0, info.id }));
+    if (state != nullptr && state->launcherStopOff.any())
+        track->setProperty("launcherStopOff", stopsOffToVar(studio, TrackRef { true, 0, info.id }));
+    track->setProperty(keys::name, info.name);
+    track->setProperty(keys::gainDb, info.gainDb);
+    track->setProperty(keys::pan, info.pan);
+    track->setProperty(keys::mute, info.muted);
+    track->setProperty(keys::solo, info.solo);
+    track->setProperty(keys::armed, info.armed);
+    // What it hears, where its notes also go.
+    if (auto* plugin = engine.midiTrackPlugin(info.id)) {
+        auto instrument = makeObject();
+        instrument->setProperty(keys::file, projectAssetPath(plugin->pluginFile(), projectFile));
+        instrument->setProperty(keys::name, plugin->pluginName());
+        cydaw::base::MemoryBlock stateBytes;
+        const auto read = refreshPluginState ? plugin->getState(stateBytes) : plugin->getCachedState(stateBytes);
+        if (read.wasOk())
+            instrument->setProperty(keys::state, stateBytes.toBase64Encoding());
+        track->setProperty("externalInstrument", cydaw::base::Value(instrument.get()));
+    }
+    {
+        cydaw::base::Array<cydaw::base::Value> inputs;
+        for (const auto& input : engine.midiTrackInputs(info.id))
+            inputs.add(input);
+        track->setProperty("midiInputs", inputs);
+        if (const auto output = engine.midiTrackOutput(info.id); output.isNotEmpty())
+            track->setProperty("midiOutput", output);
+    }
+    // CyDAW 2's own keys; CyDAW 1 ignores them.
+    track->setProperty(keys::colour, static_cast<std::int64_t>(
+                                         state != nullptr ? state->colour
+                                                          : studio.trackColour(TrackRef { true, 0, info.id })));
+    track->setProperty(keys::laneHeight, state != nullptr ? state->laneHeight : 88);
+    track->setProperty(keys::automationVisible, state != nullptr && state->automationVisible);
+    track->setProperty(keys::nodeGraph,
+                       Studio::withoutSharedModules(graph));
+    track->setProperty(keys::gainAutomation, automationPointsToVar(engine.midiAutomationPoints(info.id)));
+    if (studio.rackPadCount(TrackRef { true, 0, info.id }) > 0) {
+        track->setProperty("rackPads", studio.rackPadsState(TrackRef { true, 0, info.id }));
+        // The container they were made for (a drum machine, layers).
+        track->setProperty("padsKind", studio.padsKindName(TrackRef { true, 0, info.id }));
+    }
+    if (state != nullptr) {
+        track->setProperty(keys::parameterAutomation, parameterLanesToVar(state->parameterLanes));
+        track->setProperty(keys::shownAutomation, state->parameterLanes.shown);
+    }
+    cydaw::base::Array<cydaw::base::Value> clips;
+    for (const auto& clipInfo : info.clips) {
+        auto clip = makeObject();
+        clip->setProperty(keys::name, clipInfo.name);
+        clip->setProperty(keys::startBeats, clipInfo.startBeats);
+        clip->setProperty(keys::lengthBeats, clipInfo.lengthBeats);
+        clip->setProperty(keys::loop, clipInfo.looping);
+        clip->setProperty(keys::playStartBeats, clipInfo.playStartBeats);
+        clip->setProperty(keys::playEndBeats, clipInfo.playEndBeats);
+        clip->setProperty(keys::loopStartBeats, clipInfo.loopStartBeats);
+        clip->setProperty(keys::loopEndBeats, clipInfo.loopEndBeats);
+        clip->setProperty(keys::colour, static_cast<std::int64_t>(clipInfo.colour));
+        if (clipInfo.launcherScene >= 0)
+            clip->setProperty(keys::launcherScene, clipInfo.launcherScene);
+        clip->setProperty(keys::notes, midiNotesToVar(clipInfo.notes));
+        clip->setProperty(keys::gainAutomation, automationPointsToVar(clipInfo.automation));
+        clips.add(cydaw::base::Value(clip.get()));
+    }
+    track->setProperty(keys::clips, clips);
+    return cydaw::base::Value(track.get());
+}
+
+} // namespace
+
 cydaw::base::Value buildDocument(Studio& studio, const cydaw::base::File& projectFile, const bool refreshPluginState)
 {
     auto& engine = studio.engine();
@@ -1790,156 +2003,14 @@ cydaw::base::Value buildDocument(Studio& studio, const cydaw::base::File& projec
     document->setProperty(keys::virtualBuses, busesToVar(studio, busGraphs, false));
 
     cydaw::base::Array<cydaw::base::Value> tracks;
-    auto& audioStates = studio.audioStates();
-    for (std::size_t index = 0; index < engine.trackCount(); ++index) {
-        const auto info = engine.trackInfo(index);
-        const auto* state = index < audioStates.size() ? &audioStates[index] : nullptr;
-        auto track = makeObject();
-        track->setProperty(keys::audioFile, projectAssetPath(info.file, projectFile));
-        track->setProperty(keys::name, state != nullptr && state->name.isNotEmpty()
-                                           ? state->name
-                                           : "Audio " + cydaw::base::Text(static_cast<int>(index + 1)));
-        track->setProperty(keys::colour, static_cast<std::int64_t>(
-                                             state != nullptr ? state->colour
-                                                              : studio.trackColour(TrackRef { false, index, 0 })));
-        track->setProperty(keys::audioChannels, state != nullptr ? state->audioChannels : 2);
-        track->setProperty(keys::gainDb, info.gainDb);
-        track->setProperty(keys::pan, info.pan);
-        track->setProperty(keys::mute, info.muted);
-        track->setProperty(keys::solo, info.solo);
-        track->setProperty(keys::armed, info.armed);
-        track->setProperty(keys::inputBusId, static_cast<std::int64_t>(info.inputBusId));
-        if (const auto bus = engine.virtualBus(info.inputBusId))
-            track->setProperty("inputBusName", bus->name);
-        if (!engine.trackMixState(index).inputAfterEffects)
-            track->setProperty("inputAfterEffects", false);
-        if (state != nullptr && state->bus)
-            track->setProperty("bus", true);
-        track->setProperty("outputs", outputsToVar(studio, TrackRef { false, index, 0 }));
-        if (state != nullptr && state->launcherStopOff.any())
-            track->setProperty("launcherStopOff", stopsOffToVar(studio, TrackRef { false, index, 0 }));
-        track->setProperty(keys::laneHeight, state != nullptr ? state->laneHeight : 88);
-        track->setProperty(keys::automationVisible, state != nullptr && state->automationVisible);
-        track->setProperty(keys::clipStart, info.clipStartSeconds);
-        track->setProperty(keys::sourceOffset, info.sourceOffsetSeconds);
-        track->setProperty(keys::clipDuration, info.clipDurationSeconds);
-        cydaw::base::Array<cydaw::base::Value> audioClips;
-        for (const auto& clip : info.clips)
-            audioClips.add(audioClipToVar(clip, projectFile));
-        track->setProperty(keys::audioClips, audioClips);
-        track->setProperty(keys::driveDb, info.driveDb);
-        track->setProperty(keys::filterCutoffHz, info.filterCutoffHz);
-        // Inline classes only; the library is written once, at the top level.
-        track->setProperty(keys::nodeGraph,
-                           Studio::withoutSharedModules(trackGraphs[index].getDynamicObject() != nullptr
-                                                            ? trackGraphs[index]
-                                                            : studio.factoryAudioGraph()));
-        const auto hasModulationGraph = state != nullptr && state->modulationGraph.getDynamicObject() != nullptr;
-        track->setProperty(keys::modulationGraph,
-                           Studio::withoutSharedModules(hasModulationGraph ? state->modulationGraph
-                                                                           : studio.factoryModulationGraph()));
-        track->setProperty(keys::modulationAssignments,
-                           state != nullptr && state->modulationAssignments.isArray()
-                               ? state->modulationAssignments
-                               : cydaw::base::Value(cydaw::base::Array<cydaw::base::Value>()));
-        {
-            auto plugins = pluginsToVar(engine, index, info, refreshPluginState, projectFile);
-            // The knobs pinned on each plug-in's card.
-            if (auto* list = plugins.getArray(); list != nullptr && state != nullptr)
-                for (int at = 0; at < list->size() && at < static_cast<int>(state->pluginPins.size()); ++at)
-                    if (const auto& pins = state->pluginPins[static_cast<std::size_t>(at)])
-                        if (auto* plugin = (*list)[at].getDynamicObject()) {
-                            cydaw::base::Array<cydaw::base::Value> pinned;
-                            for (const auto pin : *pins)
-                                pinned.add(static_cast<int>(pin));
-                            plugin->setProperty("pinned", pinned);
-                        }
-            track->setProperty(keys::plugins, plugins);
-        }
-        track->setProperty(keys::gainAutomation, automationPointsToVar(engine.automationPoints(index)));
-        if (state != nullptr) {
-            track->setProperty(keys::parameterAutomation, parameterLanesToVar(state->parameterLanes));
-            track->setProperty(keys::shownAutomation, state->parameterLanes.shown);
-        }
-        cydaw::base::Array<cydaw::base::Value> launcherClips;
-        for (const auto& clip : engine.launcherClips(index))
-            launcherClips.add(launcherClipToVar(clip, projectFile));
-        track->setProperty(keys::launcherClips, launcherClips);
-        tracks.add(cydaw::base::Value(track.get()));
-    }
+    for (std::size_t index = 0; index < engine.trackCount(); ++index)
+        tracks.add(audioTrackToVar(studio, index, trackGraphs[index], refreshPluginState, projectFile));
     document->setProperty(keys::tracks, tracks);
 
     cydaw::base::Array<cydaw::base::Value> midiTracks;
-    for (const auto& info : engine.midiTracks()) {
-        const auto found = studio.midiStates().find(info.id);
-        const auto* state = found != studio.midiStates().end() ? &found->second : nullptr;
-        auto track = makeObject();
-        track->setProperty("outputs", outputsToVar(studio, TrackRef { true, 0, info.id }));
-        if (state != nullptr && state->launcherStopOff.any())
-            track->setProperty("launcherStopOff", stopsOffToVar(studio, TrackRef { true, 0, info.id }));
-        track->setProperty(keys::name, info.name);
-        track->setProperty(keys::gainDb, info.gainDb);
-        track->setProperty(keys::pan, info.pan);
-        track->setProperty(keys::mute, info.muted);
-        track->setProperty(keys::solo, info.solo);
-        track->setProperty(keys::armed, info.armed);
-        // What it hears, where its notes also go.
-        if (auto* plugin = engine.midiTrackPlugin(info.id)) {
-            auto instrument = makeObject();
-            instrument->setProperty(keys::file, projectAssetPath(plugin->pluginFile(), projectFile));
-            cydaw::base::MemoryBlock stateBytes;
-            const auto read = refreshPluginState ? plugin->getState(stateBytes) : plugin->getCachedState(stateBytes);
-            if (read.wasOk())
-                instrument->setProperty(keys::state, stateBytes.toBase64Encoding());
-            track->setProperty("externalInstrument", cydaw::base::Value(instrument.get()));
-        }
-        {
-            cydaw::base::Array<cydaw::base::Value> inputs;
-            for (const auto& input : engine.midiTrackInputs(info.id))
-                inputs.add(input);
-            track->setProperty("midiInputs", inputs);
-            if (const auto output = engine.midiTrackOutput(info.id); output.isNotEmpty())
-                track->setProperty("midiOutput", output);
-        }
-        // CyDAW 2's own keys; CyDAW 1 ignores them.
-        track->setProperty(keys::colour, static_cast<std::int64_t>(
-                                             state != nullptr ? state->colour
-                                                              : studio.trackColour(TrackRef { true, 0, info.id })));
-        track->setProperty(keys::laneHeight, state != nullptr ? state->laneHeight : 88);
-        track->setProperty(keys::automationVisible, state != nullptr && state->automationVisible);
-        track->setProperty(keys::nodeGraph,
-                           Studio::withoutSharedModules(graphOr(midiGraphs, info.id, studio.factoryMidiGraph())));
-        track->setProperty(keys::gainAutomation, automationPointsToVar(engine.midiAutomationPoints(info.id)));
-        if (studio.rackPadCount(TrackRef { true, 0, info.id }) > 0) {
-            track->setProperty("rackPads", studio.rackPadsState(TrackRef { true, 0, info.id }));
-            // The container they were made for (a drum machine, layers).
-            track->setProperty("padsKind", studio.padsKindName(TrackRef { true, 0, info.id }));
-        }
-        if (state != nullptr) {
-            track->setProperty(keys::parameterAutomation, parameterLanesToVar(state->parameterLanes));
-            track->setProperty(keys::shownAutomation, state->parameterLanes.shown);
-        }
-        cydaw::base::Array<cydaw::base::Value> clips;
-        for (const auto& clipInfo : info.clips) {
-            auto clip = makeObject();
-            clip->setProperty(keys::name, clipInfo.name);
-            clip->setProperty(keys::startBeats, clipInfo.startBeats);
-            clip->setProperty(keys::lengthBeats, clipInfo.lengthBeats);
-            clip->setProperty(keys::loop, clipInfo.looping);
-            clip->setProperty(keys::playStartBeats, clipInfo.playStartBeats);
-            clip->setProperty(keys::playEndBeats, clipInfo.playEndBeats);
-            clip->setProperty(keys::loopStartBeats, clipInfo.loopStartBeats);
-            clip->setProperty(keys::loopEndBeats, clipInfo.loopEndBeats);
-            clip->setProperty(keys::colour, static_cast<std::int64_t>(clipInfo.colour));
-            if (clipInfo.launcherScene >= 0)
-                clip->setProperty(keys::launcherScene, clipInfo.launcherScene);
-            clip->setProperty(keys::notes, midiNotesToVar(clipInfo.notes));
-            clip->setProperty(keys::gainAutomation, automationPointsToVar(clipInfo.automation));
-            clips.add(cydaw::base::Value(clip.get()));
-        }
-        track->setProperty(keys::clips, clips);
-        midiTracks.add(cydaw::base::Value(track.get()));
-    }
+    for (const auto& info : engine.midiTracks())
+        midiTracks.add(midiTrackToVar(studio, info, graphOr(midiGraphs, info.id, studio.factoryMidiGraph()), refreshPluginState,
+                                      projectFile));
     document->setProperty(keys::midiTracks, midiTracks);
     {
         // The order shown: each track by its kind and its place among them.
@@ -2109,14 +2180,14 @@ cydaw::base::Value buildDocument(Studio& studio, const cydaw::base::File& projec
 
 namespace {
 
-// One audio track of the file, with its input.
-void restoreAudioEntry(Studio& studio, const cydaw::base::Object& track, const cydaw::base::Value& legacyNodeGraph,
+// One audio track of the file, with its input; where it is, if it was made.
+std::optional<std::size_t> restoreAudioEntry(Studio& studio, const cydaw::base::Object& track, const cydaw::base::Value& legacyNodeGraph,
                        const BusIds& busIds, const cydaw::base::File& projectFile, cydaw::base::TextList& warnings)
 {
     auto& engine = studio.engine();
     const auto index = restoreAudioTrack(studio, readSavedTrack(track), legacyNodeGraph, projectFile, warnings);
     if (!index.has_value())
-        return;
+        return std::nullopt;
     if (track.hasProperty(keys::inputBusId)) {
         const auto saved = static_cast<std::uint64_t>(
             std::max<std::int64_t>(0, static_cast<std::int64_t>(track.getProperty(keys::inputBusId))));
@@ -2135,6 +2206,7 @@ void restoreAudioEntry(Studio& studio, const cydaw::base::Object& track, const c
     state.laneHeight = track.hasProperty(keys::laneHeight)
                            ? cydaw::base::limit(40, 420, static_cast<int>(track.getProperty(keys::laneHeight)))
                            : state.automationVisible ? 172 : 88;
+    return index;
 }
 
 cydaw::base::Text nameOf(const cydaw::base::Value& track)
@@ -2329,7 +2401,7 @@ bool DocumentLoad::next()
         if (s.audioTracks != nullptr) {
             if (s.index < static_cast<std::size_t>(s.audioTracks->size())) {
                 if (const auto* track = s.audioTracks->getReference(static_cast<int>(s.index)).getDynamicObject())
-                    restoreAudioEntry(studio, *track, s.legacyNodeGraph, s.busIds, s.projectFile, s.warnings);
+                    (void) restoreAudioEntry(studio, *track, s.legacyNodeGraph, s.busIds, s.projectFile, s.warnings);
                 ++s.index;
             }
             if (s.index < static_cast<std::size_t>(s.audioTracks->size()))
@@ -2423,6 +2495,46 @@ bool DocumentLoad::next()
         break;
     }
     return false;
+}
+
+cydaw::base::Value trackToVar(Studio& studio, const TrackRef& track)
+{
+    auto& engine = studio.engine();
+    const auto* slot = studio.graphFor(track);
+    const auto graph = slot != nullptr ? slot->serialise() : cydaw::base::Value();
+    // A class edited in it alone joins the library, as when saving.
+    Studio::mergeModules(studio.sharedNodeModules(), editedModules(graph, modulesByKey(studio.sharedNodeModules())));
+    if (!track.midi)
+        return audioTrackToVar(studio, track.audioIndex, graph, true, {});
+    for (const auto& info : engine.midiTracks())
+        if (info.id == track.midiId)
+            return midiTrackToVar(studio, info, graph.getDynamicObject() != nullptr ? graph : studio.factoryMidiGraph(), true, {});
+    return {};
+}
+
+std::optional<TrackRef> trackFromVar(Studio& studio, const cydaw::base::Value& track, const std::uint64_t midiId,
+                                     cydaw::base::TextList& warnings)
+{
+    const auto* saved = track.getDynamicObject();
+    if (saved == nullptr)
+        return std::nullopt;
+    auto& engine = studio.engine();
+    std::optional<TrackRef> restored;
+    engine.beginArrangementBatch();
+    if (midiId != 0) {
+        (void) restoreMidiTrack(studio, *saved, {}, warnings, midiId);
+        if (engine.midiClipsView(midiId) != nullptr)
+            restored = TrackRef { true, 0, midiId };
+    } else if (const auto index = restoreAudioEntry(studio, *saved, {}, {}, {}, warnings)) {
+        restored = TrackRef { false, *index, 0 };
+    }
+    if (const auto rebuilt = engine.endArrangementBatch(); rebuilt.failed())
+        warn(warnings, rebuilt.getErrorMessage());
+    if (restored)
+        if (const auto* off = saved->getProperty("launcherStopOff").getArray())
+            for (const auto& scene : *off)
+                studio.setSlotStops(*restored, static_cast<int>(scene), false);
+    return restored;
 }
 
 cydaw::base::Result applyDocument(Studio& studio, const cydaw::base::Value& document, const cydaw::base::File& projectFile,

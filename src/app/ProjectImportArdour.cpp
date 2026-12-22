@@ -192,6 +192,9 @@ private:
         const auto name = source.getStringAttribute("name");
         const auto origin = source.getStringAttribute("origin");
         const auto session = out_.name.isNotEmpty() ? out_.name : file_.getFileNameWithoutExtension();
+        // Neither the name nor the origin leads to a server the session names.
+        if (serverRefused(folder_, name) || serverRefused(folder_, origin))
+            return resolveProjectAudioFile(folder_, fileNameOf(name));
         for (const auto& candidate : { folder_.getChildFile("interchange").getChildFile(session).getChildFile(kind).getChildFile(name),
                                        cydaw::base::File::isAbsolutePath(name) ? cydaw::base::File(name) : cydaw::base::File(),
                                        cydaw::base::File::isAbsolutePath(origin) ? cydaw::base::File(origin) : cydaw::base::File() })

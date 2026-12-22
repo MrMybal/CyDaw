@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import socket
 import sys
 import time
@@ -191,18 +192,20 @@ def handle(clap: Clap, request: dict) -> dict:
     return {"ok": False, "error": f"unknown op {op!r}"}
 
 
-def serve(folder: Path, device: str, idle: float, token: str = "") -> int:
-    """token: what CyDAW put in every request (given on the command line); a
-    connection that brings another (some other local process, first on the
-    port) is closed unanswered: it could make the worker read and write files."""
+def serve(folder: Path, device: str, idle: float) -> int:
+    """The token given with the port, on the output only CyDAW reads, comes back
+    in every request; a connection that brings another (some other local
+    process, first on the port) is closed unanswered: it could make the worker
+    read and write files."""
     started = time.time()
+    token = secrets.token_hex(32)
     clap = Clap(folder, device)
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     # 127.0.0.1 only: nothing outside this machine can reach it.
     server.bind(("127.0.0.1", 0))
     server.listen(1)
     server.settimeout(60.0)
-    emit(port=server.getsockname()[1], device=clap.device, dimension=clap.dimension, rate=clap.rate,
+    emit(port=server.getsockname()[1], token=token, device=clap.device, dimension=clap.dimension, rate=clap.rate,
          fastFeatures=clap.fast, agreement=clap.agreement, seconds=round(time.time() - started, 2))
     try:
         connection, _ = server.accept()
@@ -231,7 +234,8 @@ def serve(folder: Path, device: str, idle: float, token: str = "") -> int:
                     answer = {"ok": False, "error": f"bad request: {error}"}
                     request = {}
                 else:
-                    if token and request.get("token") != token:
+                    if not isinstance(request, dict) or not secrets.compare_digest(
+                            str(request.get("token", "")).encode("utf-8"), token.encode("ascii")):
                         return 1
                     if request.get("op") == "shutdown":
                         connection.sendall(b'{"ok": true}\n')

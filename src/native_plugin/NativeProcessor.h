@@ -4,10 +4,13 @@
 #include <array>
 #include <atomic>
 #include <cydaw/engine/MidiEffects.h>
-#include <cydaw/engine/PolyVoice.h>
+#include <cydaw/engine/PolySynthGraph.h>
 #include <cydaw/engine/VoiceAssetsFile.h>
 #include <functional>
+#include <limits>
+#include <memory>
 #include <span>
+#include <unordered_map>
 namespace cydaw::native
 {
 class EditorModel
@@ -32,8 +35,16 @@ struct NativeBlock
     std::span<const engine::MidiEffectEvent> midi;
     engine::MidiEffectEvent *midiOutput{};
     size_t midiCapacity{}, midiCount{};
+    // Where the host's song is at the block's first frame: its tempo and its
+    // quarter note (clock), its metre, its seconds.
     engine::MidiEffectClock clock;
+    int numerator{4}, denominator{4};
     double seconds{};
+    // The quarter note its bar starts at (not a number: not told), and the
+    // loop it plays, in quarter notes.
+    double barStart{std::numeric_limits<double>::quiet_NaN()};
+    bool looping{};
+    double loopStart{}, loopEnd{};
 };
 class NativeProcessor final : public EditorModel
 {
@@ -51,7 +62,13 @@ class NativeProcessor final : public EditorModel
     bool prepare(double, int);
     void reset();
     bool process(NativeBlock &);
-    int latency() const { return std::max(0, runtime_.latencySamples()); }
+    // The latency with the values as they are now, whether or not a block has
+    // played since they were set. Control thread.
+    int latency();
+    // The one the last block played with. Audio thread: no lock.
+    int playedLatency() const { return std::max(0, runtime_.latencySamplesRealtime()); }
+    // Whether turning this parameter may move the latency.
+    bool movesLatency(uint32_t id) const;
     int parameterIndex(uint32_t) const;
     double parameterValue(uint32_t) const;
     void setParameter(uint32_t, double);
@@ -62,24 +79,30 @@ class NativeProcessor final : public EditorModel
     static constexpr uint32_t programId = 0x7fffffffu;
 
   private:
+    struct Voices;
     void applyValues();
-    void renderVoices(float *const *, int, int, int);
-    void midi(const engine::MidiEffectEvent &);
-    void noteOn(int channel, int note, float velocity);
+    void prepareVoices();
+    const engine::PolySynthGraphPlan &modulatedPlan();
+    void hear(const engine::MidiEffectEvent &);
     void loadVoice();
     std::atomic<int> program_{};
     struct Target;
     Definition definition_;
     std::unique_ptr<std::atomic<double>[]> values_;
+    // A value was set since the audio thread last took them.
+    std::atomic<bool> valuesChanged_{true};
+    std::unordered_map<uint32_t, int> indices_;
     std::vector<Target> targets_;
     engine::NativeDspGraph graph_;
     engine::PolySynthGraphPlan instrument_;
     NativeDspRuntime runtime_;
-    std::vector<std::unique_ptr<engine::PolyVoice>> voices_;
-    std::vector<int> notes_, channels_;
-    std::vector<uint64_t> ages_;
-    uint64_t age_{};
-    engine::prism::Context prismContext_;
+    // The nodes whose values may move the latency, as the control thread
+    // sets them (graph_ is the audio thread's), and each parameter's.
+    std::vector<engine::NativeDspNode> delaying_;
+    std::vector<int> delayingOf_;
+    // The instrument's voices, shared out as CyDAW's own tracks do
+    // (PlanSynthesiser); none for an effect.
+    std::unique_ptr<Voices> voices_;
     engine::MidiEffectChain midiEffects_;
     std::array<engine::MidiEffectEvent, engine::MidiEffectChain::capacity> midiIn_, midiOut_;
     std::vector<float> scratch_;
@@ -87,20 +110,15 @@ class NativeProcessor final : public EditorModel
     double rate_{48000};
     int maximumBlock_{512};
     int preparedChannels_{2};
-    std::array<float, 16> bends_{};
-    bool sustain_[16]{}, deferred_[128][16]{};
     // The bundle's voice data (a sampler's samples, a sound model), shared
     // with the other instances that read the same file.
     std::shared_ptr<const engine::VoiceAssets> voice_;
     // The Replacers' instruments' voice data, kept as long as their plans.
     std::vector<std::shared_ptr<const engine::VoiceAssets>> replacerVoices_;
     bool voiceTried_{};
-    // Every key down now (a sampler's first and legato zones).
+    // The keys down now and the notes, as the graph's modulators hear them.
     std::array<bool, 128> down_{};
     int downCount_{};
-    // The last note started (a Prisme voice gliding from it).
-    int lastNote_{-1};
-    // The notes as the graph's modulators hear them.
     engine::modulator::ControlNotes controlNotes_;
 };
 class EditorSurface

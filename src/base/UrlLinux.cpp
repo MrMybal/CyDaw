@@ -51,7 +51,9 @@ public:
     request_=curl_easy_init();multi_=curl_multi_init();if(!request_||!multi_)return false;
     curl_easy_setopt(request_,CURLOPT_URL,address.toRawUTF8());
     curl_easy_setopt(request_,CURLOPT_PROTOCOLS_STR,"http,https");
-    curl_easy_setopt(request_,CURLOPT_REDIR_PROTOCOLS_STR,"http,https");
+    // Never from a secure address to one in clear (WinHTTP's own rule).
+    curl_easy_setopt(request_,CURLOPT_REDIR_PROTOCOLS_STR,
+                     address.startsWithIgnoreCase("https://")?"https":"http,https");
     curl_easy_setopt(request_,CURLOPT_NOSIGNAL,1L);
     curl_easy_setopt(request_,CURLOPT_CONNECTTIMEOUT_MS,long(std::max(1,options.timeout)));
     curl_easy_setopt(request_,CURLOPT_LOW_SPEED_LIMIT,1L);

@@ -8,7 +8,7 @@ previous: mixing
 next:
 section: Manual / Compose and edit
 parent: studio
-revision: 921857f939b7fb4f
+revision: b3c3b8a59e65f9d9
 ---
 
 ## Overview {#overview}
@@ -54,5 +54,7 @@ File > Import project opens a new session and reports unsupported/missing items.
   ]
 }
 ~~~
+
+A render is written as WAV (16, 24 or 32-bit floating point), FLAC or AIFF (16 or 24 bits), or Ogg Vorbis (lossy), from 44.1 to 192 kHz. At 16 bits, a very faint noise (dither) keeps quiet sounds free of steps. For a CD or a 44.1 kHz release, choose that rate here rather than convert the file afterwards.
 
 Plugin builds need their full bundle and resources; graph transfer needs a compatible schema and external media. Cross-compilation does not validate runtime behavior. See [format export](doc:plugin-formats), [Foundry](doc:foundry#saving), [Cinema](doc:cinema#delivery) and [licences](doc:licenses).

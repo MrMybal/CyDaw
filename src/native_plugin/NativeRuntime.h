@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -90,7 +91,10 @@ class NativeDspRuntime
   public:
     NativeDspRuntime();
 
-    [[nodiscard]] Result setGraph(const cydaw::engine::NativeDspGraph &graph);
+    // A card the graph before had too (the same id, not a generated one, kind,
+    // rate, block and channels) goes on with its state: adding or moving a
+    // card cuts no reverb's or delay's tail. `fromSilence`: none does.
+    [[nodiscard]] Result setGraph(const cydaw::engine::NativeDspGraph &graph, bool fromSilence = false);
     [[nodiscard]] Result updateParameters(const cydaw::engine::NativeDspGraph &graph);
     // Realtime-safe fast path used by host automation. The render topology and
     // processor map are immutable after publication; built-in parameters are
@@ -103,7 +107,21 @@ class NativeDspRuntime
     // its parallel paths already aligned. Control thread; it follows the
     // knobs, so the mix asks again as it polls.
     [[nodiscard]] int latencySamples() const noexcept;
+    // The same on the audio thread, between two process() calls: no lock.
+    [[nodiscard]] int latencySamplesRealtime() const noexcept;
+    // Audio thread, between two process() calls: whether every card was
+    // silent in the last block, one switched off or muted further on too (a
+    // delay that would still ring when it is heard again).
+    [[nodiscard]] bool quietInside() const noexcept;
+    // Control thread. Whether a node's values can move that latency, and what
+    // it is once these nodes' values are taken (they are, here: the audio
+    // thread may not have run since they were turned).
+    [[nodiscard]] bool mayDelay(std::uint64_t nodeId) const;
+    [[nodiscard]] int latencyWith(std::span<const cydaw::engine::NativeDspNode> nodes) const;
     void prepare(double sampleRate, int maximumBlockSize, int channelCount);
+    // The same settings for the graph set right after: prepare() first makes
+    // the graph there is over again, which then plays a moment, from silence.
+    void configure(double sampleRate, int maximumBlockSize, int channelCount);
     // Audio thread, or while processing is stopped. Preserves topology and parameters.
     void resetRealtime() noexcept;
     [[nodiscard]] bool process(PlanarBuffer &buffer, int startSample, int numSamples) noexcept;
@@ -159,6 +177,12 @@ class NativeDspRuntime
         bool clipLooping{};
     };
     void setAutomation(std::vector<AutomationLane> lanes);
+    // On the audio thread: how far the clock the clips' lanes count on is
+    // ahead of the timeline (it goes on where the song's loop comes back).
+    void setClipClockOffset(double seconds) noexcept
+    {
+        clipClockOffset_ = seconds;
+    }
     // Where a lane stands at a time: the first point's value before it, the
     // last one's after it.
     [[nodiscard]] static float automationValueAt(const std::vector<AutomationPoint> &points, double seconds,
@@ -216,6 +240,7 @@ class NativeDspRuntime
     // The graph's cards switched off, into its compiled plan.
     static void applyBypasses(cydaw::engine::AudioRenderPlan &plan, const cydaw::engine::NativeDspGraph &graph);
     std::array<const PlanarBuffer *, maximumExtraInputs> extraInputs_{};
+    double clipClockOffset_{};
     struct Tap
     {
         // nodeId * 2 + input; zero when the slot is free.
@@ -229,8 +254,11 @@ class NativeDspRuntime
     };
 
     struct RuntimeState;
-    [[nodiscard]] std::shared_ptr<RuntimeState> compile(const cydaw::engine::NativeDspGraph &graph,
-                                                        std::string &error) const;
+    // `before`, with the graph it was made of: what plays now, whose cards may
+    // go on in the new one.
+    [[nodiscard]] std::shared_ptr<RuntimeState> compile(const cydaw::engine::NativeDspGraph &graph, std::string &error,
+                                                        const RuntimeState *before = nullptr,
+                                                        const cydaw::engine::NativeDspGraph &beforeGraph = {}) const;
     void evaluateControls(const RuntimeState &runtime, int numSamples, double timelineSeconds) noexcept;
     // The cables' values and the automation's written into the parameters
     // they drive, each touched node updated once.

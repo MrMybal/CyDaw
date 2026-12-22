@@ -26,6 +26,12 @@ Les ports système, virtuels et réseau se sélectionnent dans la même liste. *
 
 MIDI Clock suit le tempo mesuré sur une fenêtre de 24 impulsions. Les horodatages du pilote sont utilisés lorsqu’ils sont disponibles. Les mises à jour du tempo sont limitées à dix par seconde pour éviter de reconstruire les séquences MIDI sur chaque impulsion. Le tempo du moteur est compris entre 20 et 400 BPM.
 
+### Projet avec changements de tempo
+
+Avec Studio pour cible, les positions en temps musicaux (Song Position, MIDI Clock, phase de Link) passent par la carte de tempo du projet, à l’aller comme au retour. Les impulsions envoyées suivent les temps de l’arrangement, et le tempo envoyé (MIDI Clock, Link, BBT de JACK) est celui de la tête de lecture.
+
+Un tempo **reçu** règle le tempo de départ du projet. Au-delà du premier changement de tempo il n’est donc plus appliqué : le tempo écrit dans le projet reste joué. Avec MIDI Clock, la position continue d’être recalée sur les temps reçus ; avec Link, la phase n’est plus corrigée tant que les deux tempos diffèrent. Pour suivre un maître dans un projet qui a sa propre carte de tempo, décocher **Tempo** ou utiliser MTC. Les mesures du BBT de JACK sont comptées avec la première signature du projet.
+
 Pour MTC, les cadences 24, 25, 29,97 drop-frame et 30 images/s sont reconnues automatiquement à la réception ; la cadence choisie sert à l’émission. Les quarter frames sont décodées dans le sens avant et corrigées de leur retard de transmission de deux images. La lecture arrière par timecode n’est pas prise en charge. L’émission d’un changement de position envoie un full frame MTC et un MMC Locate. L’identifiant MMC 127 désigne tous les appareils.
 
 **Décalage** ajoute une compensation à la position reçue ; il est soustrait à la position émise. Il permet notamment d’aligner un timecode démarrant à une heure avec une session commençant à zéro. MIDI Clock reste limité par la résolution et la portée de Song Position Pointer.

@@ -28,7 +28,6 @@ import json
 import math
 import os
 import shutil
-import socket
 import struct
 import subprocess
 import sys
@@ -38,22 +37,15 @@ import wave
 import zlib
 from pathlib import Path
 
+from control_port import exchange, free_port
+
 failures: list[str] = []
 port = 47867
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def request(command: dict) -> dict:
-    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as connection:
-        connection.settimeout(300)
-        connection.sendall((json.dumps(command) + "\n").encode("utf-8"))
-        data = b""
-        while not data.endswith(b"\n"):
-            chunk = connection.recv(1 << 20)
-            if not chunk:
-                break
-            data += chunk
-    return json.loads(data.decode("utf-8"))
+    return exchange(port, command, 300)
 
 
 def need(command: dict, what: str) -> dict:
@@ -510,7 +502,7 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=port)
     parser.add_argument("--samples", default=os.environ.get("CYDAW_IMPORT_SAMPLES", str(ROOT.parent / "CyDAW_Import_Samples")))
     args = parser.parse_args()
-    port = args.port
+    port = free_port(args.port)
     scratch = Path(tempfile.mkdtemp(prefix="cydaw-import-check-"))
     samples_copy = None
     if Path(args.samples).is_dir():

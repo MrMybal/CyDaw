@@ -33,7 +33,10 @@
 #include "JsonValue.h"
 #include "ImportedInstruments.h"
 #include "ProjectImport.h"
+#include "MissingFiles.h"
+#include "PluginFiles.h"
 #include "ProjectRecovery.h"
+#include <cydaw/base/PathTrust.h>
 
 #include <cydaw/engine/DrumKit.h>
 #include <cydaw/engine/ChannelLayout.h>
@@ -41,6 +44,7 @@
 #include <cydaw/engine/SynthMatch.h>
 
 #include <mutex>
+#include <numeric>
 #include <thread>
 
 #include <algorithm>
@@ -130,6 +134,11 @@ struct Studio::RenderWorker {
     std::shared_ptr<app::ArrangementRender> job;
     std::unique_ptr<Studio> copy;
     std::vector<app::AudioTrackController::OfflineTarget> targets;
+    // What the session has loaded, and what it plays without: the copy
+    // must have the same.
+    cydaw::base::TextList plugins;
+    cydaw::base::TextList missing;
+    bool parallel { true }; // as the session renders
     std::thread thread;
 
     ~RenderWorker()
@@ -274,6 +283,7 @@ struct Studio::Opening {
 
 Studio::~Studio()
 {
+    missing_.reset();
     renderWorker_.reset();
     if (synthSearch_ != nullptr) {
         synthSearch_->cancel = true;
@@ -301,7 +311,23 @@ cydaw::base::Text Studio::startAudio(const bool restoreSavedDevice)
     std::unique_ptr<cydaw::base::XmlElement> saved;
     if (restoreSavedDevice)
         saved = cydaw::base::parseXML(settings().getValue("audioDeviceState"));
+    engine_.setRecordingOffsetMs(settings().getDoubleValue("recordingOffsetMs", 0.0));
+    engine_.setParallelRendering(settings().getBoolValue("parallelRendering", true));
     return engine_.initialiseAudio(saved.get());
+}
+
+void Studio::setParallelRendering(const bool on)
+{
+    engine_.setParallelRendering(on);
+    settings().setValue("parallelRendering", on);
+    settings().saveIfNeeded();
+}
+
+void Studio::setRecordingOffsetMs(const double milliseconds)
+{
+    engine_.setRecordingOffsetMs(milliseconds);
+    settings().setValue("recordingOffsetMs", engine_.recordingOffsetMs());
+    settings().saveIfNeeded();
 }
 
 void Studio::saveAudioSetup()
@@ -929,6 +955,45 @@ std::shared_ptr<app::ArrangementRender> Studio::renderJob(const base::Text& jobI
     return {};
 }
 
+std::shared_ptr<app::ArrangementRender> Studio::activeRender() const
+{
+    using State = app::ArrangementRender::State;
+    if (renderWorker_ == nullptr)
+        return {};
+    const auto state = renderWorker_->job->state.load();
+    return state == State::completed || state == State::failed || state == State::cancelled ? nullptr : renderWorker_->job;
+}
+
+cydaw::base::TextList Studio::missingItems() const
+{
+    cydaw::base::TextList missing;
+    for (const auto& file : engine_.missingAudioFiles())
+        missing.add(file.getFileName());
+    for (std::size_t index = 0; index < engine_.trackCount(); ++index)
+        for (const auto& slot : engine_.trackPlugins(index))
+            if (slot.offline != app::IsolatedPluginHost::Offline::none)
+                missing.add(slot.name);
+    for (const auto& track : engine_.midiTrackSummaries())
+        if (const auto* instrument = engine_.midiTrackPlugin(track.id);
+            instrument != nullptr && instrument->offlineReason() != app::IsolatedPluginHost::Offline::none)
+            missing.add(instrument->pluginName());
+    return missing;
+}
+
+cydaw::base::TextList Studio::runningPlugins() const
+{
+    cydaw::base::TextList plugins;
+    for (std::size_t index = 0; index < engine_.trackCount(); ++index)
+        for (const auto& slot : engine_.trackPlugins(index))
+            if (slot.offline == app::IsolatedPluginHost::Offline::none)
+                (void) plugins.addIfNotAlreadyThere(slot.file.getFullPathName());
+    for (const auto& track : engine_.midiTrackSummaries())
+        if (const auto* instrument = engine_.midiTrackPlugin(track.id);
+            instrument != nullptr && instrument->offlineReason() == app::IsolatedPluginHost::Offline::none)
+            (void) plugins.addIfNotAlreadyThere(instrument->pluginFile().getFullPathName());
+    return plugins;
+}
+
 base::Result Studio::renderArrangement(const std::shared_ptr<app::ArrangementRender>& job,
                                      const std::optional<TrackRef> onlyTrack, const bool asynchronous)
 {
@@ -943,6 +1008,17 @@ base::Result Studio::renderArrangement(const std::shared_ptr<app::ArrangementRen
         return Result::fail(ui::Ls("Un enregistrement ou un rendu est en cours", "Recording or rendering is in progress"));
     if (job->ranges.empty() || job->ranges.size() > 64 || job->destination == base::File {})
         return Result::fail(ui::Ls("Sélectionnez une plage à rendre", "Select a range to render"));
+    if (!job->stems)
+        job->format = app::ArrangementRender::formatOf(job->destination);
+    if (job->sourceJobId.isNotEmpty())
+        if (const auto source = renderJob(job->sourceJobId)) {
+            // An excerpt is as its master.
+            job->rate = source->rate;
+            if (job->format == source->format)
+                job->bits = source->bits;
+        }
+    if (const auto wrong = job->invalidFormat(); wrong.isNotEmpty())
+        return Result::fail(wrong);
     double previousEnd = 0;
     for (const auto& range : job->ranges) {
         if (!std::isfinite(range.from) || !std::isfinite(range.to) || range.from < previousEnd
@@ -969,7 +1045,7 @@ base::Result Studio::renderArrangement(const std::shared_ptr<app::ArrangementRen
     if (job->analyze && (job->stems || onlyTrack || job->frames > 600 * job->rate))
         return Result::fail("Analysis requires one stereo master of at most 600 seconds");
     if (job->exclusive && !job->stems && job->destination.exists())
-        return Result::fail("Choose a new WAV destination");
+        return Result::fail("Choose a new destination");
     const auto visible = tracks();
     const auto selected = onlyTrack ? std::find(visible.begin(), visible.end(), *onlyTrack) : visible.end();
     if (onlyTrack && selected == visible.end())
@@ -981,6 +1057,12 @@ base::Result Studio::renderArrangement(const std::shared_ptr<app::ArrangementRen
     const auto document = job->sourceJobId.isEmpty() ? project_io::buildDocument(*this, {}, true) : base::Value{};
     auto worker = std::make_unique<RenderWorker>();
     worker->job = job;
+    worker->plugins = runningPlugins();
+    worker->missing = missingItems();
+    worker->parallel = engine_.parallelRendering();
+    if (!worker->missing.isEmpty())
+        notices_.emplace_back(ui::Ls("Rendu sans ce qui est introuvable : ", "Rendered without what is missing: ")
+                                  + worker->missing.joinIntoString(", "), true);
     if (!asynchronous) {
         app::OfflineRender offline;
         job->state = State::running;
@@ -1043,11 +1125,15 @@ base::Result Studio::RenderWorker::prepare(const base::Value& document, const st
     const auto& destination = job->destination;
     const auto stems = job->stems;
     copy = std::make_unique<Studio>(true);
-    copy->engine().prepareOfflineSession();
+    copy->engine().prepareOfflineSession(job->rate);
+    copy->engine().setParallelRendering(parallel);
+    copy->sessionTrust_["trustedPlugins"] = plugins;
     cydaw::base::TextList warnings;
     if (const auto loaded = project_io::applyDocument(*copy, document, {}, warnings); loaded.failed())
         return loaded;
-    if (!warnings.isEmpty())
+    // What the session itself lacks was said; anything else would make a
+    // render that is not what is heard.
+    if (!warnings.isEmpty() && copy->missingItems().joinIntoString("\n") != missing.joinIntoString("\n"))
         return Result::fail(warnings.joinIntoString("\n"));
     const auto copied = copy->tracks();
     if (copied.size() != visible.size())
@@ -1061,7 +1147,7 @@ base::Result Studio::RenderWorker::prepare(const base::Value& document, const st
             if (stems) {
                 const auto name = cydaw::base::Text(static_cast<int>(i + 1)).paddedLeft('0', 2)
                                     + " - " + cydaw::base::File::createLegalFileName(copy->trackName(track));
-                file = destination.getNonexistentChildFile(name, ".wav", false);
+                file = destination.getNonexistentChildFile(name, "." + job->format, false);
             }
             targets.push_back({ Engine::TrackRoute { track.midi, track.audioIndex, track.midiId }, file });
         }
@@ -1918,6 +2004,32 @@ cydaw::base::Result Studio::replaceInstrument(const TrackRef& track, const cydaw
 
 std::vector<TrackRef> Studio::tracks() const
 {
+    // Asked many times a frame: made again only when what it is made of
+    // changed (the tracks there are, the companions, the order).
+    const auto mixed = [](const std::uint64_t mark, const std::uint64_t value) {
+        const auto next = (mark ^ value) * 0x9e3779b97f4a7c15ull;
+        return next ^ (next >> 32);
+    };
+    auto made = mixed(0xcbf29ce484222325ull, engine_.trackCount());
+    for (std::size_t index = 0; index < engine_.trackCount(); ++index)
+        made = mixed(made, routingKey(TrackRef { false, index, 0 }));
+    for (std::size_t index = 0; index < engine_.midiTrackCount(); ++index)
+        made = mixed(made, routingKey(TrackRef { true, 0, engine_.midiTrackIdAt(index) }));
+    made = mixed(made, companions_.size());
+    for (const auto& [owner, companion] : companions_)
+        made = mixed(made, companion);
+    const auto ordered = [&] { return std::accumulate(trackOrder_.begin(), trackOrder_.end(), made, mixed); };
+    if (!tracksKnown_ || tracksMark_ != ordered()) {
+        tracks_ = orderedTracks();
+        // (It puts the order right too.)
+        tracksMark_ = ordered();
+        tracksKnown_ = true;
+    }
+    return tracks_;
+}
+
+std::vector<TrackRef> Studio::orderedTracks() const
+{
     // Every track, by its key; the hybrid tracks' companions are not shown.
     std::unordered_set<std::uint64_t> companions;
     for (const auto& [owner, companion] : companions_)
@@ -2105,8 +2217,9 @@ std::optional<TrackRef> Studio::newSlotAudioClip(const TrackRef& track, const in
             (void) engine_.removeMidiClip(there->midiId, clip->id);
     if (engine_.launcherClip(part->audioIndex, scene))
         return part;
-    const auto bar = 60.0 / std::max(1.0, engine_.tempo()) * std::max(1.0, static_cast<double>(engine_.beatsPerBar()));
-    if (!engine_.createEmptyLauncherClip(part->audioIndex, scene, ui::Ls("Clip audio", "Audio clip"), bar, trackColour(track)))
+    const auto bar = playheadBar();
+    if (!engine_.createEmptyLauncherClip(part->audioIndex, scene, ui::Ls("Clip audio", "Audio clip"),
+                                         engine_.timeAtBeat(bar.end) - engine_.timeAtBeat(bar.start), trackColour(track)))
         return std::nullopt;
     dirty_ = true;
     return part;
@@ -2288,7 +2401,7 @@ bool Studio::ungroup(const TrackRef& group)
     }
     groups_.erase(key);
     foldedGroups_.erase(key);
-    return removeTrack(group);
+    return removeTrack(group, false);
 }
 
 cydaw::base::Result Studio::moveLauncherClip(const TrackRef& from, const int fromScene, const TrackRef& to, const int toScene, const bool copy)
@@ -4387,7 +4500,7 @@ void Studio::stopPart(const TrackRef& part)
     if (part.master || !isValid(part))
         return;
     if (part.midi)
-        (void) engine_.stopMidiClipPreview(part.midiId);
+        (void) engine_.stopMidiClipPreview(part.midiId, true);
     else
         (void) engine_.stopLauncherTrack(part.audioIndex, true);
 }
@@ -4401,9 +4514,9 @@ int Studio::partPlayingScene(const TrackRef& part) const
 
 int Studio::partPendingScene(const TrackRef& part) const
 {
-    if (part.master || part.midi || !isValid(part))
+    if (part.master || !isValid(part))
         return -1;
-    return engine_.pendingLauncherScene(part.audioIndex);
+    return part.midi ? engine_.pendingMidiLauncherScene(part.midiId) : engine_.pendingLauncherScene(part.audioIndex);
 }
 
 void Studio::launchScene(const int scene)
@@ -4431,6 +4544,8 @@ void Studio::launchScene(const int scene)
             play();
         return;
     }
+    // On the same boundary, however long asking for it takes.
+    const app::AudioTrackController::Launching together(engine_, true);
     for (const auto& track : tracks()) {
         if (slotHasClip(track, scene))
             (void) launchSlot(track, scene);
@@ -4449,8 +4564,6 @@ void Studio::stopAllClips()
     clipsAtStop_.clear();
     stopMasterClip();
     engine_.stopLauncher();
-    for (const auto& summary : engine_.midiTrackSummaries())
-        (void) engine_.stopMidiClipPreview(summary.id);
 }
 
 int Studio::playingScene(const TrackRef& track) const
@@ -4586,20 +4699,7 @@ bool Studio::launchMasterClip(const int scene)
         return true;
     }
     // From the next quantisation boundary, as the tracks' clips launch.
-    using Quantization = app::AudioTrackController::LaunchQuantization;
-    const auto tempo = std::max(20.0, engine_.tempo());
-    const auto now = engine_.masterClockSeconds();
-    auto quantum = 0.0;
-    switch (engine_.launchQuantization()) {
-    case Quantization::quarterBeat: quantum = 0.25; break;
-    case Quantization::halfBeat: quantum = 0.5; break;
-    case Quantization::oneBeat: quantum = 1.0; break;
-    case Quantization::oneBar: quantum = std::max(1.0, static_cast<double>(engine_.beatsPerBar())); break;
-    case Quantization::none: break;
-    }
-    auto start = now;
-    if (quantum > 0.0)
-        start = std::ceil(now * tempo / 60.0 / quantum - 1.0e-6) * quantum * 60.0 / tempo;
+    const auto start = engine_.nextLaunchSeconds();
     masterPlaying_ = scene;
     masterStartSeconds_ = start;
     publishMasterClip();
@@ -4620,7 +4720,7 @@ float Studio::masterClipProgress() const
     const auto* clip = masterClip(masterPlaying_);
     if (clip == nullptr || !engine_.isPlaying())
         return 0.0f;
-    const auto length = clip->lengthBeats * 60.0 / std::max(20.0, engine_.tempo());
+    const auto length = clip->lengthBeats * 60.0 / std::max(20.0, masterPublishedTempo_);
     const auto elapsed = engine_.masterClockSeconds() - masterStartSeconds_;
     if (elapsed < 0.0 || length <= 0.0)
         return 0.0f;
@@ -4657,7 +4757,11 @@ float Studio::masterLaneValueAt(const std::vector<MasterClip::Point>& points, co
 void Studio::publishMasterClip()
 {
     std::vector<app::NativeDspRuntime::AutomationLane> lanes;
-    const auto tempo = std::max(20.0, engine_.tempo());
+    const auto tempo = std::max(20.0, engine_.tempoNow());
+    // Another tempo while it plays: it goes on from the same beat.
+    if (const auto elapsed = engine_.masterClockSeconds() - masterStartSeconds_;
+        masterPlaying_ >= 0 && masterPublishedTempo_ > 0.0 && elapsed > 0.0)
+        masterStartSeconds_ += elapsed * (1.0 - masterPublishedTempo_ / tempo);
     masterPublishedTempo_ = tempo;
     const auto* masterSlot = graphFor(masterTrack());
     for (const auto& [binding, points] : masterArrangementLanes_.lanes) {
@@ -4722,13 +4826,13 @@ void Studio::followMasterClip()
     if (clip == nullptr)
         return;
     // Another tempo: the clip's beats are other seconds.
-    if (std::abs(std::max(20.0, engine_.tempo()) - masterPublishedTempo_) > 1.0e-6)
+    if (std::abs(std::max(20.0, engine_.tempoNow()) - masterPublishedTempo_) > 1.0e-6)
         publishMasterClip();
     // Its level lane moves the master's fader, as the screen shows.
     const auto lane = clip->lanes.find(masterGainLane);
     if (lane == clip->lanes.end() || lane->second.empty() || !engine_.isPlaying())
         return;
-    const auto secondsPerBeat = 60.0 / std::max(20.0, engine_.tempo());
+    const auto secondsPerBeat = 60.0 / masterPublishedTempo_;
     auto beats = (engine_.masterClockSeconds() - masterStartSeconds_) / secondsPerBeat;
     if (beats < 0.0)
         return;
@@ -4771,6 +4875,7 @@ std::map<cydaw::base::Text, app::SampleHint> sampleHintsOf(const cydaw::base::Fi
         int files {};
     };
     std::map<cydaw::base::Text, BankSummary> summaries;
+    std::set<cydaw::base::Text> known; // the zones' files seen
     const auto catalogue = cydaw::base::JSON::parse(factory.getChildFile("catalogue.json").loadFileAsString());
     const auto* list = catalogue.getProperty("instruments", {}).getArray();
     if (list == nullptr)
@@ -4789,19 +4894,26 @@ std::map<cydaw::base::Text, app::SampleHint> sampleHintsOf(const cydaw::base::Fi
             continue;
         // A kit plays drums, an instrument its notes.
         const auto kit = category == "drums" || category == "electro-drums";
+        std::set<cydaw::base::Text> named;
         for (const auto& zone : *zones) {
             const auto stored = zone.getProperty("file", {}).toString();
             const auto bank = app::bankOfSamplePath(stored);
             if (bank.isEmpty())
                 continue;
-            const auto file = banks.getChildFile(bank).getChildFile(app::pathInBank(stored));
-            const auto key = app::SampleLibrary::hintKey(file.getFullPathName());
             auto& summary = summaries[bank];
-            summary.instruments.addIfNotAlreadyThere(name);
-            summary.kit = summary.kit || kit;
+            if (named.insert(bank).second) {
+                summary.instruments.addIfNotAlreadyThere(name);
+                summary.kit = summary.kit || kit;
+            }
+            // (A file has many zones, and there are tens of thousands.)
+            if (!known.insert(stored).second)
+                continue;
+            const auto inside = app::pathInBank(stored);
+            const auto file = banks.getChildFile(bank).getChildFile(inside);
+            const auto key = app::SampleLibrary::hintKey(file.getFullPathName());
             if (hints.contains(key))
                 continue;
-            const auto relative = file.getParentDirectory().getRelativePathFrom(banks.getChildFile(bank));
+            const auto relative = inside.containsChar('/') ? inside.upToLastOccurrenceOf("/", false, false) : cydaw::base::Text();
             app::SampleHint hint;
             hint.category = app::SampleLibrary::categoryFromCatalogue(category, file.getFileNameWithoutExtension(), relative);
             hint.instrument = name;
@@ -4879,7 +4991,11 @@ void Studio::ensureSamples()
         return;
     samplesStarted_ = true;
     syncSampleBanks();
-    // The catalogue read off the message thread, then the library started.
+    // The catalogue read off the message thread, then the library started:
+    // it tells what the banks' files are. A library without banks has nothing
+    // to wait for (reading all the instruments' maps takes a while).
+    if (!samples_->includeBanks() || samples_->banks().empty())
+        samples_->start();
     background_.addJob([alive = std::weak_ptr<int>(alive_), this, factory = app::factoryContentFolder(),
                         banks = locations::folder(Location::banks), registry = banks_.registryFile(), french = ui::french()] {
         auto hints = sampleHintsOf(factory, banks, registry, french);
@@ -5674,11 +5790,8 @@ std::uint64_t Studio::addGrooveClip(const TrackRef& track, const int groove, con
         return 0;
     }
     const auto count = std::clamp(bars, 1, 64);
-    if (startBeats < 0.0) {
-        // The playhead's bar.
-        const auto beats = engine_.position() * engine_.tempo() / 60.0;
-        startBeats = std::floor(beats / 4.0) * 4.0;
-    }
+    if (startBeats < 0.0)
+        startBeats = playheadBar().start;
     const auto& played = list[static_cast<std::size_t>(groove)];
     const auto name = cydaw::base::Text::fromUTF8((ui::french() ? played.french : played.english).c_str());
     const auto clip = engine_.addMidiClip(track.midiId, name, startBeats, 4.0 * count, false, 0xffe8c06au);
@@ -6156,7 +6269,7 @@ cydaw::base::Result Studio::bounceMidiTrack(const TrackRef& track, const bool pr
     return result;
 }
 
-cydaw::base::Result Studio::freezeMidiTrack(const TrackRef& track, const double tailSeconds)
+cydaw::base::Result Studio::freezeMidiTrack(const TrackRef& track, const double tailSeconds, const bool asynchronous)
 {
     using Result = cydaw::base::Result;
     if (!track.midi || !isValid(track) || isCompanion(track) || companionOf(track))
@@ -6186,12 +6299,39 @@ cydaw::base::Result Studio::freezeMidiTrack(const TrackRef& track, const double 
     if (const auto created = folder.createDirectory(); created.failed())
         return created;
     const auto file = folder.getNonexistentChildFile(cydaw::base::File::createLegalFileName(trackName(track) + " - Freeze"), ".wav", false);
-    const auto result = renderArrangement(file, first, last + tailSeconds, false, track);
+    auto job = std::make_shared<app::ArrangementRender>();
+    job->destination = file;
+    job->ranges.push_back({ first, last + tailSeconds });
+    const auto result = renderArrangement(job, track, asynchronous);
     if (result.failed())
         return result;
-    pendingMidiBounce_ = PendingMidiBounce { routingKey(track), file, first, false, true };
-    finishMidiBounce(result);
+    pendingMidiBounce_ = PendingMidiBounce { routingKey(track), file, first, false, true,
+                                             asynchronous ? heardOf(track) : cydaw::base::Text() };
+    if (asynchronous)
+        pendingFreeze_ = std::move(job);
+    else
+        finishMidiBounce(result);
     return Result::ok();
+}
+
+cydaw::base::Text Studio::heardOf(const TrackRef& track)
+{
+    auto described = project_io::trackToVar(*this, track);
+    if (auto* object = described.getDynamicObject()) {
+        // How it looks, what it records, where its scenes stop.
+        for (const auto* key : { "name", "colour", "laneHeight", "automationVisible", "shownAutomation", "armed", "midiInputs", "launcherStopOff" })
+            object->removeProperty(key);
+        // Its plug-in's settings: some write the hour in them.
+        if (auto* plugin = object->getProperty("externalInstrument").getDynamicObject())
+            plugin->removeProperty("state");
+    }
+    auto text = cydaw::base::JSON::toString(described, true);
+    if (const auto* plugin = engine_.midiTrackPlugin(track.midiId))
+        text << ' ' << static_cast<std::int64_t>(plugin->stateEdits());
+    text << ' ' << engine_.tempoMap().atBeat(0.0).bpm;
+    for (const auto& change : engine_.tempoChanges())
+        text << ' ' << change.beat << ' ' << change.bpm;
+    return text;
 }
 
 void Studio::finishMidiBounce(const cydaw::base::Result& result)
@@ -6205,6 +6345,13 @@ void Studio::finishMidiBounce(const cydaw::base::Result& result)
         return;
     }
     const auto source = trackForKey(pending->source);
+    // Changed while it was written: what is on the disk is not what it plays.
+    if (source && pending->heard.isNotEmpty() && heardOf(*source) != pending->heard) {
+        (void) pending->file.deleteFile();
+        notices_.emplace_back(trackName(*source) + ui::Ls(" a changé pendant qu'elle se gelait : elle reste en MIDI, gelez-la de nouveau",
+                                                          " changed while it was being frozen: it stays MIDI, freeze it again"), true);
+        return;
+    }
     const auto rendered = source ? addAudioTrack(pending->file, pending->start) : std::nullopt;
     if (!rendered) {
         notices_.emplace_back(ui::Ls("WAV rendu, import impossible : ", "WAV rendered, import failed: ") + pending->file.getFullPathName(), true);
@@ -6284,17 +6431,150 @@ bool Studio::isFrozenBounce(const TrackRef& rendered) const
     return found != midiBounces_.end() && found->second.frozen;
 }
 
-bool Studio::removeTrack(const TrackRef& track)
+std::shared_ptr<Studio::RemovedTrack> Studio::describeRemoved(const TrackRef& track)
 {
-    if (track.master)
+    auto removed = std::make_shared<RemovedTrack>();
+    // Its plug-ins run here: brought back, they need no approval.
+    for (const auto& plugin : runningPlugins())
+        (void) sessionTrust_["trustedPlugins"].addIfNotAlreadyThere(plugin);
+    removed->order = trackOrder_;
+    removed->document = project_io::trackToVar(*this, track);
+    removed->key = routingKey(track);
+    removed->bus = isBusTrack(track);
+    if (const auto* outputs = outputsOf(track))
+        removed->outputs = *outputs;
+    const auto routedInto = [&](const TrackRef& other) {
+        if (const auto* outputs = outputsOf(other);
+            outputs != nullptr && std::ranges::any_of(*outputs, [&](const auto& output) { return output.destination == removed->key; }))
+            removed->senders.emplace_back(routingKey(other), *outputs);
+    };
+    for (std::size_t index = 0; index < audioTracks_.size(); ++index)
+        routedInto(TrackRef { false, index, 0 });
+    for (const auto& [id, state] : midiTracks_)
+        routedInto(TrackRef { true, 0, id });
+    if (const auto group = groupOf_.find(removed->key); group != groupOf_.end())
+        removed->group = group->second;
+    removed->isGroup = groups_.contains(removed->key);
+    removed->folded = foldedGroups_.contains(removed->key);
+    if (removed->isGroup)
+        for (const auto& member : groupMembers(track))
+            removed->members.push_back(routingKey(member));
+    for (const auto& [owner, companion] : companions_)
+        if (companion == removed->key)
+            removed->companionOf = owner;
+    removed->recordsAudio = hybridAudioRecords_.contains(removed->key);
+    for (const auto& entry : midiBounces_)
+        if (entry.first == removed->key || entry.second.source == removed->key)
+            removed->bounces.insert(entry);
+    return removed;
+}
+
+std::optional<TrackRef> Studio::restoreRemoved(const RemovedTrack& removed)
+{
+    cydaw::base::TextList warnings;
+    const auto midi = (removed.key & kMidiRoutingBit) != 0;
+    const auto track = project_io::trackFromVar(*this, removed.document, midi ? removed.key & ~kMidiRoutingBit : 0, warnings);
+    for (const auto& line : warnings)
+        notices_.emplace_back(line, true);
+    if (!track)
+        return std::nullopt;
+    if (!midi)
+        audioTracks_[track->audioIndex].uid = removed.key;
+    ++trackRefsSerial_;
+    auto outputs = removed.outputs;
+    std::erase_if(outputs, [this](const auto& output) { return output.destination != 0 && !trackForKey(output.destination); });
+    restoreTrackRouting(*track, std::move(outputs), removed.bus);
+    // Those routed into it are again, unless they were routed anew since.
+    for (const auto& [key, before] : removed.senders) {
+        const auto sender = trackForKey(key);
+        auto* now = sender ? outputsOf(*sender) : nullptr;
+        if (now == nullptr)
+            continue;
+        auto without = before;
+        std::erase_if(without, [&](const auto& output) { return output.destination == removed.key; });
+        if (*now == without)
+            *now = before;
+    }
+    if (removed.group != 0 && groups_.contains(removed.group) && trackForKey(removed.group))
+        groupOf_[removed.key] = removed.group;
+    if (removed.isGroup) {
+        auto members = removed.members;
+        std::erase_if(members, [this](const auto key) { return !trackForKey(key); });
+        restoreGroup(removed.key, members, removed.folded);
+    }
+    // Where it was: after the closest track before it that is still there.
+    (void) tracks();
+    std::erase(trackOrder_, removed.key);
+    auto place = trackOrder_.begin();
+    if (const auto was = std::find(removed.order.begin(), removed.order.end(), removed.key); was != removed.order.end())
+        for (auto before = was; before != removed.order.begin();)
+            if (const auto there = std::find(trackOrder_.begin(), trackOrder_.end(), *--before); there != trackOrder_.end()) {
+                place = std::next(there);
+                break;
+            }
+    trackOrder_.insert(place, removed.key);
+    for (const auto& [rendered, link] : removed.bounces) {
+        const auto source = trackForKey(link.source);
+        if (!source || !trackForKey(rendered))
+            continue;
+        restoreBounceLink(rendered, link.source, link.wasMuted, link.frozen);
+        if (link.frozen) {
+            auto mix = trackMix(*source);
+            mix.muted = true;
+            mix.solo = false;
+            setTrackMix(*source, mix);
+        }
+    }
+    replacerSlots_.clear();
+    (void) publishGraph(*track, true);
+    publishParameterAutomation(*track);
+    return track;
+}
+
+bool Studio::undoRemoveTrack()
+{
+    if (removedTracks_.empty() || isRecording())
         return false;
+    const auto removed = std::move(removedTracks_.back());
+    removedTracks_.pop_back();
+    const auto track = restoreRemoved(*removed);
+    if (!track)
+        return false;
+    if (removed->companion != nullptr)
+        if (restoreRemoved(*removed->companion))
+            restoreCompanion(removed->key, removed->companion->key, removed->recordsAudio);
+    publishRouting();
+    dirty_ = true;
+    return true;
+}
+
+bool Studio::removeTrack(const TrackRef& track, const bool undoable)
+{
+    if (track.master || !isValid(track))
+        return false;
+    auto removed = undoable ? describeRemoved(track) : nullptr;
     // A hybrid track's companion goes with it (first: it is of the other
     // kind, the track keeps its place).
     if (const auto companion = companionOf(track)) {
+        if (removed != nullptr)
+            removed->companion = describeRemoved(*companion);
         companions_.erase(routingKey(track));
         hybridAudioRecords_.erase(routingKey(track));
-        (void) removeTrack(*companion);
+        (void) dropTrack(*companion);
     }
+    if (!dropTrack(track))
+        return false;
+    if (removed != nullptr) {
+        removedTracks_.push_back(std::move(removed));
+        ++removeTrackSteps_;
+        if (removedTracks_.size() > 16)
+            removedTracks_.erase(removedTracks_.begin());
+    }
+    return true;
+}
+
+bool Studio::dropTrack(const TrackRef& track)
+{
     std::erase_if(companions_, [key = routingKey(track)](const auto& entry) { return entry.second == key; });
     ++trackRefsSerial_;
     // The tracks after it move: the replacers' instruments are made again
@@ -6319,12 +6599,13 @@ bool Studio::removeTrack(const TrackRef& track)
     } republish { *this, removedKey };
     // The workshop keeps the device of a track that goes; a later audio
     // track it is linked to moves down one place.
-    if (workshop_ && workshop_->track) {
-        if (*workshop_->track == track)
-            unlinkWorkshop();
-        else if (!track.midi && !workshop_->track->midi && workshop_->track->audioIndex > track.audioIndex)
-            --workshop_->track->audioIndex;
-    }
+    for (auto& tab : workshops_)
+        if (tab->track) {
+            if (*tab->track == track)
+                unlinkTab(*tab);
+            else if (!track.midi && !tab->track->midi && tab->track->audioIndex > track.audioIndex)
+                --tab->track->audioIndex;
+        }
     if (track.midi) {
         if (!engine_.removeMidiTrack(track.midiId))
             return false;
@@ -6368,8 +6649,14 @@ void Studio::clearSession()
 {
     if (engine_.isMasterExporting())
         engine_.cancelMasterExport();
+    if (pendingFreeze_)
+        std::exchange(pendingFreeze_, nullptr)->cancel();
     pendingMidiBounce_.reset();
+    // Refused for the project that goes: the next one says its own.
+    for (const auto& host : std::exchange(refusedHosts_, {}))
+        cydaw::base::path_trust::allowHost(host);
     midiBounces_.clear();
+    removedTracks_.clear();
     ++trackRefsSerial_;
     // The next project opens heard (its own mute, if any, comes with it).
     engine_.setMasterMuted(false);
@@ -6430,10 +6717,14 @@ void Studio::newProject()
 cydaw::base::Result Studio::loadProject(const cydaw::base::File& file)
 {
     cydaw::base::Value document;
+    const auto unread = [this](const cydaw::base::Result& result) {
+        allowPluginsOnce_ = false;
+        return result;
+    };
     if (const auto read = app::ProjectRecovery::readDocument(file, document); read.failed())
-        return read;
+        return unread(read);
     if (document.getProperty("format", cydaw::base::Value()).toString() != "CyDAW Project")
-        return cydaw::base::Result::fail("not a CyDAW project: " + file.getFullPathName());
+        return unread(cydaw::base::Result::fail("not a CyDAW project: " + file.getFullPathName()));
     cydaw::base::TextList missingModels;
     app::expandFactoryModelReferences(document, missingModels);
     beginApplying(file, document);
@@ -6443,11 +6734,139 @@ cydaw::base::Result Studio::loadProject(const cydaw::base::File& file)
     return finishApplying(file, applying_->result());
 }
 
+// ---- What a project may use without asking ---------------------------------------------------
+
+cydaw::base::TextList Studio::trustList(const char* const key) const
+{
+    auto list = cydaw::base::TextList::fromLines(samples_->setting(key, cydaw::base::Text()).toString());
+    if (const auto found = sessionTrust_.find(key); found != sessionTrust_.end())
+        list.addArray(found->second);
+    return list;
+}
+
+void Studio::addToTrustList(const char* const key, const cydaw::base::Text& entry)
+{
+    if (entry.isEmpty() || trustList(key).contains(entry, true))
+        return;
+    if (!keepsSettings()) {
+        sessionTrust_[key].add(entry);
+        return;
+    }
+    auto list = cydaw::base::TextList::fromLines(samples_->setting(key, cydaw::base::Text()).toString());
+    list.removeEmptyStrings();
+    list.add(entry);
+    samples_->setSetting(key, list.joinIntoString("\n"));
+}
+
+bool Studio::pluginAllowed(const cydaw::base::File& file) const
+{
+    if (allowPluginsOnce_)
+        return true;
+    if (cydaw::base::path_trust::isRefused(file.path()))
+        return false;
+    if (trustList("trustedPlugins").contains(file.getFullPathName(), true))
+        return true;
+    auto folders = plugin_files::folders();
+    for (const auto& folder : cydaw::base::TextList::fromLines(samples_->setting("pluginFolders", cydaw::base::Text()).toString()))
+        if (cydaw::base::File::isAbsolutePath(folder))
+            folders.add(cydaw::base::File(folder));
+    // The plug-ins shipped next to the application.
+    folders.add(cydaw::base::File::getSpecialLocation(cydaw::base::File::currentExecutableFile).getParentDirectory());
+    // Real paths compared (isAChildOf): "..\\" does not lead out of a folder.
+    return std::any_of(folders.begin(), folders.end(), [&file](const auto& folder) { return file.isAChildOf(folder); });
+}
+
+MissingFiles& Studio::missingFiles()
+{
+    if (missing_ == nullptr)
+        missing_ = std::make_unique<MissingFiles>(*this);
+    return *missing_;
+}
+
+void Studio::allowPlugin(const cydaw::base::File& file)
+{
+    addToTrustList("trustedPlugins", file.getFullPathName());
+}
+
+void Studio::allowHost(const std::string& host)
+{
+    cydaw::base::path_trust::allowHost(host);
+    std::erase(refusedHosts_, host);
+    addToTrustList("trustedServers", cydaw::base::Text(host));
+}
+
+void Studio::refuseUnknownHosts(const cydaw::base::File& file, const cydaw::base::Value& document)
+{
+    const auto own = cydaw::base::path_trust::hostOf(file.path());
+    const auto trusted = trustList("trustedServers");
+    std::set<std::string> known;
+    const auto look = [&](const std::string& host) {
+        if (host == own || !known.insert(host).second || trusted.contains(cydaw::base::Text(host), true))
+            return;
+        cydaw::base::path_trust::refuseHost(host);
+        refusedHosts_.push_back(host);
+    };
+    // Data in base64, never read as a path: a plug-in's settings, a sound.
+    const std::set<std::string, std::less<>> data { "state", "pcm", "int16", "float32", "db10", "noiseBalance", "overview" };
+    const auto walk = [&](const auto& self, const cydaw::base::Value& value) -> void {
+        if (const auto* list = value.getArray()) {
+            for (const auto& item : *list)
+                self(self, item);
+        } else if (const auto* object = value.getDynamicObject()) {
+            const auto& properties = object->getProperties();
+            for (int index = 0; index < properties.size(); ++index)
+                if (const auto& held = properties.getValueAt(index); !held.isString() || !data.contains(properties.getName(index).toString().toStdString()))
+                    self(self, held);
+        } else if (value.isString()) {
+            cydaw::base::path_trust::forEachHost(value.toString().toStdString(), look);
+        }
+    };
+#if defined(_WIN32)
+    walk(walk, document);
+#else
+    (void) document;
+#endif
+}
+
+// What a session saved uses was used with the user there: its plug-ins that
+// run, the servers its sounds were read from.
+void Studio::rememberTrusted(const cydaw::base::File& projectFile)
+{
+    const auto plugin = [this](const cydaw::base::File& file) {
+        if (!pluginAllowed(file))
+            allowPlugin(file);
+    };
+    const auto server = [this](const cydaw::base::File& file) {
+        if (const auto host = cydaw::base::path_trust::hostOf(file.path()); !host.empty() && !cydaw::base::path_trust::isRefused(file.path()))
+            addToTrustList("trustedServers", cydaw::base::Text(host));
+    };
+    server(projectFile);
+    for (std::size_t index = 0; index < engine_.trackCount(); ++index) {
+        for (const auto& slot : engine_.trackPlugins(index))
+            if (slot.running)
+                plugin(slot.file);
+        if (const auto* clips = engine_.audioClipsView(index))
+            for (const auto& clip : *clips)
+                server(clip.sourceFile);
+    }
+    for (const auto& track : engine_.midiTrackSummaries())
+        if (const auto* instrument = engine_.midiTrackPlugin(track.id); instrument != nullptr && instrument->isRunning())
+            plugin(instrument->pluginFile());
+}
+
 void Studio::beginApplying(const cydaw::base::File& file, const cydaw::base::Value& document)
 {
     loading_ = true;
     clearSession();
     loadWarnings_.clear();
+    backedUp_ = cydaw::base::File {};
+    refuseUnknownHosts(file, document);
+    for (std::size_t index = 0; index < std::min<std::size_t>(refusedHosts_.size(), 12); ++index)
+        loadWarnings_.add(ui::Ls("Serveur non contacté sans votre accord : ", "Server not contacted without your approval: ")
+                          + cydaw::base::Text(refusedHosts_[index]));
+    if (refusedHosts_.size() > 12)
+        loadWarnings_.add(ui::Ls("Autres serveurs non contactés : ", "Other servers not contacted: ")
+                          + cydaw::base::Text(static_cast<int>(refusedHosts_.size() - 12)));
     applying_ = std::make_unique<project_io::DocumentLoad>(*this, document, file, loadWarnings_);
 }
 
@@ -6462,6 +6881,8 @@ cydaw::base::Result Studio::finishApplying(const cydaw::base::File& file, const 
 {
     applying_.reset();
     loading_ = false;
+    loadedAt_ = cydaw::base::Time::getMillisecondCounterHiRes() * 0.001;
+    allowPluginsOnce_ = false;
     for (const auto& track : allTracks())
         publishParameterAutomation(track);
     publishParameterAutomation(masterTrack());
@@ -6479,7 +6900,11 @@ cydaw::base::Result Studio::finishApplying(const cydaw::base::File& file, const 
 
 bool Studio::startOpeningProject(const cydaw::base::File& file)
 {
-    if (opening_ != nullptr || !file.existsAsFile())
+    if (opening_ != nullptr)
+        return false;
+    // Chosen by the person (the recent ones, a file dropped, the dialog).
+    cydaw::base::path_trust::allowHost(cydaw::base::path_trust::hostOf(file.path()));
+    if (!file.existsAsFile())
         return false;
     engine_.stop();
     engine_.stopLauncher();
@@ -6558,6 +6983,7 @@ std::optional<cydaw::base::Result> Studio::continueOpeningProject(const double b
         if (opening.read->result.failed()) {
             const auto failed = opening.read->result;
             opening_.reset();
+            allowPluginsOnce_ = false;
             return failed;
         }
         // The session goes now, the project's tracks come in the next frames.
@@ -6625,13 +7051,59 @@ cydaw::base::Result Studio::saveProject(const cydaw::base::File& file)
     if (engine_.isMidiRecording())
         (void) engine_.pollMidiRecording();
     const auto document = app::withFactoryModelReferences(project_io::buildDocument(*this, file, true));
+    if (!keepBackup(file))
+        notices_.emplace_back(ui::Ls("Copie de secours impossible à côté du projet", "No backup could be kept beside the project"), true);
     const auto written = app::ProjectRecovery::writeDocumentAtomically(file, document);
     if (written.failed())
         return written;
     projectFile_ = file;
     dirty_ = recording;
     discardRecovery();
+    // A plug-in that did not answer: its last known settings were written.
+    cydaw::base::TextList stale;
+    for (std::size_t index = 0; index < engine_.trackCount(); ++index)
+        for (const auto& slot : engine_.trackPlugins(index))
+            if (slot.stateMayBeStale)
+                (void) stale.addIfNotAlreadyThere(slot.name);
+    for (const auto& track : engine_.midiTrackSummaries())
+        if (const auto* instrument = engine_.midiTrackPlugin(track.id); instrument != nullptr && instrument->stateMayBeStale())
+            (void) stale.addIfNotAlreadyThere(instrument->pluginName());
+    if (!stale.isEmpty())
+        notices_.emplace_back(ui::Ls("Enregistré avec d'anciens réglages (plug-in sans réponse) : ",
+                                     "Saved with earlier settings (the plug-in did not answer): ")
+                                  + stale.joinIntoString(", "), true);
+    rememberTrusted(file);
     return cydaw::base::Result::ok();
+}
+
+// The file about to be replaced, kept beside the project: the first save of
+// a session, then one every ten minutes at most; the last twenty stay.
+bool Studio::keepBackup(const cydaw::base::File& file)
+{
+    const auto now = cydaw::base::Time::getMillisecondCounterHiRes() * 0.001;
+    if (!file.existsAsFile() || (backedUp_ == file && now - lastBackupSeconds_ < 600.0))
+        return true;
+    const auto folder = file.getSiblingFile("CyDAW Backups");
+    if (!folder.isDirectory() && folder.createDirectory().failed())
+        return false;
+    const auto name = file.getFileNameWithoutExtension();
+    const auto copy = folder.getChildFile(name + " " + file.getLastModificationTime().formatted("%Y-%m-%d %H-%M-%S") + ".cydaw");
+    if (!copy.existsAsFile() && !file.copyFileTo(copy))
+        return false;
+    backedUp_ = file;
+    lastBackupSeconds_ = now;
+    // Only the copies made here, by their exact form: "name date time.cydaw".
+    std::vector<cydaw::base::File> kept;
+    for (const auto& entry : cydaw::base::RangedDirectoryIterator(folder, false, "*.cydaw", cydaw::base::File::findFiles)) {
+        const auto stem = entry.getFile().getFileNameWithoutExtension();
+        const auto stamp = stem.substring(name.length());
+        if (stem.startsWith(name) && stamp.length() == 20 && stamp.removeCharacters("0123456789") == " -- --")
+            kept.push_back(entry.getFile());
+    }
+    std::sort(kept.begin(), kept.end(), [](const auto& a, const auto& b) { return a.getFileName() < b.getFileName(); });
+    for (std::size_t index = 0; index + 20 < kept.size(); ++index)
+        (void) kept[index].deleteFile();
+    return true;
 }
 
 cydaw::base::Text Studio::projectName() const
@@ -6833,7 +7305,9 @@ cydaw::base::Result Studio::restoreRecovery()
     const auto known = original != cydaw::base::File {} && (original.existsAsFile() || original.getParentDirectory().isDirectory());
     // Its sounds' paths were written from the project's folder, not the
     // recovery's: read from there, or the clips beside the project are lost.
-    const auto base = known ? original : file;
+    // Its folder not there now (a drive unplugged): the same paths all the
+    // same, so that they are found again when it is.
+    const auto base = original != cydaw::base::File {} ? original : file;
     cydaw::base::TextList missingModels;
     app::expandFactoryModelReferences(document, missingModels);
     beginApplying(base, document);
@@ -6851,7 +7325,7 @@ cydaw::base::Result Studio::restoreRecovery()
 void Studio::discardRecovery()
 {
     // A session that writes none (automated runs) deletes none either.
-    if (auxiliary_ || !autosaveEnabled_ || !ownsRecovery()) return;
+    if (auxiliary_ || !autosaveEnabled_ || recoveryPending_ || !ownsRecovery()) return;
     // A copy being written now would come back after this.
     while (autosaveWriting_.load())
         cydaw::base::Thread::sleep(5);
@@ -6868,17 +7342,30 @@ void Studio::autosaveIfDue()
 {
     if (auxiliary_) return;
     const auto now = cydaw::base::Time::getMillisecondCounterHiRes() * 0.001;
-    if (!autosaveEnabled_ || !dirty_ || isRecording() || autosaveWriting_.load() || now - lastAutosaveSeconds_ < 45.0
-        || !ownsRecovery())
+    if (!autosaveWriting_.load()) {
+        if (!autosaveFailed_.load()) {
+            autosaveFailureSaid_ = false;
+        } else if (!autosaveFailureSaid_) {
+            autosaveFailureSaid_ = true;
+            notices_.emplace_back(ui::Ls("La copie automatique n'a pas pu être écrite : ", "The automatic copy could not be written: ")
+                                      + recoveryFile().getFullPathName(), true);
+        }
+    }
+    if (!autosaveEnabled_ || !dirty_ || recoveryPending_ || isRecording() || loading_ || autosaveWriting_.load()
+        || now - lastAutosaveSeconds_ < autosavePause_ || (dirty_.changes == autosavedChanges_ && !autosaveFailed_.load()) || !ownsRecovery())
         return;
     lastAutosaveSeconds_ = now;
+    autosavedChanges_ = dirty_.changes;
     // Built here, copied whole so the writer thread shares nothing with the
     // session, written in the background.
     auto document = app::cloneJsonValue(app::withFactoryModelReferences(project_io::buildDocument(*this, projectFile_, false)));
     document = app::ProjectRecovery::makeRecoveryDocument(document, projectFile_);
+    // A project long to gather is copied less often: what holds the window
+    // up stays under a hundredth of the time.
+    autosavePause_ = std::clamp((cydaw::base::Time::getMillisecondCounterHiRes() * 0.001 - now) * 100.0, 45.0, 300.0);
     autosaveWriting_.store(true);
     cydaw::base::Thread::launch([this, document] {
-        (void) app::ProjectRecovery::writeDocumentAtomically(recoveryFile(), document, false);
+        autosaveFailed_.store(app::ProjectRecovery::writeDocumentAtomically(recoveryFile(), document, false).failed());
         autosaveWriting_.store(false);
     });
 }
@@ -6887,7 +7374,7 @@ void Studio::finishRecovery()
 {
     while (autosaveWriting_.load())
         cydaw::base::Thread::sleep(5);
-    if (!autosaveEnabled_ || !ownsRecovery())
+    if (!autosaveEnabled_ || recoveryPending_ || !ownsRecovery())
         return;
     if (dirty_ && trackCount() > 0) {
         auto document = app::withFactoryModelReferences(project_io::buildDocument(*this, projectFile_, false));
@@ -6957,16 +7444,55 @@ MeterState Studio::trackMeter(const TrackRef& track) const
     return track.audioIndex < audioMeters_.size() ? audioMeters_[track.audioIndex] : MeterState {};
 }
 
+void Studio::watchSoundCard()
+{
+    using Watch = cydaw::integration::DeviceManager::Watch;
+    auto& devices = engine_.deviceManager();
+    const auto name = devices.getAudioDeviceSetup().outputDeviceName;
+    switch (devices.watch()) {
+    case Watch::steady: break;
+    case Watch::lost:
+        // The song stays where it was, and what was recorded is kept.
+        if (isRecording())
+            (void) stopRecording(true);
+        stopPlayback();
+        notices_.emplace_back(ui::Ls("Carte son perdue : ", "Sound card lost: ") + name
+                                  + ui::Ls(". CyDAW la reprendra dès qu'elle revient ; une autre se choisit dans les réglages audio.",
+                                           ". CyDAW takes it back as soon as it returns; choose another one in the audio settings."),
+                              true);
+        break;
+    case Watch::restored:
+        notices_.emplace_back(ui::Ls("Carte son retrouvée : ", "Sound card back: ") + name, false);
+        break;
+    case Watch::restoredWithoutInput:
+        notices_.emplace_back(ui::Ls("Carte son retrouvée sans son entrée : ", "Sound card back without its input: ") + name, true);
+        break;
+    }
+}
+
 void Studio::tick()
 {
     GraphSlot::processPending();
     engine_.pollPluginWorkers();
+    // A knob turned in a plug-in's own window is a change to save. Not what
+    // they say of themselves just after a project gave them their settings.
+    if (const auto edits = engine_.pluginStateEdits(); edits != pluginEditsSeen_) {
+        pluginEditsSeen_ = edits;
+        if (!loading_ && opening_ == nullptr && cydaw::base::Time::getMillisecondCounterHiRes() * 0.001 - loadedAt_ > 3.0)
+            dirty_ = true;
+    }
+    watchSoundCard();
+    engine_.followTempo();
     followMasterClip();
     followClipLanes();
     // A loop auditioned at the tempo keeps in step with the transport.
     engine_.followTempoPreview();
     if (opening_ != nullptr)
         return;
+    if (missing_ != nullptr)
+        if (const auto back = missing_->poll())
+            notices_.emplace_back(*back != 0 ? cydaw::base::Text(static_cast<int>(*back)) + ui::Ls(" son(s) retrouvé(s)", " sound(s) found")
+                                             : ui::Ls("Aucun son manquant dans ce dossier", "No missing sound in that folder"), *back == 0);
     // A location's content moved: its new folder from now on.
     if (locationMove_ != nullptr)
         if (const auto progress = locationMove_->progress(); progress.finished) {
@@ -7070,6 +7596,16 @@ void Studio::tick()
         const auto result = engine_.finishMasterExport();
         if (pendingMidiBounce_)
             finishMidiBounce(result);
+    } else if (pendingFreeze_) {
+        using State = app::ArrangementRender::State;
+        const auto state = pendingFreeze_->state.load();
+        if (state == State::completed || state == State::failed || state == State::cancelled) {
+            const auto job = std::exchange(pendingFreeze_, nullptr);
+            if (state == State::cancelled)
+                pendingMidiBounce_.reset();
+            else
+                finishMidiBounce(state == State::completed ? cydaw::base::Result::ok() : cydaw::base::Result::fail(job->error));
+        }
     } else if (pendingMidiBounce_ && !engine_.isMasterExporting()) {
         pendingMidiBounce_.reset();
     }
@@ -7452,9 +7988,8 @@ void Studio::applyTrackModulations()
 void Studio::setLoopEnabled(const bool enabled)
 {
     if (enabled && !engine_.hasExplicitLoopRange()) {
-        const auto bar = 4.0 * 60.0 / std::max(1.0, engine_.tempo());
-        const auto start = std::floor(engine_.position() / bar) * bar;
-        engine_.setLoopRange(start, start + 4.0 * bar);
+        const auto bar = playheadBar();
+        engine_.setLoopRange(engine_.timeAtBeat(bar.start), engine_.timeAtBeat(bar.start + 4.0 * (bar.end - bar.start)));
     }
     loopEnabled_ = enabled;
     engine_.setLooping(enabled);
@@ -7513,7 +8048,13 @@ void Studio::play()
 
 void Studio::stopPlayback()
 {
-    if (pendingMidiBounce_) {
+    // The song may play while a track is written apart: it is the song that
+    // stops first.
+    if (pendingFreeze_ && !engine_.isPlaying()) {
+        pendingFreeze_->cancel();
+        return;
+    }
+    if (pendingMidiBounce_ && !pendingFreeze_) {
         engine_.cancelMasterExport();
         pendingMidiBounce_.reset();
         return;
@@ -7572,9 +8113,8 @@ void Studio::startCompanionRecording(const TrackRef& owner, const TrackRef& comp
 {
     if (companion.midi) {
         // An audio track's notes: a clip from the bar, kept if notes came.
-        const auto bar = std::max(1.0, static_cast<double>(engine_.beatsPerBar()));
-        const auto beats = engine_.position() * engine_.tempo() / 60.0;
-        const auto clip = engine_.addMidiClip(companion.midiId, {}, std::floor(beats / bar) * bar, bar * 4.0, false, trackColour(owner));
+        const auto bar = playheadBar();
+        const auto clip = engine_.addMidiClip(companion.midiId, {}, bar.start, (bar.end - bar.start) * 4.0, false, trackColour(owner));
         if (clip == 0)
             return;
         (void) engine_.setLiveMidiTrack(companion.midiId);
@@ -7621,7 +8161,7 @@ void Studio::stopCompanionRecording(const bool keep)
             (void) engine_.removeMidiClip(companion->midiId, companionRecordClip_);
         return;
     }
-    engine_.stopRecording();
+    endAudioTake();
     if (keep)
         (void) keepRecordedAudio(*companion);
     else
@@ -7652,7 +8192,7 @@ cydaw::base::Result Studio::startRecording(std::optional<TrackRef> track, const 
             track = armed;
     }
     if (!track || !isValid(*track))
-        return cydaw::base::Result::fail(cydaw::base::Text::fromUTF8("Sélectionnez ou armez une piste à enregistrer."));
+        return cydaw::base::Result::fail(ui::Ls("Sélectionnez ou armez une piste à enregistrer.", "Select or arm a track to record."));
 
     if (track->midi) {
         auto clip = midiClip;
@@ -7662,9 +8202,8 @@ cydaw::base::Result Studio::startRecording(std::optional<TrackRef> track, const 
                 clipBelongs = clipBelongs || candidate.id == clip;
         if (!clipBelongs) {
             // A new clip from the bar under the playhead, four bars long.
-            const auto beats = engine_.position() * engine_.tempo() / 60.0;
-            clip = engine_.addMidiClip(track->midiId, {}, std::floor(beats / engine_.beatsPerBar()) * engine_.beatsPerBar(),
-                                       engine_.beatsPerBar() * 4.0, false, trackColour(*track));
+            const auto bar = playheadBar();
+            clip = engine_.addMidiClip(track->midiId, {}, bar.start, (bar.end - bar.start) * 4.0, false, trackColour(*track));
         }
         (void) engine_.setLiveMidiTrack(track->midiId);
         const auto started = engine_.startMidiRecording(track->midiId, clip, true,
@@ -7719,10 +8258,10 @@ cydaw::base::Result Studio::recordIntoSlot(const TrackRef& owner, const int scen
         mix.armed = true;
         setTrackMix(track, mix);
     }
-    const auto bar = std::max(1.0, static_cast<double>(engine_.beatsPerBar()));
-    const auto beats = engine_.position() * engine_.tempo() / 60.0;
+    const auto now = playheadBar();
+    const auto bar = now.end - now.start;
     // Playing: from the next bar; stopped: from the bar it is on.
-    const auto start = engine_.isPlaying() ? std::ceil(beats / bar - 1.0e-9) * bar : std::floor(beats / bar + 1.0e-9) * bar;
+    const auto start = engine_.isPlaying() && engine_.beatAtTime(engine_.position()) > now.start + 1.0e-6 ? now.end : now.start;
     if (track.midi) {
         // Recorded as a clip of the arrangement from that bar (its notes
         // placed from its start), put in the slot when it stops (a launcher
@@ -7758,9 +8297,9 @@ cydaw::base::Result Studio::stopSlotRecording(const bool keep)
         TrackRef part;
         ~Disarm() { studio.disarmSlotRecordingPart(part); }
     } disarm { *this, track };
-    const auto secondsPerBeat = 60.0 / std::max(1.0, engine_.tempo());
-    const auto bar = std::max(1.0, static_cast<double>(engine_.beatsPerBar()));
-    const auto endBeats = engine_.position() / secondsPerBeat;
+    const auto first = engine_.tempoMap().measureAt(slotRecordStartBeats_);
+    const auto bar = first.end - first.start;
+    const auto endBeats = engine_.beatAtTime(engine_.position());
     const auto length = std::max(bar, std::ceil((endBeats - slotRecordStartBeats_) / bar - 1.0e-9) * bar);
     // The transport goes on: the clip plays on from there.
     recordingStartedPlayback_ = false;
@@ -7775,7 +8314,7 @@ cydaw::base::Result Studio::stopSlotRecording(const bool keep)
         (void) engine_.setMidiClipLauncherScene(track.midiId, slotRecordClip_, scene);
     } else {
         recordingTrack_.reset();
-        engine_.stopRecording();
+        endAudioTake();
         if (recordingLoopWasOn_)
             engine_.setLooping(true);
         if (!keep) {
@@ -7789,10 +8328,11 @@ cydaw::base::Result Studio::stopSlotRecording(const bool keep)
         if (const std::unique_ptr<cydaw::audio::AudioFormatReader> reader(formats.createReaderFor(recordingFile_));
             reader != nullptr && reader->sampleRate > 0.0)
             recorded = static_cast<double>(reader->lengthInSamples) / reader->sampleRate;
-        const auto offset = std::max(0.0, slotRecordStartBeats_ * secondsPerBeat - recordingStart_);
+        const auto clipStart = engine_.timeAtBeat(slotRecordStartBeats_);
+        const auto offset = std::max(0.0, clipStart - recordingStart_);
         if (recorded - offset <= 0.01)
             return cydaw::base::Result::fail(ui::Ls("Rien n'a été enregistré", "Nothing was recorded"));
-        const auto duration = std::min(length * secondsPerBeat, recorded - offset);
+        const auto duration = std::min(engine_.timeAtBeat(slotRecordStartBeats_ + length) - clipStart, recorded - offset);
         if (!engine_.setLauncherClip(track.audioIndex, scene, trackName(track), offset, duration, true, trackColour(track), recordingFile_))
             return cydaw::base::Result::fail(ui::Ls("Le clip n'a pas pu être créé", "The clip could not be made"));
     }
@@ -7832,7 +8372,7 @@ cydaw::base::Result Studio::stopRecording(const bool keep)
     if (track.midi) {
         engine_.stopMidiRecording(keep);
     } else {
-        engine_.stopRecording();
+        endAudioTake();
         if (keep) {
             result = keepRecordedAudio(track);
         } else {
@@ -7846,6 +8386,14 @@ cydaw::base::Result Studio::stopRecording(const bool keep)
         engine_.setLooping(true);
     recordingStartedPlayback_ = false;
     return result;
+}
+
+// The take is over; where it really began (the song may have started later
+// than it was asked to).
+void Studio::endAudioTake()
+{
+    engine_.stopRecording();
+    recordingStart_ = engine_.takeStart().value_or(recordingStart_);
 }
 
 // What a recording becomes: passes of the loop as takes of one clip; over
@@ -8422,6 +8970,7 @@ std::optional<std::size_t> Studio::addRackPad(const TrackRef& track, const int n
         return std::nullopt;
     }
     RackPadState pad;
+    pad.serial = ++lastPadSerial_;
     pad.note = std::clamp(note, 0, 127);
     pad.graph = makeSlot(GraphSlot::Owner::midiTrack);
     pad.graph->restore(withLibrary(cydaw::base::Value(), factoryMidiGraph_));
@@ -8464,6 +9013,14 @@ bool Studio::setRackPadInstrument(const TrackRef& track, const std::size_t pad, 
     publishRackPadMix(track.owner(), pad);
     dirty_ = true;
     return true;
+}
+
+std::optional<std::size_t> Studio::rackPadOfSerial(const TrackRef& track, const int serial) const
+{
+    for (std::size_t pad = 0; const auto* state = rackPad(track, pad); ++pad)
+        if (state->serial == serial)
+            return pad;
+    return std::nullopt;
 }
 
 bool Studio::removeRackPad(const TrackRef& track, const std::size_t pad)
@@ -8647,6 +9204,7 @@ void Studio::restoreRackPads(const TrackRef& track, const cydaw::base::Value& st
         if (pads.size() >= limit)
             break;
         RackPadState pad;
+        pad.serial = ++lastPadSerial_;
         pad.note = std::clamp(static_cast<int>(item.getProperty("note", 36)), 0, 127);
         pad.name = item.getProperty("name", {}).toString();
         pad.playAs = std::clamp(static_cast<int>(item.getProperty("playAs", -1)), -1, 127);

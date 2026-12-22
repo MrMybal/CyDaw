@@ -221,16 +221,14 @@ void DevicesView::draw()
         ImGui::TextUnformatted(externalInstrument->pluginName().toRawUTF8());
         if (!externalInstrument->isRunning()) {
             ImGui::SameLine();
-            if (ImGui::Button(L("Recharger le plug-in", "Reload plug-in"))) {
-                cydaw::base::MemoryBlock saved;
-                (void) externalInstrument->getCachedState(saved);
-                report(studio_.engine().setMidiTrackPlugin(track.midiId, externalInstrument->pluginFile(), &saved));
-            }
-            externalInstrument = studio_.engine().midiTrackPlugin(track.midiId);
+            drawPluginRepair({ track, 0, externalInstrument->pluginName(), externalInstrument->pluginFile(), externalInstrument->offlineReason(),
+                               externalInstrument->statusMessage() },
+                             externalInstrument->stateMayBeStale());
+        } else {
+            ImGui::SameLine();
+            if (ImGui::Button(L("Ouvrir le plug-in", "Open plug-in")))
+                report(externalInstrument->showEditor());
         }
-        ImGui::SameLine();
-        if (ImGui::Button(L("Ouvrir le plug-in", "Open plug-in")))
-            report(externalInstrument->showEditor());
         const auto outputs = externalInstrument->audioOutputs();
         if (std::ranges::any_of(outputs, [](const auto& port) { return !port.main && port.channels != 0; })) {
             ImGui::SameLine();
@@ -665,6 +663,8 @@ void DevicesView::draw()
     drawCatalogue(track);
     drawPluginParameters();
     drawParameterMenu();
+    if (const auto repair = std::exchange(pluginRepair_, {}))
+        repair();
 }
 
 void DevicesView::chooseDevice(const TrackRef& track, const bool quick)
@@ -943,10 +943,13 @@ void DevicesView::drawCard(Strip& strip, const app::GraphDocument::EditorNode& c
     const auto sidechained = !collapsed && std::any_of(node->ports.begin(), node->ports.end(), [](const auto& port) {
                                  return port.input && port.kind == 0 && port.key == "sidechain-in";
                              });
-    // What makes or carries sound can be switched off (bypassed).
-    const auto bypassable = std::any_of(node->ports.begin(), node->ports.end(), [](const auto& port) {
-        return !port.input && port.kind == 0;
-    });
+    // What makes or carries sound can be switched off (bypassed), and what
+    // changes the notes on their way to the instrument.
+    const auto carries = [node](const bool input, const int kind) {
+        return std::any_of(node->ports.begin(), node->ports.end(),
+                           [=](const auto& port) { return port.input == input && port.kind == kind; });
+    };
+    const auto bypassable = carries(false, 0) || (carries(true, 1) && carries(false, 1));
     const auto separateWidth = (separable ? dp(22.0f) : 0.0f) + (sidechained ? dp(22.0f) : 0.0f) + (collapsed ? 0.0f : dp(44.0f));
     // The on/off switch comes first, at the left of the title.
     const auto switchWidth = bypassable && !collapsed ? dp(22.0f) : 0.0f;
@@ -2003,7 +2006,7 @@ void DevicesView::drawValueList(const TrackRef& track, app::GraphDocument& graph
             if (auto* host = ui::modulationHost())
                 host->modulationsOf(parameter->binding.toStdString(), moving);
             for (const auto& modulation : moving)
-                text << cydaw::base::Text::fromUTF8("  \xe2\x86\x9d ") << cydaw::base::Text(modulation.name)
+                text << cydaw::base::Text::fromUTF8("  \xe2\x86\x92 ") << cydaw::base::Text(modulation.name)
                      << cydaw::base::Text::formatted(" %+.2f", modulation.amount);
             ImGui::PushFont(nullptr, ui::currentFontBase() * 0.85f);
             ui::clippedText(rows, ImVec2(textX, rowTop.y + dp(15.0f)), textWidth, moving.empty() ? p.textDim : p.modulation,
@@ -2375,6 +2378,90 @@ void DevicesView::openPluginWindow(const TrackRef& track, const std::size_t plug
     pluginWindowFocus_ = true;
 }
 
+void DevicesView::startPlugin(const MissingFiles::Plugin& plugin, const cydaw::base::File& from, const bool keepSettings)
+{
+    auto& engine = studio_.engine();
+    // Chosen in a dialog: the track may have changed meanwhile.
+    if (plugin.track.midi) {
+        const auto* host = engine.midiTrackPlugin(plugin.track.midiId);
+        if (host == nullptr || host->pluginFile() != plugin.file)
+            return;
+    } else {
+        const auto plugins = engine.trackPlugins(plugin.track.audioIndex);
+        if (plugin.slot >= plugins.size() || plugins[plugin.slot].file != plugin.file)
+            return;
+    }
+    const auto result = studio_.missingFiles().start(plugin, from, keepSettings);
+    state_.status = result.wasOk() ? plugin.name + ui::Ls(" : chargé", ": loaded") : plugin.name + " : " + result.getErrorMessage();
+    state_.statusIsError = result.failed();
+    state_.statusTime = ImGui::GetTime();
+    pluginParameters_.clear();
+    pluginTouches_.clear();
+}
+
+void DevicesView::drawPluginRepair(const MissingFiles::Plugin& plugin, const bool settingsMayBeStale)
+{
+    using Offline = MissingFiles::Offline;
+    const auto& p = theme::palette();
+    const char* why = L("Arrêté : le processus du plugin ne répond plus.", "Stopped: the plugin's process is not responding.");
+    if (plugin.reason == Offline::missing)
+        why = L("Plug-in introuvable. Sa place et ses réglages sont gardés.", "Plug-in not found. Its place and its settings are kept.");
+    else if (plugin.reason == Offline::notAllowed)
+        why = L("Pas encore autorisé : le projet cite un plug-in hors des dossiers connus.",
+                "Not allowed yet: the project names a plug-in outside the known folders.");
+    else if (plugin.reason == Offline::stateRefused)
+        why = L("Il refuse les réglages gardés par le projet.", "It refuses the settings the project keeps.");
+    else if (plugin.reason == Offline::failed)
+        why = L("Il n'a pas pu être chargé.", "It could not be loaded.");
+    ImGui::TextColored(theme::vec(p.record), "%s", why);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", (plugin.file.getFullPathName() + (plugin.status.isNotEmpty() ? "\n" + plugin.status : cydaw::base::Text())).toRawUTF8());
+    if (plugin.reason == Offline::failed && plugin.status.isNotEmpty())
+        ImGui::TextDisabled("%s", plugin.status.toRawUTF8());
+    if (settingsMayBeStale)
+        ImGui::TextDisabled("%s", L("Ses derniers réglages ont pu être perdus.", "Its latest settings may be lost."));
+    ImGui::PushID("repair");
+    if (plugin.reason == Offline::notAllowed) {
+        if (ImGui::Button(L("Autoriser et charger", "Allow and load")))
+            pluginRepair_ = [this, plugin] { startPlugin(plugin); };
+        ui::tooltip(L("Un plug-in est un programme : n'autorisez que ceux dont vous connaissez l'origine.",
+                      "A plug-in is a program: allow only those whose origin you know."));
+    } else {
+        if (plugin.reason == Offline::missing) {
+            if (ImGui::Button(L("Localiser…", "Locate…"))) {
+                chooser_ = std::make_unique<cydaw::base::FileDialog>(L("Localiser le plug-in", "Locate the plug-in"),
+                                                                     plugin.file, "*.vst3;*.clap;*.lv2;*.jsfx;*.cyplugin");
+                chooser_->launchAsync(cydaw::base::FileDialogFlags::openMode | cydaw::base::FileDialogFlags::canSelectFiles
+                                          | cydaw::base::FileDialogFlags::canSelectDirectories,
+                                      [this, plugin](const cydaw::base::FileDialog& chooser) {
+                                          if (const auto found = chooser.getResult(); found != cydaw::base::File {})
+                                              startPlugin(plugin, found);
+                                      });
+            }
+            ImGui::SameLine();
+        }
+        if (ImGui::Button(plugin.reason == Offline::none ? L("Relancer", "Restart") : L("Réessayer", "Try again")))
+            pluginRepair_ = [this, plugin] { startPlugin(plugin); };
+        if (plugin.reason == Offline::stateRefused) {
+            ImGui::SameLine();
+            if (ImGui::Button(L("Charger sans ses réglages", "Load without its settings")))
+                ImGui::OpenPopup("##without");
+        }
+    }
+    if (ImGui::BeginPopup("##without")) {
+        ImGui::TextUnformatted(L("Les réglages gardés par le projet seront perdus.", "The settings kept by the project will be lost."));
+        if (ImGui::Button(L("Charger sans ses réglages", "Load without its settings"))) {
+            pluginRepair_ = [this, plugin] { startPlugin(plugin, {}, false); };
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(L("Annuler", "Cancel")))
+            ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+}
+
 void DevicesView::drawPlugins(const TrackRef& track, const float height)
 {
     // Inside a module: English, whatever the language.
@@ -2430,10 +2517,14 @@ void DevicesView::drawPlugins(const TrackRef& track, const float height)
             if (parameter.name.equalsIgnoreCase("Bypass"))
                 bypass = &parameter;
         const auto bypassWidth = bypass != nullptr ? dp(22.0f) : 0.0f;
+        // A script's own button takes its place among them.
+        const auto script = plugin.file.hasFileExtension("jsfx") || plugin.file.getFileExtension().isEmpty();
+        const auto scriptWidth = script ? ImGui::CalcTextSize("JSFX").x + ImGui::GetStyle().FramePadding.x * 2.0f + dp(2.0f) : 0.0f;
+        const auto buttonsWidth = dp(158.0f) + scriptWidth;
         // Running or not, its switch, then the name.
         list->AddCircleFilled(ImVec2(origin.x + dp(11.0f), origin.y + dp(13.0f)), dp(3.5f), plugin.running ? p.play : p.record);
         ImGui::PushFont(theme::boldFont(), ui::currentFontBase() * 0.9f);
-        ui::clippedText(list, ImVec2(origin.x + dp(20.0f) + bypassWidth, origin.y + dp(5.0f)), width - dp(180.0f) - bypassWidth, p.text,
+        ui::clippedText(list, ImVec2(origin.x + dp(20.0f) + bypassWidth, origin.y + dp(5.0f)), width - buttonsWidth - dp(22.0f) - bypassWidth, p.text,
                         plugin.name.toRawUTF8());
         ImGui::PopFont();
         const ImVec2 button(dp(20.0f), dp(20.0f));
@@ -2450,7 +2541,7 @@ void DevicesView::drawPlugins(const TrackRef& track, const float height)
                 && engine.setTrackPluginParameter(track.audioIndex, index, bypass->index, off ? 0.0f : 1.0f).wasOk())
                 bypass->value = off ? 0.0f : 1.0f;
         }
-        ImGui::SetCursorScreenPos(ImVec2(origin.x + width - dp(158.0f), origin.y + dp(3.0f)));
+        ImGui::SetCursorScreenPos(ImVec2(origin.x + width - buttonsWidth, origin.y + dp(3.0f)));
         // Its list of values: every parameter, searched, the last touched first.
         if (ui::iconButton(icon::list, L("Toutes ses valeurs en liste (recherche ; la dernière touchée en haut)",
                                          "Every value as a list (searched; the last touched at the top)"),
@@ -2481,7 +2572,7 @@ void DevicesView::drawPlugins(const TrackRef& track, const float height)
         if (ui::iconButton(icon::more, L("Tous les paramètres, en potards", "Every parameter, as knobs"), false, 0, button))
             openPluginWindow(track, index, plugin.file, plugin.name);
         ImGui::SameLine(0.0f, dp(2.0f));
-        if(plugin.file.hasFileExtension("jsfx")||plugin.file.getFileExtension().isEmpty()) {
+        if(script) {
             if(ImGui::SmallButton("JSFX")){state_.jsfxFileToOpen=plugin.file;state_.showJsfx=true;}
             ImGui::SameLine(0.0f,dp(2.0f));
         }
@@ -2510,10 +2601,11 @@ void DevicesView::drawPlugins(const TrackRef& track, const float height)
 
         if (!plugin.running) {
             ImGui::SetCursorScreenPos(ImVec2(origin.x + dp(8.0f), origin.y + dp(36.0f)));
-            ui::pushTextWrapAt(origin.x + width - dp(8.0f));
-            ImGui::TextColored(theme::vec(p.record), "%s",
-                               L("Arrêté : le processus du plugin ne répond plus.", "Stopped: the plugin's process is not responding."));
+            ImGui::BeginGroup();
+            ui::pushTextWrapAt(origin.x + width - dp(8.0f) - meterWidth);
+            drawPluginRepair({ track, index, plugin.name, plugin.file, plugin.offline, plugin.status }, plugin.stateMayBeStale);
             ImGui::PopTextWrapPos();
+            ImGui::EndGroup();
         } else if (count == 0) {
             ImGui::SetCursorScreenPos(ImVec2(origin.x + dp(8.0f), origin.y + dp(36.0f)));
             ui::pushTextWrapAt(origin.x + width - dp(8.0f));

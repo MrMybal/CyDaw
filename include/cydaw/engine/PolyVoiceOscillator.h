@@ -2,6 +2,7 @@
 
 #include "BuiltinProcessors.h"
 #include "PolySynthGraph.h"
+#include "StringLoop.h"
 
 #include <algorithm>
 #include <array>
@@ -35,6 +36,7 @@ public:
         const auto longest = static_cast<std::size_t>(
             std::max(64.0, std::max(8'000.0, sampleRate) / 20.0) + 4.0);
         stringLine_.assign(longest, 0.0f);
+        dcPole_ = dcBlockerPole(sampleRate);
         (void) WavetableOscillatorProcessor::readTable(0.0f, 0.0);
         soundModel_.prepare(sampleRate);
         reset();
@@ -174,12 +176,20 @@ public:
         case PolyOscillatorWaveform::triangle:
             value = 2.0 / std::numbers::pi * std::asin(std::sin(phase_));
             break;
-        case PolyOscillatorWaveform::saw:
-            value = phase_ / std::numbers::pi - 1.0;
+        // Their jumps rounded over a sample on each side: as they were, a
+        // high note's harmonics past half the rate folded back between its
+        // own as a whistle.
+        case PolyOscillatorWaveform::saw: {
+            const auto cycle = phase_ / twoPi;
+            value = 2.0 * cycle - 1.0 - roundedJump(cycle, frequency / rate);
             break;
-        case PolyOscillatorWaveform::square:
-            value = phase_ < std::numbers::pi ? 1.0 : -1.0;
+        }
+        case PolyOscillatorWaveform::square: {
+            const auto cycle = phase_ / twoPi;
+            const auto half = cycle < 0.5 ? cycle + 0.5 : cycle - 0.5;
+            value = (cycle < 0.5 ? 1.0 : -1.0) + roundedJump(cycle, frequency / rate) - roundedJump(half, frequency / rate);
             break;
+        }
         case PolyOscillatorWaveform::wavetable:
             value = wavetableSample(plan, frequency, rate);
             break;
@@ -206,6 +216,20 @@ public:
     }
 
 private:
+    // What a jump of two at the start of a cycle lacks to be band-limited (a
+    // two-sample polynomial step).
+    [[nodiscard]] static double roundedJump(const double cycle, const double step) noexcept
+    {
+        if (cycle < step) {
+            const auto t = cycle / step;
+            return t + t - t * t - 1.0;
+        }
+        if (cycle > 1.0 - step) {
+            const auto t = (cycle - 1.0) / step;
+            return t * t + t + t + 1.0;
+        }
+        return 0.0;
+    }
     // A sampler's note: its card's controllers and articulation, the track's MIDI.
     [[nodiscard]] SamplerCues cuesFor(const PolySynthGraphPlan& plan) const noexcept
     {
@@ -269,13 +293,11 @@ private:
                 * (1.0 - fraction)
             + static_cast<double>(stringLine_[older]) * fraction;
         const auto decay = std::clamp(plan.stringDecaySeconds, 0.05f, 20.0f);
-        if (decay != cachedDecaySeconds_ || length != cachedLoopLength_) {
+        if (decay != cachedDecaySeconds_ || length != cachedLoopLength_ || brightness != cachedBrightness_) {
+            cachedBrightness_ = brightness;
             cachedDecaySeconds_ = decay;
             cachedLoopLength_ = length;
-            const auto roundTrips = static_cast<double>(decay) * rate
-                / static_cast<double>(std::max<std::size_t>(1, length));
-            cachedFeedback_ = static_cast<float>(
-                std::pow(0.001, 1.0 / std::max(1.0, roundTrips)));
+            cachedFeedback_ = stringLoopFeedback(decay, rate, length, brightness, dcPole_);
         }
         stringLowpass_ += brightness
                           * (static_cast<float>(delayed) - stringLowpass_);
@@ -291,7 +313,7 @@ private:
         // away, so without this the offset left by the excitation burst is fed
         // back thousands of times and walks the whole string off centre.
         const auto damped = stringLowpass_ * cachedFeedback_;
-        dcState_ = damped - dcPrevious_ + 0.995f * dcState_;
+        dcState_ = damped - dcPrevious_ + static_cast<float>(dcPole_) * dcState_;
         dcPrevious_ = damped;
         stringLine_[stringWrite_] = dcState_ + excitation;
         stringWrite_ = (stringWrite_ + 1) % size;
@@ -309,8 +331,11 @@ private:
     float stringLowpass_ {};
     float dcState_ {};
     float dcPrevious_ {};
+    // The offset blocker's, at the voice's rate (StringLoop.h).
+    double dcPole_ { 0.995 };
     float cachedFeedback_ { 0.99f };
     float cachedDecaySeconds_ { -1.0f };
+    float cachedBrightness_ { -1.0f };
     std::size_t cachedLoopLength_ {};
     std::uint32_t stringExcitation_ {};
     std::uint32_t noiseState_ { 0x6d2b79f5u };

@@ -79,6 +79,9 @@ public:
             for (auto& filter : channel)
                 filter.reset();
         phases_ = {};
+        sway_ = {};
+        swayBy_ = {};
+        swayLeft_ = 0;
         drift_ = {};
         driftTarget_ = {};
         driftCount_ = 0;
@@ -124,6 +127,7 @@ public:
         const auto gateOpening = smoothing(1.0, rate_);
         const auto gateClosing = smoothing(40.0, rate_);
         const auto followRelease = smoothing(10.0, rate_);
+        const auto lengthGlide = followAt48k(0.0005, rate_);
         for (std::uint32_t frame = 0; frame < frames; ++frame) {
             auto mono = 0.0;
             for (std::size_t channel = 0; channel < channels; ++channel)
@@ -150,6 +154,17 @@ public:
                 smeared = smear.process(smeared, 0.6);
             const auto inject = diffused * (1.0 - buildUp) + smeared * buildUp + early * 0.3 * earlyLevel;
             // The lines: read, swayed, diffused, damped, decayed band by band.
+            if (!mode.random && swayLeft_ == 0) {
+                // The sines' points sixteen samples apart, joined by lines.
+                swayLeft_ = swayStep;
+                for (std::size_t line = 0; line < static_cast<std::size_t>(haloLines); ++line) {
+                    phases_[line] += 2.0 * kPi * rateHz * (1.0 + 0.13 * static_cast<double>(line)) / rate_ * swayStep;
+                    phases_[line] -= 2.0 * kPi * std::floor(phases_[line] / (2.0 * kPi));
+                    swayBy_[line] = (std::sin(phases_[line]) - sway_[line]) / swayStep;
+                }
+            }
+            if (!mode.random)
+                --swayLeft_;
             if (--driftCount_ <= 0) {
                 driftCount_ = static_cast<int>(rate_ / std::max(0.05, rateHz));
                 for (auto& target : driftTarget_)
@@ -162,14 +177,12 @@ public:
                     drift_[line] += (driftTarget_[line] - drift_[line]) * (rateHz * 4.0 / rate_);
                     modulation = drift_[line];
                 } else {
-                    phases_[line] += 2.0 * kPi * rateHz * (1.0 + 0.13 * static_cast<double>(line)) / rate_;
-                    if (phases_[line] > 2.0 * kPi)
-                        phases_[line] -= 2.0 * kPi;
-                    modulation = std::sin(phases_[line]);
+                    sway_[line] += swayBy_[line];
+                    modulation = sway_[line];
                 }
                 const auto target = haloLineMs[line] * 0.001 * scale * rate_;
                 // A size or mode changed glides the lines there.
-                lengths_[line] = lengths_[line] < 0.0 ? target : lengths_[line] + (target - lengths_[line]) * 0.0005;
+                lengths_[line] = lengths_[line] < 0.0 ? target : lengths_[line] + (target - lengths_[line]) * lengthGlide;
                 auto v = lines_[line].read(lengths_[line] * (1.0 + 0.004 * sway * modulation) - 1.0);
                 v = inside_[line].process(v, lateDiffusion);
                 v = damping_[line].lowPass(v);
@@ -285,6 +298,12 @@ private:
     std::array<double, halo::haloLines> highGain_ {};
     std::array<double, halo::haloLines> lengths_ {};
     std::array<double, halo::haloLines> phases_ {};
+    // The sways between two points of their sines: where they are, what a
+    // sample adds, how many are left.
+    static constexpr int swayStep = 16;
+    std::array<double, halo::haloLines> sway_ {};
+    std::array<double, halo::haloLines> swayBy_ {};
+    int swayLeft_ {};
     std::array<double, halo::haloLines> drift_ {};
     std::array<double, halo::haloLines> driftTarget_ {};
     std::array<std::array<Biquad, 2>, 2> filters_ {};

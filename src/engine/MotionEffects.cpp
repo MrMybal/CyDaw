@@ -342,6 +342,7 @@ public:
         const auto target = std::max(decaleurShortestDelayMs, clampedOf(values[decaleurDelay], 0.0, 1'000.0)) * 0.001 * rate_;
         if (delay_ < 0.0)
             delay_ = target;
+        const auto delayGlide = dsp::followAt48k(0.0008, rate_);
         const auto mix = clampedOf(values[decaleurMix], 0.0, 1.0);
         const auto gain = dsp::dbToGain(clampedOf(values[decaleurOutput], -24.0, 24.0));
         const auto worked = workedChannels(channels);
@@ -352,7 +353,7 @@ public:
             shiftNow = decaleurShiftAt(v, lfo);
             shifts = decaleurShiftsOf(v, lfo);
             // A delay changed glides there (its pitch bends, it does not click).
-            delay_ += (target - delay_) * 0.0008;
+            delay_ += (target - delay_) * delayGlide;
             for (std::uint32_t channel = 0; channel < worked; ++channel) {
                 const auto x = static_cast<double>(input.channel(channel)[frame]);
                 auto& line = lines_[channel];

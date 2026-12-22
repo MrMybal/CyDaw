@@ -44,6 +44,9 @@ struct FlatNode {
     std::uint64_t id {};
     std::string processorKey;
     std::unordered_map<std::string, double> parameters;
+    // Its card switched off, or the device it is in: a MIDI effect then lets
+    // the notes through as they are.
+    bool bypassed {};
 };
 
 struct FlatConnection {
@@ -172,6 +175,7 @@ private:
         FlatNode flat;
         flat.id = preserveNodeId ? node.id : nextId++;
         flat.processorKey = node.processorKey;
+        flat.bypassed = node.bypassed;
         for (const auto& parameter : node.parameters) {
             flat.parameters.emplace(parameter.key,
                                     parameterValue(node, parameter));
@@ -199,7 +203,15 @@ private:
                          + node.graph->toString(), node.id);
             return {};
         }
+        const auto firstInside = nodes.size();
         auto expansion = expand(*nested, false);
+        // A device of MIDI effects switched off: none of them acts. One that
+        // gives no notes out (an instrument) plays on, whole.
+        if (node.bypassed && std::ranges::any_of(nested->ports, [](const auto& port) {
+                return port.type == graph::PortType::midi && port.direction == graph::PortDirection::output;
+            }))
+            for (auto inside = firstInside; inside < nodes.size(); ++inside)
+                nodes[inside].bypassed = true;
         // MIDI wired straight across the nested Graph (a thru device before
         // the voice): a transpose of nothing stands for the wire, which the
         // note path follows like any MIDI effect. Without it the notes
@@ -543,6 +555,8 @@ GraphInstrumentCompileResult compileGraphInstrument(
     }
 
     for (const auto& node : flattener.nodes) {
+        if (node.bypassed)
+            continue;
         if (!anyReach(flattener.connections, midiInputs, node.id)
             || !reaches(flattener.connections, node.id, allocator->id))
             continue;
@@ -568,7 +582,7 @@ GraphInstrumentCompileResult compileGraphInstrument(
         for (const auto& node : flattener.nodes) {
             const auto* effect = effectForProcessor(node.processorKey);
             const auto legacy = node.processorKey == "core.midi-arpeggiator";
-            if ((effect == nullptr || !effect->midi) && !legacy)
+            if (node.bypassed || ((effect == nullptr || !effect->midi) && !legacy))
                 continue;
             if (!anyReach(flattener.connections, midiInputs, node.id) || !reaches(flattener.connections, node.id, allocator->id))
                 continue;

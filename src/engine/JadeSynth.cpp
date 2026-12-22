@@ -486,19 +486,16 @@ public:
 
         // The tremolo and the chorus: their rates, their phases where the
         // song's clock puts them on a voice's first block.
-        const auto tremoloHz = [&]() {
-            if (const auto* division = noteDivisionFor(values[static_cast<std::size_t>(tremoloSync)]))
-                return std::max(20.0, context.tempo) / 60.0 / division->beats;
-            return std::clamp(v(tremoloRate), 0.01, 40.0);
-        }();
+        const auto* const tremoloDivision = noteDivisionFor(values[static_cast<std::size_t>(tremoloSync)]);
+        const auto tremoloHz = tremoloDivision != nullptr ? std::max(20.0, context.tempo) / 60.0 / tremoloDivision->beats
+                                                          : std::clamp(v(tremoloRate), 0.01, 40.0);
         const auto chorusHz = std::clamp(v(chorusRate), 0.01, 20.0);
         if (fresh_) {
             fresh_ = false;
-            const auto clock = std::max(0.0, context.clockSeconds);
-            const auto turns = tremoloHz * clock;
+            const auto turns = context.turns(tremoloHz, tremoloDivision != nullptr ? tremoloDivision->beats : 0.0);
             tremoloCycle_ = static_cast<long long>(std::floor(turns));
             tremoloPhase_ = turns - std::floor(turns);
-            chorusPhase_ = fraction(chorusHz * clock);
+            chorusPhase_ = fraction(context.turns(chorusHz));
             tremoloSmooth_ = lfoWave(choice(tremoloShape, 5), tremoloPhase_, scatter(tremoloCycle_));
         }
         // Held but rung out: nothing to play until struck again; let go of, it ends.

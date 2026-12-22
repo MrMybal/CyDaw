@@ -4,6 +4,8 @@
 #include <cydaw/audio/SampleBuffer.h>
 #include <cydaw/integration/CyAudioCoreDeviceManager.h>
 #include <map>
+#include <optional>
+#include "LoopbackDevice.h"
 namespace cydaw::integration {
 struct DeviceManager::Impl final : audio::DeviceCallback, midi::InputCallback {
   std::vector<std::unique_ptr<audio::DeviceType>> ownedTypes;
@@ -18,6 +20,10 @@ struct DeviceManager::Impl final : audio::DeviceCallback, midi::InputCallback {
   bool prepared{};
   double rate = 48000;
   std::atomic<double> load{};
+  std::atomic<std::uint32_t> overloads{};
+  // What was playing when the card went, waited for since.
+  std::optional<AudioDeviceSetup> lost;
+  std::chrono::steady_clock::time_point retry{};
   mutable base::CriticalSection midiLock;
   std::map<base::Text, std::unique_ptr<midi::Input>> inputs;
   std::vector<std::pair<base::Text, midi::InputCallback *>> midiCallbacks;
@@ -85,8 +91,12 @@ struct DeviceManager::Impl final : audio::DeviceCallback, midi::InputCallback {
     const double elapsed =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - began)
             .count();
-    if (frames > 0)
-      load = load.load() * .95 + elapsed * rate / double(frames) * .05;
+    if (frames > 0) {
+      const double used = elapsed * rate / double(frames);
+      load = load.load() * .95 + used * .05;
+      if (used > 1.0)
+        overloads.fetch_add(1, std::memory_order_relaxed);
+    }
   }
   void handleIncomingMidiMessage(midi::Input *source,
                                  const midi::Message &message) override {
@@ -105,6 +115,12 @@ std::vector<std::unique_ptr<audio::DeviceType>> platformTypes() {
   if (virtualAudio && std::string_view(virtualAudio) == "1") {
     types.push_back(createNativeCoreDeviceType("Virtual Audio (test only)",
                                                cyaudio::AudioBackend::nullDevice));
+    return types;
+  }
+  // The same, its outputs coming back to its inputs.
+  if (virtualAudio && std::string_view(virtualAudio) == "loopback") {
+    types.push_back(createLoopbackDeviceType(createNativeCoreDeviceType(
+        "Virtual Audio (test only)", cyaudio::AudioBackend::nullDevice)));
     return types;
   }
 #if defined(_WIN32)
@@ -161,7 +177,58 @@ base::CriticalSection &DeviceManager::getAudioCallbackLock() {
   return impl_->callbackLock;
 }
 double DeviceManager::getCpuUsage() const { return impl_->load.load(); }
+std::uint32_t DeviceManager::overloads() const {
+  return impl_->overloads.load(std::memory_order_relaxed);
+}
+base::Text DeviceManager::lostDevice() const {
+  if (!impl_->lost)
+    return {};
+  return impl_->lost->outputDeviceName.isNotEmpty()
+             ? impl_->lost->outputDeviceName
+             : impl_->lost->inputDeviceName;
+}
+DeviceManager::Watch DeviceManager::watch() {
+  using Clock = std::chrono::steady_clock;
+  constexpr auto pause = std::chrono::seconds(2);
+  auto &n = *impl_;
+  if (n.device) {
+    if (n.device->isPlaying())
+      return Watch::steady;
+    const auto setup = n.setup;
+    closeAudioDevice();
+    n.lost = setup;
+    n.retry = Clock::now() + pause;
+    return Watch::lost;
+  }
+  if (!n.lost || !n.type || Clock::now() < n.retry)
+    return Watch::steady;
+  const auto wanted = *n.lost;
+  const auto keep = [&] {
+    n.lost = wanted;
+    n.retry = Clock::now() + pause;
+    return Watch::steady;
+  };
+  n.type->scanForDevices();
+  const auto there = [&](const base::Text &name, bool input) {
+    return name.isEmpty() || n.type->getDeviceNames(input).contains(name);
+  };
+  if (!there(wanted.outputDeviceName, false))
+    return keep();
+  if (there(wanted.inputDeviceName, true) &&
+      setAudioDeviceSetup(wanted, false).isEmpty())
+    return Watch::restored;
+  // An input alone has nothing left to be opened with.
+  if (wanted.inputDeviceName.isEmpty() || wanted.outputDeviceName.isEmpty() ||
+      !n.type->hasSeparateInputsAndOutputs())
+    return keep();
+  auto without = wanted;
+  without.inputDeviceName = {};
+  if (setAudioDeviceSetup(without, false).isEmpty())
+    return Watch::restoredWithoutInput;
+  return keep();
+}
 void DeviceManager::closeAudioDevice() {
+  impl_->lost.reset();
   if (impl_->device)
     impl_->device->close();
   impl_->device.reset();

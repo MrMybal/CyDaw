@@ -5,7 +5,10 @@
 #else
 #define CYDAW_EXPORT __attribute__((visibility("default")))
 #endif
+#include <cmath>
 #include <cstring>
+#include <limits>
+#include <optional>
 #include <lv2/atom/atom.h>
 #include <lv2/atom/util.h>
 #include <lv2/buf-size/buf-size.h>
@@ -35,11 +38,15 @@ struct Lv2Export
     std::array<engine::MidiEffectEvent, 4096> midi{}, midiOutput{};
     const LV2_URID_Map *map{};
     LV2_URID sequence{}, midiType{}, chunk{}, stateKey{}, object{}, position{}, tempo{}, speed{}, frame{},
-        beat{}, floating{}, doubling{}, longing{};
+        beat{}, barBeat{}, beatUnit{}, beatsPerBar{}, floating{}, doubling{}, longing{}, integer{};
     int midiIn{-1}, midiOut{-1}, latencyPort{-1}, outputBus{}, inputCount{};
     // The longest block the processor was prepared for.
     int maxBlock{8192};
     double rate{}, seconds{}, bpm{120}, quarter{};
+    // The host counts in beats of its metre, an eighth's in 6/8.
+    double unit{4}, bar{4};
+    // The quarter note the bar starts at, when it says.
+    double barStart{std::numeric_limits<double>::quiet_NaN()};
     bool playing{};
     explicit Lv2Export(double sampleRate, const LV2_Feature *const *features) : rate(sampleRate)
     {
@@ -60,6 +67,10 @@ struct Lv2Export
         speed = id(LV2_TIME__speed);
         frame = id(LV2_TIME__frame);
         beat = id(LV2_TIME__beat);
+        barBeat = id(LV2_TIME__barBeat);
+        beatUnit = id(LV2_TIME__beatUnit);
+        beatsPerBar = id(LV2_TIME__beatsPerBar);
+        integer = id(LV2_ATOM__Int);
         floating = id(LV2_ATOM__Float);
         doubling = id(LV2_ATOM__Double);
         longing = id(LV2_ATOM__Long);
@@ -145,6 +156,8 @@ struct Lv2Export
                         auto *o = reinterpret_cast<const LV2_Atom_Object *>(&e->body);
                         if (o->body.otype == position)
                         {
+                            // Its unit may come after what it counts.
+                            std::optional<double> beats, beatsInBar, tempoInBeats;
                             auto *p = reinterpret_cast<const uint8_t *>(&o->body + 1);
                             auto *stop = reinterpret_cast<const uint8_t *>(&o->body) + o->atom.size;
                             while (p + sizeof(LV2_Atom_Property_Body) <= stop)
@@ -163,21 +176,35 @@ struct Lv2Export
                                     v = *reinterpret_cast<const double *>(value);
                                 else if (property->value.type == longing && property->value.size == 8)
                                     v = double(*reinterpret_cast<const int64_t *>(value));
+                                else if (property->value.type == integer && property->value.size == 4)
+                                    v = double(*reinterpret_cast<const int32_t *>(value));
                                 else
                                     valid = false;
                                 if (valid && std::isfinite(v))
                                 {
                                     if (property->key == tempo && v > 0)
-                                        bpm = v;
+                                        tempoInBeats = v;
+                                    else if (property->key == beatUnit && v >= 1)
+                                        unit = v;
+                                    else if (property->key == beatsPerBar && v >= 1)
+                                        bar = v;
                                     else if (property->key == speed)
                                         playing = v != 0;
                                     else if (property->key == frame)
                                         seconds = v / rate;
                                     else if (property->key == beat)
-                                        quarter = v;
+                                        beats = v;
+                                    else if (property->key == barBeat)
+                                        beatsInBar = v;
                                 }
                                 p += n;
                             }
+                            if (tempoInBeats)
+                                bpm = *tempoInBeats * 4 / unit;
+                            if (beats)
+                                quarter = *beats * 4 / unit;
+                            if (beats && beatsInBar)
+                                barStart = (*beats - *beatsInBar) * 4 / unit;
                         }
                     }
                     cursor += size;
@@ -225,6 +252,9 @@ struct Lv2Export
             block.clock.playing = playing;
             block.clock.quarterNotes = quarter + done / rate * bpm / 60;
             block.seconds = seconds + done / rate;
+            block.numerator = int(std::lround(bar));
+            block.denominator = int(std::lround(unit));
+            block.barStart = barStart;
             if (connected && !processor.process(block))
                 for (int c = 0; c < block.channels; ++c)
                     std::fill_n(block.output[c], length, 0.f);
@@ -259,7 +289,7 @@ struct Lv2Export
             }
         }
         if (ports[latencyPort].data)
-            *static_cast<float *>(ports[latencyPort].data) = float(processor.latency());
+            *static_cast<float *>(ports[latencyPort].data) = float(processor.playedLatency());
         seconds += frames / rate;
         quarter += frames / rate * bpm / 60;
     }

@@ -1,10 +1,11 @@
 """Native instrument section authoring, independent dimensions and portable export."""
 import argparse,json,socket,uuid
 from pathlib import Path
+from control_port import read_answer
 p=argparse.ArgumentParser();p.add_argument('--port',type=int,required=True);p.add_argument('--output',type=Path,required=True);a=p.parse_args();a.output.mkdir(parents=True,exist_ok=True)
 def request(**c):
  with socket.create_connection(('127.0.0.1',a.port),timeout=10) as s:
-  s.settimeout(120);s.sendall((json.dumps(c)+'\n').encode());return json.loads(s.makefile('rb').readline())
+  s.settimeout(120);s.sendall((json.dumps(c)+'\n').encode());return read_answer(s, a.port)
 def need(**c):
  r=request(**c);assert r.get('ok'),r;return r['result']
 def w(action,**kw):return need(cmd='workshop',action=action,**kw)

@@ -14,10 +14,7 @@ void MessageCollector::reset(double rate) {
   frame_ = 0;
 }
 void MessageCollector::addMessageToQueue(const Message &message) {
-  const auto stamp = message.getTimeStamp();
-  const auto ns = std::isfinite(stamp) && stamp > 0 && stamp < 9.0e9
-                      ? std::uint64_t(std::llround(stamp * 1e9))
-                      : monotonicNanoseconds();
+  const auto ns = arrivalNanoseconds(message);
   std::lock_guard guard(producer_);
   if (collector_.pushMidi(
           ns, {message.getRawData(), std::size_t(message.getRawDataSize())}) !=

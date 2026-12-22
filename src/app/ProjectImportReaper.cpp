@@ -1,7 +1,7 @@
 #include <cydaw/base/Utilities.h>
-#include <cydaw/base/Utilities.h>
 #include <cydaw/base/File.h>
 #include <cydaw/base/Text.h>
+#include <cydaw/base/TextEncoding.h>
 #include "ProjectImport.h"
 #include "ProjectImportShared.h"
 
@@ -128,7 +128,7 @@ public:
 
     cydaw::base::Result read()
     {
-        const auto content = file_.loadFileAsString();
+        const auto content = cydaw::base::asUtf8(file_.loadFileAsString());
         if (!content.trimStart().startsWith("<REAPER_PROJECT"))
             return cydaw::base::Result::fail("Not a Reaper project: " + file_.getFileName());
         const auto root = parse(content);

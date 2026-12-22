@@ -44,6 +44,31 @@ namespace cydaw::app::project_import::shared {
     return 0xff000000u | (static_cast<std::uint32_t>(red) << 16) | (static_cast<std::uint32_t>(green) << 8) | blue;
 }
 
+// The name a file taken out of a project gets on disk, from the one written in
+// it: no folder, no character or device name Windows reads otherwise ("CON",
+// "sound.wav:stream"), no more than 120 characters. Never empty.
+[[nodiscard]] cydaw::base::Text safeFileName(const cydaw::base::Text& written, const cydaw::base::Text& fallback = "Audio");
+
+// What a project may unpack on disk: a small archive can hold terabytes of
+// silence. Far above any real project's size next to its archive's.
+class ExtractionLimit {
+public:
+    explicit ExtractionLimit(const cydaw::base::File& archive);
+    // False: one more file of this size (as the archive declares it) is
+    // refused, for the limit or for the room left on the disk of `folder`.
+    [[nodiscard]] bool take(std::int64_t bytes, const cydaw::base::File& folder);
+
+    static constexpr int mostFiles = 20'000;
+    static constexpr std::int64_t roomKept = 512LL * 1024 * 1024;
+
+private:
+    std::int64_t left_ {};
+    int filesLeft_ { mostFiles };
+};
+
+// Written down as missing, with the reason when it is on a server.
+void reportMissing(ImportedProject& out, const cydaw::base::File& projectFolder, const cydaw::base::Text& path);
+
 // The audio file a project names: found where it says, or by its name
 // under the project's folder; reported missing otherwise.
 [[nodiscard]] inline cydaw::base::File audioFile(const cydaw::base::File& projectFolder, const cydaw::base::Text& path, ImportedProject& out)
@@ -52,7 +77,7 @@ namespace cydaw::app::project_import::shared {
         return {};
     auto file = resolveProjectAudioFile(projectFolder, path);
     if (file == cydaw::base::File())
-        out.missingFiles.addIfNotAlreadyThere(path);
+        reportMissing(out, projectFolder, path);
     return file;
 }
 

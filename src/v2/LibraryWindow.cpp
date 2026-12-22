@@ -1406,7 +1406,7 @@ void LibraryWindow::drawInstruments()
                 if (inserted.failed()) {
                     error = inserted.getErrorMessage();
                     if (!existing)
-                        (void) studio_.removeTrack(*track);
+                        (void) studio_.removeTrack(*track, false);
                     track.reset();
                 } else {
                     studio_.markDirty();
@@ -1417,7 +1417,7 @@ void LibraryWindow::drawInstruments()
                                                                   : studio_.insertLibraryDevice(*track, row.file);
             if (inserted.failed()) {
                 error = inserted.getErrorMessage();
-                (void) studio_.removeTrack(*track);
+                (void) studio_.removeTrack(*track, false);
                 track.reset();
             }
         }
@@ -1902,7 +1902,7 @@ void LibraryWindow::drawPresets()
             result = cydaw::base::Result::fail(error);
         if (result.failed()) {
             if (row.instrument)
-                (void) studio_.removeTrack(*track);
+                (void) studio_.removeTrack(*track, false);
             report(result.getErrorMessage(), true);
             return;
         }

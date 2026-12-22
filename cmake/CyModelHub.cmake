@@ -10,10 +10,21 @@ set(CYMODELHUB_BUILD_TESTS OFF)
 if(EXISTS "${CYDAW_CYMODELHUB_SOURCE_DIR}/include/cymodelhub/client.hpp")
     file(REAL_PATH "${CYDAW_CYMODELHUB_SOURCE_DIR}" cydaw_modelhub_source)
     find_package(Git QUIET)
+    set(cydaw_modelhub_revision "")
     if(Git_FOUND)
         execute_process(COMMAND "${GIT_EXECUTABLE}" -c "safe.directory=${cydaw_modelhub_source}"
-            -C "${cydaw_modelhub_source}" rev-parse HEAD OUTPUT_VARIABLE cydaw_modelhub_revision
-            OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+            -C "${cydaw_modelhub_source}" rev-parse --show-toplevel
+            OUTPUT_VARIABLE cydaw_modelhub_git_root OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+        # (Sources without their .git, inside CyDaw's folder: the commit found
+        # would be CyDaw's own.)
+        if(cydaw_modelhub_git_root STREQUAL cydaw_modelhub_source)
+            execute_process(COMMAND "${GIT_EXECUTABLE}" -c "safe.directory=${cydaw_modelhub_source}"
+                -C "${cydaw_modelhub_source}" rev-parse HEAD
+                OUTPUT_VARIABLE cydaw_modelhub_revision OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+        endif()
+    endif()
+    if(NOT cydaw_modelhub_revision)
+        set(cydaw_modelhub_revision "local source snapshot")
     endif()
     add_subdirectory("${cydaw_modelhub_source}" "${CMAKE_CURRENT_BINARY_DIR}/cymodelhub" EXCLUDE_FROM_ALL)
 else()

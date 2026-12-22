@@ -39,25 +39,26 @@ import tempfile
 import venv
 from pathlib import Path
 
-CUDA_INDEXES = ("cu130", "cu128", "cu126", "cu124")
-# The versions it was tried with, and how far from them it may go: no new
-# major release (other licences than components.json lists, other behaviour)
-# comes in unseen. PyTorch's builds differ by platform and CUDA index, so its
-# own range is a bound, not one version (torchaudio follows the PyTorch
-# installed, at its exact version).
-PIP_PACKAGE = "pip>=23,<27"
-NUMPY_PACKAGE = "numpy>=1.26,<3"
-TORCH_PACKAGE = "torch>=2.4,<3"
+CUDA_INDEXES = ("cu130", "cu126", "cu128", "cu124")
+# Exact versions only: what is installed is what was tried, with the licences
+# components.json lists; no new release, of a package or of what it needs,
+# comes in unseen. PyTorch's, by the index its build comes from (the last two
+# stopped at the version named); torchaudio's, by the PyTorch it goes with.
+# Everything else: constraints.txt.
+TORCH_VERSIONS = {"cpu": "2.14.1", "cu130": "2.14.1", "cu126": "2.14.1", "cu128": "2.11.0", "cu124": "2.6.0"}
+TORCHAUDIO_VERSIONS = {"2.14.1": "2.11.0", "2.11.0": "2.11.0", "2.6.0": "2.6.0"}
+CONSTRAINTS = ("--constraint", str(Path(__file__).resolve().with_name("constraints.txt")))
 # What the semantic search was tried with (CLAP through transformers).
-CLAP_PACKAGES = ("transformers==4.57.6",)
-# CREPE, the version tried (its model is inside).
-CREPE_PACKAGES = ("torchcrepe==0.0.24",)
+CLAP_PACKAGES = ("transformers",)
+# CREPE (its model is inside).
+CREPE_PACKAGES = ("torchcrepe",)
 # Written in an environment CyDAW made: the companion, run from it, keeps its
 # caches and temporary files in it.
 MARKER = "cydaw-environment.json"
 # Every pip call: no cache (a few gigabytes otherwise, on the system drive), no
-# version check (a request and a file of its own).
-PIP = ("-m", "pip", "--no-cache-dir", "--disable-pip-version-check")
+# version check (a request and a file of its own). Isolated (-I): no module is
+# taken from the folder CyDAW was started in.
+PIP = ("-I", "-m", "pip", "--no-cache-dir", "--disable-pip-version-check")
 
 
 def contain(folder: Path) -> None:
@@ -161,7 +162,7 @@ def run(command: list[str], fraction: float, label: str) -> int:
 
 def installed_torch(python: Path) -> str | None:
     """The PyTorch in the environment (its version, "2.13.0+cu130"), or None."""
-    result = subprocess.run([str(python), "-c", "import torch; print(torch.__version__)"], capture_output=True, text=True,
+    result = subprocess.run([str(python), "-I", "-c", "import torch; print(torch.__version__)"], capture_output=True, text=True,
                             encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     version = result.stdout.strip().splitlines()[-1] if result.returncode == 0 and result.stdout.strip() else ""
     return version or None
@@ -188,12 +189,14 @@ def _setup(folder: Path, torch: str, clap: bool, crepe: bool) -> int:
         emit(error=f"no Python in the new environment ({python})")
         return 1
     (folder / MARKER).write_text(json.dumps({"format": "cydaw-companion-environment", "version": 1}), encoding="utf-8")
-    if run([str(python), *PIP, "install", "--upgrade", PIP_PACKAGE, NUMPY_PACKAGE], 0.2, "numpy") != 0:
+    if run([str(python), *PIP, "install", "--upgrade", *CONSTRAINTS, "pip", "numpy"], 0.2, "numpy") != 0:
         emit(error="pip could not install numpy")
         return 1
     if torch == "cpu":
-        if run([str(python), *PIP, "install", TORCH_PACKAGE, "--index-url", "https://download.pytorch.org/whl/cpu"],
-               0.5, "PyTorch (CPU)") != 0:
+        # One that is there already, whatever its version, stays.
+        if installed_torch(python) is None and run(
+                [str(python), *PIP, "install", *CONSTRAINTS, f"torch=={TORCH_VERSIONS['cpu']}", "--index-url",
+                 "https://download.pytorch.org/whl/cpu"], 0.5, "PyTorch (CPU)") != 0:
             emit(error="pip could not install PyTorch (CPU)")
             return 1
     elif torch == "cuda":
@@ -203,7 +206,7 @@ def _setup(folder: Path, torch: str, clap: bool, crepe: bool) -> int:
         version = installed_torch(python)
         replacing = version is not None and "+cu" not in version
         for index in CUDA_INDEXES:
-            command = [str(python), *PIP, "install", "--upgrade", TORCH_PACKAGE, "--index-url",
+            command = [str(python), *PIP, "install", "--upgrade", *CONSTRAINTS, f"torch=={TORCH_VERSIONS[index]}", "--index-url",
                        f"https://download.pytorch.org/whl/{index}"]
             if replacing:
                 command.insert(command.index("--upgrade") + 1, "--force-reinstall")
@@ -214,7 +217,7 @@ def _setup(folder: Path, torch: str, clap: bool, crepe: bool) -> int:
                        + (f" (PyTorch {version} for the processor is still installed)" if replacing else ""))
             return 1
     if clap:
-        if run([str(python), *PIP, "install", *CLAP_PACKAGES], 0.85, "transformers (semantic search)") != 0:
+        if run([str(python), *PIP, "install", *CONSTRAINTS, *CLAP_PACKAGES], 0.85, "transformers (semantic search)") != 0:
             emit(error="pip could not install transformers")
             return 1
     if crepe:
@@ -225,16 +228,18 @@ def _setup(folder: Path, torch: str, clap: bool, crepe: bool) -> int:
         # The index of its build: "+cu130" -> cu130; "+cpu" or none -> cpu.
         local = version.split("+", 1)[1] if "+" in version else "cpu"
         index = local if local.startswith("cu") else "cpu"
-        if run([str(python), *PIP, "install", "torchaudio", f"torch=={version}", "--index-url",
+        audio = TORCHAUDIO_VERSIONS.get(version.split("+", 1)[0])
+        if run([str(python), *PIP, "install", *CONSTRAINTS, f"torchaudio=={audio}" if audio else "torchaudio",
+                f"torch=={version}", "--index-url",
                 f"https://download.pytorch.org/whl/{index}"], 0.88, f"torchaudio ({index})") != 0:
             emit(error="pip could not install torchaudio for this PyTorch")
             return 1
-        if run([str(python), *PIP, "install", *CREPE_PACKAGES, f"torch=={version}"], 0.92, "torchcrepe (CREPE)") != 0:
+        if run([str(python), *PIP, "install", *CONSTRAINTS, *CREPE_PACKAGES, f"torch=={version}"], 0.92, "torchcrepe (CREPE)") != 0:
             emit(error="pip could not install torchcrepe")
             return 1
     emit(progress=0.95, message="check")
     package = Path(__file__).resolve().parents[1]
-    result = subprocess.run([str(python), "-X", "utf8", "-c",
+    result = subprocess.run([str(python), "-I", "-X", "utf8", "-c",
                              f"import sys; sys.path.insert(0, r'{package.as_posix()}'); "
                              "from cydaw_companion.__main__ import main; sys.exit(main(['info']))"],
                             capture_output=True, text=True, encoding="utf-8", errors="replace",

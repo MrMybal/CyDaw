@@ -253,9 +253,13 @@ void AiModels::loadCatalogue()
             const auto safe = std::all_of(model.files.begin(), model.files.end(), [](const AiModel::File& file) {
                 return locations::staysInside(file.path);
             });
+            // Encrypted, or on this computer (a mirror, the tests' server).
+            const auto secure = model.baseUrl.startsWithIgnoreCase("https://") || model.baseUrl.startsWithIgnoreCase("http://127.0.0.1:")
+                || model.baseUrl.startsWithIgnoreCase("http://127.0.0.1/") || model.baseUrl.startsWithIgnoreCase("http://localhost:")
+                || model.baseUrl.startsWithIgnoreCase("http://localhost/");
             // Its id and version name its folder (removed whole on "Remove").
             if (locations::isPlainName(model.id) && locations::isPlainName(model.version) && !model.files.empty() && safe
-                && model.baseUrl.startsWithIgnoreCase("http"))
+                && secure)
                 models_.push_back(std::move(model));
         }
 }

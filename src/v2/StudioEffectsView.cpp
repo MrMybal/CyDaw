@@ -1,8 +1,10 @@
 #include <cydaw/base/Utilities.h>
 #include <cydaw/base/Text.h>
 #include "StudioEffectsView.h"
+#include "Icons.h"
 #include <cyui/modules/AudioViews.h>
 
+#include "Icons.h"
 #include "Theme.h"
 #include "Widgets.h"
 
@@ -2300,7 +2302,7 @@ bool polarView(std::vector<Param>& parameters, const Pane& pane, const Box& box,
     if (ImGui::IsItemHovered() && !active)
         ImGui::SetTooltip("%s", L("Glissez la source : sa distance au micro (cm) et son angle (devant en haut).",
                                   "Drag the source: its distance from the microphone (cm) and its angle (front at the top)."));
-    handleDot(list, source, IM_COL32(255, 210, 120, 255), active, "\xe2\x99\xaa");
+    handleDot(list, source, IM_COL32(255, 210, 120, 255), active, icon::note);
     char label[32];
     std::snprintf(label, sizeof(label), "%.0f cm  %.0f\xc2\xb0", values[ampd::micDistance], values[ampd::micAngle]);
     text(list, ImVec2(box.min.x + dp(4.0f), box.max.y - ImGui::GetFontSize() * 0.75f), p.textDim, label, 0.58f);

@@ -12,12 +12,14 @@ import subprocess
 import tempfile
 import time
 import wave
+from control_port import free_port, read_answer
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--exe', type=Path, required=True)
 p.add_argument('--output', type=Path, required=True)
 p.add_argument('--port', type=int, default=48706)
 a = p.parse_args()
+a.port = free_port(a.port)
 a.output.mkdir(parents=True, exist_ok=True)
 width = max(1800, ctypes.windll.user32.GetSystemMetrics(0) + 256)
 height = max(1100, ctypes.windll.user32.GetSystemMetrics(1) + 128)
@@ -37,7 +39,7 @@ with tempfile.TemporaryDirectory(prefix='profile-', dir=a.output) as temporary:
             with socket.create_connection(('127.0.0.1', a.port), timeout=5) as sock:
                 sock.settimeout(30)
                 sock.sendall((json.dumps(request)+'\n').encode())
-                result = json.loads(sock.makefile('rb').readline())
+                result = read_answer(sock, a.port)
             assert result.get('ok'), result
             return result['result']
         def wait(fn, seconds=30):

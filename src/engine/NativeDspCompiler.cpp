@@ -333,9 +333,20 @@ bool updateNativeDspProcessorParameters(
     return false;
 }
 
+bool canKeepNativeDspProcessor(const NativeDspNode& before, const NativeDspNode& after) noexcept
+{
+    if (before.id != after.id || before.kind != after.kind || isControlOnly(after.kind)
+        || after.kind == NativeDspNodeKind::containerEnd || after.kind == NativeDspNodeKind::containerTap)
+        return false;
+    if (const auto* effect = effectForKind(after.kind); effect != nullptr && effect->container)
+        return false;
+    // A response or a table is given to a processor when it is made.
+    return before.impulse == after.impulse && before.wavetable == after.wavetable;
+}
+
 RenderPlanResult compileNativeDspGraph(
     const NativeDspGraph& graph, const ProcessSpec spec,
-    const NativeDspProcessorObserver& observer)
+    const NativeDspProcessorObserver& observer, const NativeDspProcessorKeeper& keeper)
 {
     if (graph.nodes.empty() || graph.outputNodeId == 0)
         return { RenderPlanError::missingOutput,
@@ -350,7 +361,10 @@ RenderPlanResult compileNativeDspGraph(
         generatedId = std::max(generatedId, node.id);
         if (isControlOnly(node.kind))
             continue;
-        auto processor = makeNativeDspProcessor(node);
+        auto processor = keeper ? keeper(node) : std::shared_ptr<AudioProcessor> {};
+        const auto kept = processor != nullptr;
+        if (!kept)
+            processor = makeNativeDspProcessor(node);
         if (processor == nullptr)
             return { RenderPlanError::invalidNode,
                      "The native DSP graph contains an unsupported processor",
@@ -363,7 +377,7 @@ RenderPlanResult compileNativeDspGraph(
             observer(node, processor.get());
         const auto error = builder.addNode(
             node.id, std::move(processor),
-            node.kind == NativeDspNodeKind::input, node.inputBus);
+            node.kind == NativeDspNodeKind::input, node.inputBus, kept);
         if (error != RenderPlanError::none)
             return { error, "Cannot add a node to the native DSP plan", {} };
     }

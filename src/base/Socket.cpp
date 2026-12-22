@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <cydaw/base/Socket.h>
 #include <memory>
 #if defined(_WIN32)
@@ -12,8 +13,9 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/tcp.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 namespace cydaw::base {
@@ -52,6 +54,18 @@ void nonblocking(Descriptor value, bool enabled) {
 }
 #endif
 int wait(Descriptor value, bool reading, int timeout) {
+#if !defined(_WIN32)
+  // Not select: its sets hold descriptors under 1024 only, and a session
+  // streaming a large sampler has more files open than that.
+  pollfd entry{value, short(reading ? POLLIN : POLLOUT), 0};
+  int answer;
+  do
+    answer = ::poll(&entry, 1, timeout);
+  while (answer < 0 && errno == EINTR);
+  // A closed peer or a pending error is for the next read or write to tell,
+  // after what came before it.
+  return answer <= 0 ? answer : (entry.revents & POLLNVAL) ? -1 : 1;
+#else
   fd_set reads, writes, errors;
   FD_ZERO(&reads);
   FD_ZERO(&writes);
@@ -62,6 +76,7 @@ int wait(Descriptor value, bool reading, int timeout) {
   const auto result = ::select(int(value) + 1, &reads, &writes, &errors,
                                timeout < 0 ? nullptr : &delay);
   return result <= 0 ? result : FD_ISSET(value, &errors) ? -1 : 1;
+#endif
 }
 } // namespace
 void StreamingSocket::close() {
@@ -70,6 +85,40 @@ void StreamingSocket::close() {
     ::shutdown(Descriptor(value), 2);
     release(Descriptor(value));
   }
+}
+void StreamingSocket::interrupt() {
+  if (const auto value = socket_.load(); value != -1)
+    ::shutdown(Descriptor(value), 2);
+}
+void StreamingSocket::closeAfterAnswer(const int timeoutMs) {
+  if (const auto value = socket_.load(); value != -1) {
+    ::shutdown(Descriptor(value), 1);
+    const auto until = std::chrono::steady_clock::now() +
+                       std::chrono::milliseconds(std::max(0, timeoutMs));
+    char unread[4096];
+    for (;;) {
+      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            until - std::chrono::steady_clock::now())
+                            .count();
+      if (left <= 0 || wait(Descriptor(value), true, int(left)) <= 0 ||
+          ::recv(Descriptor(value), unread, sizeof(unread), 0) <= 0)
+        break;
+    }
+  }
+  close();
+}
+void StreamingSocket::setWriteTimeout(int milliseconds) {
+  const auto value = socket_.load();
+  if (value == -1)
+    return;
+#if defined(_WIN32)
+  const DWORD limit = DWORD(std::max(0, milliseconds));
+#else
+  const timeval limit{std::max(0, milliseconds) / 1000,
+                      (std::max(0, milliseconds) % 1000) * 1000};
+#endif
+  setsockopt(Descriptor(value), SOL_SOCKET, SO_SNDTIMEO,
+             reinterpret_cast<const char *>(&limit), sizeof(limit));
 }
 bool StreamingSocket::createListener(int port, const Text &address) {
   close();
@@ -188,11 +237,22 @@ int StreamingSocket::write(const void *source, int size) {
 #else
   constexpr int flags = 0;
 #endif
-  const auto count = ::send(Descriptor(current),
-                            static_cast<const char *>(source), size, flags);
-  if (count <= 0)
-    close();
-  return int(count);
+  int sent = 0;
+  while (sent < size) {
+    const auto count =
+        ::send(Descriptor(current), static_cast<const char *>(source) + sent,
+               size - sent, flags);
+#if !defined(_WIN32)
+    if (count < 0 && errno == EINTR)
+      continue;
+#endif
+    if (count <= 0) {
+      close();
+      return sent > 0 ? sent : int(count);
+    }
+    sent += int(count);
+  }
+  return sent;
 }
 int StreamingSocket::getBoundPort() const {
   const auto current = socket_.load();

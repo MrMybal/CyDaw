@@ -209,8 +209,6 @@ public:
 
     bool open(cydaw::base::TextList command, cydaw::base::Text& error, const std::atomic<bool>* stop)
     {
-        // Every request carries it: the worker answers no other connection.
-        command.addArray({ "--token", token_ });
         if (!process_.start(command, cydaw::base::ChildProcess::wantStdOut | cydaw::base::ChildProcess::wantStdErr)) {
             error = ui::Ls("Python ne démarre pas : ", "Python does not start: ") + command[0];
             return false;
@@ -355,6 +353,8 @@ private:
             const std::scoped_lock lock(outputMutex_);
             if (value.isObject() && value.hasProperty("port")) {
                 device_ = value.getProperty("device", {}).toString();
+                // Before the port, which open() waits for.
+                token_ = value.getProperty("token", {}).toString();
                 port_ = static_cast<int>(value.getProperty("port", 0));
             } else if (value.isObject() && value.hasProperty("error")) {
                 lastError_ = value.getProperty("error", {}).toString();
@@ -367,7 +367,10 @@ private:
 
     cydaw::base::ChildProcess process_;
     cydaw::base::StreamingSocket socket_;
-    const cydaw::base::Text token_ { cydaw::base::Uuid().toString() };
+    // Made by the worker and told on its own output, which nobody else reads
+    // (a command line, every program of the machine can). Every request
+    // carries it: the worker answers no other connection.
+    cydaw::base::Text token_;
     std::mutex requestMutex_;
     mutable std::mutex outputMutex_;
     cydaw::base::Text lastError_;

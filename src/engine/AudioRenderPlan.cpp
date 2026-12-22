@@ -1,7 +1,9 @@
 #include <cydaw/engine/AudioRenderPlan.h>
+#include <cydaw/audio/FiniteGuard.h>
 #include <cydaw/engine/EffectCatalogue.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <queue>
@@ -20,6 +22,24 @@ AudioBlockView piece(const AudioBlockView& view, const std::uint32_t offset, con
 // While a node's values glide, it processes this many frames at a time.
 constexpr std::uint32_t kGlidePiece = 32;
 
+// The loudest sample of a channel.
+float peak(const float* const samples, const std::uint32_t frames) noexcept
+{
+    auto loudest = 0.0f;
+    for (std::uint32_t frame = 0; frame < frames; ++frame)
+        loudest = std::max(loudest, std::abs(samples[frame]));
+    return loudest;
+}
+
+// Whether a block holds only numbers.
+bool finite(const AudioBlockView& view) noexcept
+{
+    for (std::uint32_t channel = 0; channel < view.channelCount; ++channel)
+        if (!cydaw::audio::allFinite(view.channel(channel), view.frameCount))
+            return false;
+    return true;
+}
+
 } // namespace
 
 void AudioRenderPlan::process(const AudioBlockView input,
@@ -34,6 +54,7 @@ void AudioRenderPlan::process(const AudioBlockView input, const AudioBlockView* 
 {
     const auto frames = std::min({ input.frameCount, output.frameCount, spec_.maximumBlockSize });
     clearAudio({ output.data, output.channelCount, frames, output.channelStride });
+    auto loudestInside = 0.0f;
 
     for (std::size_t index = 0; index < nodes_.size(); ++index) {
         auto& node = nodes_[index];
@@ -50,6 +71,10 @@ void AudioRenderPlan::process(const AudioBlockView input, const AudioBlockView* 
                 if (extra.data != nullptr && extra.frameCount >= frames)
                     copyAudio(nodeInput, { extra.data, extra.channelCount, frames, extra.channelStride });
             }
+            // What comes from outside (a hosted plug-in before the graph)
+            // must not reach a filter's memory if it is not a number.
+            if (!finite(nodeInput))
+                clearAudio(nodeInput);
         }
         // The latest of what reaches the node; what comes sooner waits for
         // it, so a dry path meets a look-ahead's output in time.
@@ -122,8 +147,20 @@ void AudioRenderPlan::process(const AudioBlockView input, const AudioBlockView* 
                 run(offset, count, at);
             }
         }
+        // A node that lost its numbers (a filter driven out of its range)
+        // would give them no more: it starts again from silence, and
+        // nothing after it hears of it.
+        if (!finite(nodeOutput)) {
+            clearAudio(nodeOutput);
+            processor.reset();
+            repairs_.fetch_add(1, std::memory_order_relaxed);
+        }
         nodeLatency_[index] = std::min(maximumLatency_, arrival + std::min(node.processor->latencySamples(),
                                                                            node.processor->maximumLatencySamples()));
+        // Of a node switched off, what it would have given.
+        if (bypasses_ != nullptr && bypasses_[index].mix > 0.0f)
+            for (std::uint32_t channel = 0; channel < nodeOutput.channelCount; ++channel)
+                loudestInside = std::max(loudestInside, peak(nodeOutput.channel(channel), frames));
         if (bypasses_ != nullptr
             && (anyBypass_.load(std::memory_order_relaxed) || bypasses_[index].mix > 0.0f
                 || bypasses_[index].ring.maximumFrameCount() > 1))
@@ -133,10 +170,7 @@ void AudioRenderPlan::process(const AudioBlockView input, const AudioBlockView* 
             const auto produced = nodes_[index].outputBuffer.view(frames);
             auto block = 0.0f;
             for (std::uint32_t channel = 0; channel < std::min<std::uint32_t>(2, produced.channelCount); ++channel) {
-                const auto* samples = produced.channel(channel);
-                auto loudest = 0.0f;
-                for (std::uint32_t frame = 0; frame < frames; ++frame)
-                    loudest = std::max(loudest, std::abs(samples[frame]));
+                const auto loudest = peak(produced.channel(channel), frames);
                 auto& kept = peaks_[index * 2 + channel];
                 if (loudest > kept.load(std::memory_order_relaxed))
                     kept.store(loudest, std::memory_order_relaxed);
@@ -144,8 +178,10 @@ void AudioRenderPlan::process(const AudioBlockView input, const AudioBlockView* 
             }
             if (levels_ != nullptr)
                 levels_[index].store(block, std::memory_order_relaxed);
+            loudestInside = std::max(loudestInside, block);
         }
     }
+    loudestInside_ = loudestInside;
 
     copyAudio({ output.data, output.channelCount, frames, output.channelStride },
               nodes_[outputNodeIndex_].outputBuffer.view(frames));
@@ -292,6 +328,26 @@ void AudioRenderPlan::setBypasses(const std::span<const BypassedNode> bypassed) 
     anyBypass_.store(any, std::memory_order_release);
 }
 
+void AudioRenderPlan::settleBypasses() noexcept
+{
+    if (bypasses_ == nullptr)
+        return;
+    for (std::size_t index = 0; index < nodes_.size(); ++index) {
+        auto& state = bypasses_[index];
+        const auto wanted = state.wanted.load(std::memory_order_relaxed);
+        state.mix = wanted != -1 ? 1.0f : 0.0f;
+        state.from = wanted;
+    }
+}
+
+std::shared_ptr<AudioProcessor> AudioRenderPlan::processor(const NodeId node) const noexcept
+{
+    for (const auto& candidate : nodes_)
+        if (candidate.id == node)
+            return candidate.processor;
+    return {};
+}
+
 bool AudioRenderPlan::lastSignals(const NodeId node, const std::uint32_t frameCount, AudioBlockView& input,
                                   AudioBlockView& output) noexcept
 {
@@ -316,20 +372,32 @@ void AudioRenderPlan::reset() noexcept
         line.ring.clear(line.ring.maximumFrameCount());
         line.write = 0;
     }
+    // What waits in a switched-off node's line is the past too.
+    if (bypasses_ != nullptr)
+        for (std::size_t index = 0; index < nodes_.size(); ++index) {
+            bypasses_[index].ring.clear(bypasses_[index].ring.maximumFrameCount());
+            bypasses_[index].write = 0;
+        }
 }
 
 std::uint32_t AudioRenderPlan::latencySamples() const noexcept
 {
     // The nodes are in processing order: a node's sources come before it.
-    // Not the audio thread's own figures (nodeLatency_), which it is writing:
-    // this is for the control thread, which may allocate.
+    // Not the audio thread's own figures (nodeLatency_), which it is writing.
+    // An exported plug-in asks from its audio thread: a graph of a usual
+    // size is worked out on the stack.
     if (maximumLatency_ == 0)
         return 0;
-    std::vector<std::uint32_t> latencies;
-    try {
-        latencies.assign(nodes_.size(), 0);
-    } catch (...) {
-        return maximumLatency_;
+    std::array<std::uint32_t, 512> few;
+    std::vector<std::uint32_t> many;
+    auto* latencies = few.data();
+    if (nodes_.size() > few.size()) {
+        try {
+            many.resize(nodes_.size());
+        } catch (...) {
+            return maximumLatency_;
+        }
+        latencies = many.data();
     }
     for (std::size_t index = 0; index < nodes_.size(); ++index) {
         auto arrival = std::uint32_t {};
@@ -382,15 +450,16 @@ bool AudioRenderPlan::hasConnection(const NodeId source,
 }
 
 RenderPlanError AudioRenderPlanBuilder::addNode(const NodeId id,
-                                                 std::unique_ptr<AudioProcessor> processor,
+                                                 std::shared_ptr<AudioProcessor> processor,
                                                  const bool receivesExternalInput,
-                                                 const std::uint32_t externalBus)
+                                                 const std::uint32_t externalBus,
+                                                 const bool prepared)
 {
     if (id == 0 || processor == nullptr)
         return RenderPlanError::invalidNode;
     if (nodes_.contains(id))
         return RenderPlanError::duplicateNode;
-    nodes_.emplace(id, BuildNode { std::move(processor), receivesExternalInput, externalBus });
+    nodes_.emplace(id, BuildNode { std::move(processor), receivesExternalInput, externalBus, prepared });
     return RenderPlanError::none;
 }
 
@@ -452,7 +521,8 @@ RenderPlanResult AudioRenderPlanBuilder::compile(const ProcessSpec spec, const N
         const auto index = plan->nodes_.size();
         runtimeIndices.emplace(id, index);
         auto& buildNode = nodes_.at(id);
-        buildNode.processor->prepare(spec);
+        if (!buildNode.prepared)
+            buildNode.processor->prepare(spec);
         AudioRenderPlan::RuntimeNode runtimeNode;
         runtimeNode.id = id;
         runtimeNode.processor = std::move(buildNode.processor);

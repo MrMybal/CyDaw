@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+<!DOCTYPE lmms-project>
+<lmms-project version="1.0" creator="LMMS" creatorversion="1.2.2" type="song">
+  <head timesig_numerator="4" timesig_denominator="4" mastervol="100" bpm="140"/>
+  <song><trackcontainer>
+    <track type="0" name="Lead" muted="0"><instrumenttrack vol="100" pan="0" basenote="57"><instrument name="audiofileprocessor"><audiofileprocessor src="drums/kick.ogg"/></instrument></instrumenttrack>
+      <pattern pos="0" len="192" type="1"><note pos="0" len="48" key="60" vol="100" pan="0"/><note pos="48" len="-192" key="200" vol="999"/></pattern></track>
+    <track type="1" name="Beat"><bbtrack><trackcontainer><track type="0" name="Kick"><instrumenttrack/><pattern pos="0" len="192" type="0" steps="16"><note pos="0" len="-192" key="57" vol="100"/></pattern></track></trackcontainer></bbtrack><bbtco pos="0" len="768"/></track>
+    <track type="2" name="Audio"><sampletrack vol="100"/><sampletco pos="0" len="384" src="C:/nowhere/x.wav"/></track>
+  </trackcontainer></song>
+</lmms-project>

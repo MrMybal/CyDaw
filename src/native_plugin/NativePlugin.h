@@ -39,7 +39,8 @@ class Plugin final : public Steinberg::Vst::SingleComponentEffect, public Steinb
     Steinberg::Vst::ParamValue PLUGIN_API getParamNormalized(Steinberg::Vst::ParamID) override;
     Steinberg::uint32 PLUGIN_API getLatencySamples() override
     {
-        return Steinberg::uint32(processor_.latency());
+        latency_ = processor_.latency();
+        return Steinberg::uint32(latency_);
     }
     Steinberg::uint32 PLUGIN_API getTailSamples() override
     {
@@ -60,8 +61,25 @@ class Plugin final : public Steinberg::Vst::SingleComponentEffect, public Steinb
     }
 
   private:
+    // Tells the host when what it was told no longer holds (a look-ahead, an
+    // oversampling turned): it compensates again. The interface's thread,
+    // where hosts bring every change of value, an automation's too.
+    void announceLatency();
+    void applyChange(Steinberg::Vst::ParamID, Steinberg::Vst::ParamValue);
+    void sendEvents(Steinberg::Vst::IEventList &, std::span<const engine::MidiEffectEvent>, Steinberg::int32 from);
     NativeProcessor processor_;
+    // As last told; below 0, not asked yet.
+    int latency_{-1};
     std::array<engine::MidiEffectEvent, 4096> midi_{}, midiOut_{};
     std::array<NativeBlock::Bus, 16> buses_{};
+    std::array<std::array<float *, 8>, 16> pieceInputs_{};
+    // A block's automation points, in the order of their time.
+    struct Change
+    {
+        Steinberg::int32 offset{}, order{};
+        Steinberg::Vst::ParamID id{};
+        Steinberg::Vst::ParamValue value{};
+    };
+    std::array<Change, 2048> changes_{};
 };
 } // namespace cydaw::native

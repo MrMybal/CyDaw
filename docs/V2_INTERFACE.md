@@ -1218,7 +1218,12 @@ l'export (qui joue le projet en temps réel par le master) continuent, la carte 
   `status` donne le niveau crête et RMS de chaque piste et du master (`meters`, `masterMeter`) ;
   `set_node` accepte `"collapsed"` ; `add_automation`, `list_automation` et `clear_automation`
   acceptent `"key"` (un paramètre de `list_parameters`, valeurs dans ses unités).
-- Plantage : la pile d'appels symbolisée est écrite dans `%TEMP%\cydaw2-crash.txt`.
+- Plantage : un rapport reste sur l'ordinateur, dans `%LOCALAPPDATA%\CyDAW\crash` (Linux :
+  `~/.local/share/CyDAW/crash`), les dix derniers étant gardés. `cydaw-<date>-<heure>-<processus>.txt`
+  donne la version, l'identifiant du build, le thread et chaque niveau de la pile en module+décalage,
+  puis les noms de fonctions quand les symboles sont là ; à côté, sous Windows, un minidump `.dmp`
+  (piles et modules, sans le reste de la mémoire). Les symboles d'une version sont dans
+  `<build>/symbols/<configuration>`, jamais dans l'installateur : gardez-les avec chaque version publiée.
 - Sauvegarde automatique toutes les 45 s tant qu'il reste des modifications, proposée au démarrage
   suivant après un plantage (`%APPDATA%\CyDAW\Recovery\last-session-v2.cydaw-recovery`).
 

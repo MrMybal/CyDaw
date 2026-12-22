@@ -7,7 +7,7 @@ order: 34
 kind: guide
 previous: workspace
 next:
-revision: d24730438920027c
+revision: 4cfb2d2834216b1d
 ---
 
 ## Overview {#overview}
@@ -29,7 +29,7 @@ Commands act on the focused editor and active mode. Text/source fields keep typi
 | Ctrl+Shift+F1 | Help for the active mode/editor. |
 | Ctrl+N / Ctrl+O / Ctrl+S | New/open/save in the active session context. |
 | Ctrl+Shift+S | Save as. |
-| Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z | Undo / redo in the relevant editor. |
+| Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z | Undo / redo; in the Studio, in the order things were done. |
 | Ctrl+J | Hide/restore bottom panel. |
 | F1 / F2 | Studio Arrangement / Launcher. |
 | F3 / F4 / F5 / F6 | Devices / Graph / Mixer / Editor. |

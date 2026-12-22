@@ -1,10 +1,11 @@
 """Verify actual CyDAW help entry points in a private hidden silent process."""
 import argparse,json,os,socket,subprocess,tempfile,time
 from pathlib import Path
+from control_port import free_port, read_answer
 def main():
  p=argparse.ArgumentParser();p.add_argument('--exe',type=Path,required=True);p.add_argument('--output',type=Path,required=True);p.add_argument('--port',type=int,default=48064)
  p.add_argument('--assistant-enabled',action='store_true',help='The Help menu starts with the AI assistant entry.')
- a=p.parse_args();a.output.mkdir(parents=True,exist_ok=True)
+ a=p.parse_args();a.port=free_port(a.port);a.output.mkdir(parents=True,exist_ok=True)
  # CyInstaller adds one row before Keyboard shortcuts.
  manual_row, shortcuts_row=(67,126) if a.assistant_enabled else (43,104)
  with tempfile.TemporaryDirectory(prefix='cydaw-help-') as tmp:
@@ -16,7 +17,7 @@ def main():
    app=subprocess.Popen([str(a.exe.resolve()),'--hidden','--silent','--language=en','--window-size=1800x1100',f'--control-port={a.port}'],cwd=scratch,env=env,startupinfo=startup,stdout=log,stderr=subprocess.STDOUT)
    def raw(**data):
     with socket.create_connection(('127.0.0.1',a.port),timeout=5) as s:
-     s.settimeout(120);s.sendall((json.dumps(data)+'\n').encode());return json.loads(s.makefile('rb').readline())
+     s.settimeout(120);s.sendall((json.dumps(data)+'\n').encode());return read_answer(s, a.port)
    def q(**data):
     result=raw(**data);assert result.get('ok'),(data,result);return result['result']
    def help(**kw):return q(cmd='manual',**kw)

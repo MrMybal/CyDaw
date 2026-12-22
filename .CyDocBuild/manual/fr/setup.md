@@ -8,7 +8,7 @@ order: 1
 kind: guide
 previous: welcome
 next: workspace
-sourceRevision: c893cebe6884db2b
+sourceRevision: ce1161f08b6a882c
 ---
 
 ## Vue d’ensemble {#overview}
@@ -47,6 +47,12 @@ Ouvrir **Aide > Rechercher des mises à jour**, puis **Ouvrir CyInstaller**, lai
 Dans Options > Réglages audio choisir pilote, carte, fréquence et tampon. Activer la paire reliée aux enceintes. Sur une carte multicanal, les sorties 1/2 peuvent différer de la paire choisie dans son mixeur matériel. Lire un signal connu à faible niveau et contrôler dans l'ordre piste, master, sortie sélectionnée et monitoring matériel.
 
 Un petit tampon réduit le retard mais demande une exécution plus régulière. L'augmenter si le son craque ou si les surcharges montent. Garder une fréquence compatible avec la session et les applications utilisant un pilote partagé. Installer ASIO n'ajoute pas ce backend au paquet WASAPI.
+
+**Craquements** compte les blocs calculés trop tard depuis le démarrage : s'il monte pendant la lecture, agrandir le tampon. **Rendre les pistes sur plusieurs cœurs** répartit les pistes indépendantes sur le processeur ; le son est le même, la case ne sert qu'à comparer ou à laisser des cœurs libres.
+
+Les prises sont placées sous ce qui a été entendu : la latence annoncée par la carte et celle des effets sont retirées d'office. Si une carte annonce mal la sienne, régler **Décalage d'enregistrement** : une valeur positive avance les prises. Pour le trouver, relier une sortie à une entrée, enregistrer un clic et comparer les deux.
+
+Si la carte est débranchée, la lecture s'arrête, la prise en cours est gardée et CyDAW reprend la carte dès qu'elle revient.
 
 ## MIDI et écoute {#midi}
 Dans Options > Contrôleurs et entrées > Matériel détecté, activer l'entrée MIDI voulue, sélectionner une piste instrument et jouer. Une piste audio demande une source ou entrée d'enregistrement ; un clip MIDI demande un instrument. Armer la piste et contrôler entrée et écoute avant d'enregistrer. Ctrl+K active le clavier musical de l'ordinateur ; octave, vélocité et aperçu des touches se trouvent dans l’onglet Clavier musical de cette même fenêtre.

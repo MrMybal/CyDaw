@@ -422,6 +422,7 @@ public:
         const auto wetGain = std::min(1.0, 2.0 * mix);
         // The tape's speed follows the knob as a motor does: a glide.
         const auto glide = smoothing(120.0, rate_);
+        const auto driftGlide = followAt48k(0.0002, rate_);
         const auto wowStep = 2.0 * kPi * 0.55 / rate_;
         const auto flutterStep = 2.0 * kPi * 6.3 / rate_;
         for (std::uint32_t frame = 0; frame < frames; ++frame) {
@@ -441,7 +442,7 @@ public:
                 driftCount_ = static_cast<int>(0.1 * rate_);
                 driftTarget_ = noise();
             }
-            drift_ += (driftTarget_ - drift_) * 0.0002;
+            drift_ += (driftTarget_ - drift_) * driftGlide;
             const auto wobble = 1.0 + wow * (0.0035 * std::sin(wow_) + 0.0012 * std::sin(flutter_) + 0.002 * drift_);
             std::array<double, 3> heard {};
             auto heads = 0.0;
@@ -900,7 +901,10 @@ public:
         const auto drive = dbToGain(30.0 * amount[2]);
         const auto bits = 16.0 - 12.0 * amount[3];
         const auto step = std::pow(2.0, 1.0 - bits);
-        const auto hold = 1.0 + 15.0 * amount[3] * amount[3];
+        // In samples of 48 kHz: fewer of them sound the same at every rate.
+        const auto hold = 1.0 + 15.0 * amount[3] * amount[3] * rate_ / 48'000.0;
+        const auto crackleFall = std::pow(0.55, 48'000.0 / rate_);
+        const auto driftGlide = followAt48k(0.0003, rate_);
         const auto roomWet = amount[4] * 0.6;
         const auto size = static_cast<double>(std::clamp(values[patineSpaceSize], 0.0f, 1.0f));
         const auto roomFeedback = 0.45 + 0.35 * size;
@@ -927,7 +931,7 @@ public:
                 driftCount_ = static_cast<int>(0.15 * rate_);
                 driftTarget_ = noise(seed_);
             }
-            drift_ += (driftTarget_ - drift_) * 0.0003;
+            drift_ += (driftTarget_ - drift_) * driftGlide;
             const auto sway = (1.0 - rateKnob) * std::sin(wow_) + rateKnob * 0.6 * std::sin(flutter_) + 0.4 * drift_;
             auto loudest = 0.0;
             for (std::size_t channel = 0; channel < channels; ++channel)
@@ -947,7 +951,9 @@ public:
                 dropTarget_ = 1.0;
             }
             dropGain_ = dropTarget_ + dropSmoothing * (dropGain_ - dropTarget_);
-            const auto humNow = 0.5 * (std::sin(hum_) + 0.5 * std::sin(2.0 * hum_) + 0.3 * std::sin(3.0 * hum_) + 0.2 * std::sin(5.0 * hum_));
+            const auto humNow = noiseType == 2 && noiseGain > 0.0
+                ? 0.5 * (std::sin(hum_) + 0.5 * std::sin(2.0 * hum_) + 0.3 * std::sin(3.0 * hum_) + 0.2 * std::sin(5.0 * hum_))
+                : 0.0;
             for (std::size_t channel = 0; channel < channels; ++channel) {
                 auto& s = state_[channel];
                 const auto x = static_cast<double>(input.channel(static_cast<std::uint32_t>(channel))[frame]);
@@ -959,7 +965,7 @@ public:
                     auto n = 0.0;
                     if (noiseType == 0) {
                         // A record: its surface's hiss, its rumble, its crackles.
-                        s.crackle = s.crackle * 0.55 + (channel == 0 || unit(s.seed) < 0.7 ? crackleSize : 0.0);
+                        s.crackle = s.crackle * crackleFall + (channel == 0 || unit(s.seed) < 0.7 ? crackleSize : 0.0);
                         n = 0.25 * s.hissHigh.lowPass(s.hissLow.highPass(white)) + 0.6 * s.rumble.lowPass(white) * 4.0
                             + s.crackleTone.highPass(s.crackle);
                     } else if (noiseType == 1) {

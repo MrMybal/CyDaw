@@ -652,7 +652,7 @@ private:
                 file = extract(mob, described, key);
         }
         if (file == cydaw::base::File() && locator.isNotEmpty())
-            out_.missingFiles.addIfNotAlreadyThere(locator);
+            reportMissing(out_, folder_, locator);
         files_[key] = file;
         return file;
     }

@@ -9,13 +9,14 @@ import socket
 import subprocess
 import tempfile
 import time
-from PIL import Image
+from control_port import free_port, needs, read_answer
+Image = needs('PIL.Image', 'Pillow')
 
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--exe',type=Path,required=True)
 p.add_argument('--output',type=Path,required=True)
 p.add_argument('--port',type=int,default=48718)
-a=p.parse_args();out=a.output.resolve();out.mkdir(parents=True,exist_ok=True)
+a=p.parse_args();a.port=free_port(a.port);out=a.output.resolve();out.mkdir(parents=True,exist_ok=True)
 with tempfile.TemporaryDirectory(prefix='profile-',dir=out) as temporary:
     profile=Path(temporary);locations=profile/'locations.json'
     locations.write_text(json.dumps(dict(format='CyDAW Locations',version=1,
@@ -30,7 +31,7 @@ with tempfile.TemporaryDirectory(prefix='profile-',dir=out) as temporary:
         def q(**request):
             with socket.create_connection(('127.0.0.1',a.port),timeout=5) as sock:
                 sock.settimeout(30);sock.sendall((json.dumps(request)+'\n').encode())
-                result=json.loads(sock.makefile('rb').readline())
+                result=read_answer(sock, a.port)
             assert result.get('ok'),result
             return result['result']
         def wait(fn,seconds=45):

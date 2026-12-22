@@ -10,6 +10,7 @@
 #include "Studio.h"
 #include "Theme.h"
 #include "Widgets.h"
+#include "WorkerText.h"
 
 #include <imgui.h>
 
@@ -204,7 +205,7 @@ void AudioTrial::start()
                                                 &raw->cancel);
             } catch (...) {
                 raw->result = {};
-                raw->result.error = ui::Ls("Le traitement a échoué", "The processing failed");
+                raw->result.error = ui::workerText("Le traitement a échoué", "The processing failed");
             }
             raw->done = true;
         });
@@ -462,14 +463,21 @@ void MidiTrial::start()
 {
     auto job = std::make_shared<NoteJob>();
     job_ = job;
+    auto& engine = studio_.engine();
+    // The song's tempo where the clip plays; a launcher clip's is the project's.
+    auto tempo = engine.tempo();
+    if (const auto* clips = engine.midiClipsView(track_.midiId))
+        for (const auto& clip : *clips)
+            if (clip.id == clipId_ && clip.launcherScene < 0)
+                tempo = engine.tempoMap().atBeat(clip.startBeats).bpm;
     try {
-        std::thread([job, processing = processing_, values = values_, notes = before_, tempo = studio_.engine().tempo(),
+        std::thread([job, processing = processing_, values = values_, notes = before_, tempo,
                      length = clipLength_, seed = seed_]() mutable {
             try {
                 job->result = proc::renderNotes(processing, values, std::move(notes), tempo, length, seed);
             } catch (...) {
                 job->result = {};
-                job->result.error = ui::Ls("Le script n'a pas pu tourner (mémoire)", "The script could not run (memory)");
+                job->result.error = ui::workerText("Le script n'a pas pu tourner (mémoire)", "The script could not run (memory)");
             }
             job->done.store(true);
         }).detach();
@@ -608,6 +616,7 @@ void MidiTrial::drawBeforeAfter(const float width)
             list->AddRectFilled(ImVec2(x0, y), ImVec2(x1, y + std::max(2.0f, rowHeight - 1.0f)), colour, 1.0f);
         }
         if (previewing && heard_ == which) {
+            // The clip heard alone runs at the project's tempo.
             const auto beats = engine.midiClipEditorPreviewPositionSeconds(track_.midiId) * engine.tempo() / 60.0;
             const auto x = min.x + boxWidth * static_cast<float>(std::clamp(std::fmod(beats, std::max(clipLength_, 0.001)) / end, 0.0, 1.0));
             list->AddLine(ImVec2(x, min.y), ImVec2(x, max.y), p.text, 1.5f);
@@ -803,6 +812,7 @@ void ProcessingView::drawStep(proc::Step& step, const int index)
     if (step.type == proc::StepType::chain) {
         if (chain_ == nullptr || chainFor_ != index) {
             chain_ = std::make_unique<ModeProcessing>(&host_);
+            chain_->askThrough(state_);
             chain_->restore(step.chain);
             chain_->ensureInput(1, ui::Ls("Son", "Sound"));
             chainFor_ = index;
@@ -1051,11 +1061,11 @@ void ProcessingView::drawTrial()
                                                                "*.wav");
                 chooser_->launchAsync(cydaw::base::FileDialogFlags::saveMode | cydaw::base::FileDialogFlags::warnAboutOverwriting,
                                       [this, channels, rate](const cydaw::base::FileDialog& chooser) {
-                                          const auto file = chooser.getResult();
-                                          if (file == cydaw::base::File {})
+                                          if (chooser.getResult() == cydaw::base::File {})
                                               return;
+                                          const auto file = chooser.getResult().withAddedExtension("wav");
                                           (void) file.getParentDirectory().createDirectory();
-                                          const auto written = proc::writeAudioFile(file.withFileExtension("wav"), channels, rate);
+                                          const auto written = proc::writeAudioFile(file, channels, rate);
                                           state_.status = written.wasOk() ? ui::Ls("Enregistré : ", "Saved: ") + file.getFullPathName()
                                                                           : written.getErrorMessage();
                                           state_.statusIsError = written.failed();

@@ -537,7 +537,7 @@ public:
             layer.driftTarget = random();
             layer.driftClock = 0.0;
         }
-        elapsed_ = 0.0;
+        orbTurns_ = -1.0;
         lfoPhases_ = { 0.0, 0.0 };
         lfoHeld_ = { random(), random() };
         noteRandom_ = random();
@@ -627,7 +627,6 @@ public:
             if (!active())
                 return false;
             const auto seconds = static_cast<double>(length) / rate_;
-            elapsed_ += seconds;
             std::array<double, 2> lfo {};
             for (std::size_t index = 0; index < 2; ++index) {
                 lfoPhases_[index] += lfoRates[index] * seconds;
@@ -638,9 +637,14 @@ public:
                 lfo[index] = lfoWave(lfoShapes[index], lfoPhases_[index], lfoHeld_[index]);
             }
             // The orb: its point, moved round a circle as fast as it is told
-            // (on the song's clock: every voice's orb in the same place).
-            const auto clock = context.clockSeconds > 0.0 ? context.clockSeconds : elapsed_;
-            const auto turn = 2.0 * kPi * v(orbRate) * clock;
+            // (from where the song's clock puts it as the note starts, so that
+            // every voice's orb is in the same place, then at its own pace: a
+            // clock that jumps, a loop's return, does not throw it across).
+            if (orbTurns_ < 0.0)
+                orbTurns_ = context.turns(v(orbRate));
+            orbTurns_ += v(orbRate) * seconds;
+            orbTurns_ -= std::floor(orbTurns_);
+            const auto turn = 2.0 * kPi * orbTurns_;
             const auto orbXValue = std::clamp(v(orbX) + v(orbMotion) * std::cos(turn), -1.0, 1.0);
             const auto orbYValue = std::clamp(v(orbY) + v(orbMotion) * std::sin(turn), -1.0, 1.0);
             // Drift: a slow wander, a new aim twice a second.
@@ -894,7 +898,8 @@ private:
     double target_ {};
     double pitch_ {};
     double velocity_ { 1.0 };
-    double elapsed_ {};
+    // The orb's turns (below 0: a new note, not yet placed).
+    double orbTurns_ { -1.0 };
     Envelope amp_;
     Envelope env2_;
     std::array<Layer, 2> layers_ {};

@@ -54,8 +54,8 @@ public:
     // Ctrl+Z on a launcher clip (the engine keeps the arrangement's): whether
     // there was something to take back.
     bool undoLauncher(bool redo);
-    // An undo or a redo from the toolbar replaced the clip being drawn.
-    bool clipReplaced_ {};
+    // How many steps its history ever took (EditOrder.h).
+    [[nodiscard]] std::uint64_t launcherSteps() const noexcept { return steps_; }
 
 private:
     using AudioClip = app::AudioTrackController::AudioClip;
@@ -171,6 +171,7 @@ private:
     };
     std::vector<Step> undo_;
     std::vector<Step> redo_;
+    std::uint64_t steps_ {};
     // Studio::trackRefsSerial when the steps above were kept: a track gone or
     // another project, and they are dropped.
     std::uint64_t refsSerial_ {};
@@ -244,6 +245,9 @@ private:
     bool batchRemembered_ {};
     // Where bars and beats count from (the clip's loop start).
     double gridOrigin_ {};
+    // The tempo of its grid: the song's where the clip starts, or for a
+    // launcher clip the project's.
+    double tempo_ { 120.0 };
     // The lanes shown for a clip; a point dragged.
     std::map<std::uint64_t, std::vector<cydaw::base::Text>> laneRows_;
     // Each lane's curve editor (its picked points), and the lane last clicked.

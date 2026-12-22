@@ -74,21 +74,26 @@ yabridge restent utilisables et conservent l'isolation par instance. Consultez
 
 ## Validation native automatisée
 
-Les push et pull requests valident uniquement Windows pour le moment. Dans
-`.github/workflows/native-desktop.yml`, Linux et macOS sont désactivés par défaut ;
-ils peuvent être réactivés lors d'un lancement manuel en cochant `include_unix`.
-Le workflow de publication Alpha V2 reste un build Windows x64.
+`.github/workflows/native-desktop.yml` construit l'application, le worker et les
+tests sous Windows 2022 et Ubuntu 24.04 à chaque poussée sur `main` et à chaque
+demande de fusion, puis exécute toute la suite CTest : tests C++ et scripts
+Python qui pilotent une session `--silent`, sans carte son
+(`CYDAW_TEST_VIRTUAL_AUDIO=1`), sous Xvfb pour Linux. Un script auquel il manque
+un paquet Python, une banque ou une fixture rend le code 77 : CTest l'indique
+« Skipped ». L'optimisation à l'édition de liens est coupée ; la publication
+l'active. Une poussée plus récente remplace la vérification en cours. À la main
+(`include_unix`), le worker Windows est ajouté au paquet Linux
+(`windows-bridge/`), et macOS compile et teste les bibliothèques, le worker et
+la sonde. Les actions sont désignées par leur commit.
 
-Lorsque `include_unix` est activé, le workflow construit d'abord sous Windows
-un `CyDAWPluginWorker.exe`, vérifie son handshake IPC versionné puis le transmet
-au job Ubuntu. Linux installe les dépendances exactes de JUCE, active ALSA/JACK,
-exécute les tests C++ et le contrat du script Wine/UMU sous Xvfb, injecte le
-worker Windows dans `windows-bridge/`, puis archive le résultat de
-`cmake --install --component CyDAWRuntime` sans embarquer le SDK JUCE. macOS
-compile la bundle CoreAudio, exécute la même suite native et produit une archive
-conservant les ressources de la bundle. Une absence de worker, un protocole
-incompatible, un test en échec ou une erreur d'installation empêche la
-publication de l'artefact.
+## Symboles, protections et vérificateurs
+
+| Option CMake | Effet |
+| --- | --- |
+| `CYDAW_RELEASE_SYMBOLS` (ON) | PDB des programmes livrés dans `<build>/symbols/<configuration>` (Linux : fichiers `.debug`). Ils ne sont jamais empaquetés : conservez-les avec chaque version, ils traduisent les rapports de plantage. |
+| `CYDAW_HARDENING` (ON) | `/guard:cf`, `/CETCOMPAT` et `/sdl` ; Linux : relro, `now`, protection de pile, `_FORTIFY_SOURCE`. Le moteur audio n'est pas concerné : ses boucles tournent à chaque échantillon. |
+| `CYDAW_SANITIZE=address` | Tout est construit avec AddressSanitizer (preset `sanitize`). |
+| `CYDAW_FUZZ` | Programmes libFuzzer des lecteurs JSON, MIDI, SFZ et des projets importés (preset `fuzz`, `tests/fuzz`). Sans elle, les tests `cydaw_*_corpus_tests` rejouent le corpus et quelques milliers de copies altérées. |
 
 L'application est CyDAW 2 (`CYDAW_BUILD_V2`) : Win32/Direct3D 11 sous Windows,
 GLFW/X11/OpenGL 3.3 sous Linux. Le preset macOS construit les bibliothèques,
@@ -101,10 +106,15 @@ dépendances Ubuntu et les deux manifestes CyInstaller distincts.
 
 The manually dispatched `CyDAW V2 Alpha` workflow (`.github/workflows/v2-alpha.yml`)
 compiles the Dear ImGui V2 application on a Windows 2022 GitHub-hosted runner. It
-provisions the pinned shared LGPL FFmpeg SDK and verified NASM, builds Release with
+provisions the pinned shared LGPL FFmpeg SDK and a static libcurl, builds Release with
 LTO, runs native tests, and packages the application with its worker, codecs,
 fonts, controllers, translations, factory maps and notices. It does not package
 the retired desktop interface or claim a Linux/macOS V2 build.
+
+`CYDAW_ENABLE_LTO=ON` covers the optimised configurations of the application, its
+worker, CyDAW's own static libraries and the audio engine's (CyAudioCore, CyDSP).
+CyDSP's AVX2 and AVX-512 files stay out of it: they are chosen at run time and must
+not be inlined into code every processor runs. Sanitizer builds ignore the option.
 
 Dispatch on main with an Alpha tag such as `v2-0.78.0-alpha.1` matching the CMake
 version. The publish job uses the workflow's short-lived `GITHUB_TOKEN` with

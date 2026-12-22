@@ -137,9 +137,12 @@ void setImportedAudioFolder(const cydaw::base::File& folder);
 
 // An audio file named by a project, found next to it when the path it
 // carries no longer holds: the same name anywhere under the project's
-// folder.
+// folder. A path on a server is not followed, unless the project itself comes
+// from that server (serverRefused): opening it would send the account's
+// credentials to whichever machine the project's author named.
 [[nodiscard]] cydaw::base::File resolveProjectAudioFile(const cydaw::base::File& projectFolder,
                                                   const cydaw::base::Text& path);
+[[nodiscard]] bool serverRefused(const cydaw::base::File& projectFolder, const cydaw::base::Text& path);
 
 // A short, readable account of what was read, for a dialog or a log.
 [[nodiscard]] cydaw::base::Text describeImportedProject(const ImportedProject& project);

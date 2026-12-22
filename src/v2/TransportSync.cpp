@@ -143,7 +143,11 @@ public:
         previous = read_(config.target);
         previousAt = nowSeconds();
         incoming = previous;
-        clockBeats = previous.seconds * previous.bpm / 60;
+        incoming.beats = -1;
+        clockBeats = beatsOf(previous);
+        tempoHere = previous.bpm;
+        lastSlope = 0;
+        located = false;
         lastSignal = lastClock = incomingAt = 0;
         lastTempoApplied = nowSeconds() - 1;
         clockIntervals.clear();
@@ -192,7 +196,7 @@ public:
                     auto state = link->captureAppSessionState();
                     lastLinkPlaying = state.isPlaying();
                     linkBeatOffset = state.beatAtTime(link->clock().micros(), config.quantum)
-                        - previous.seconds * previous.bpm / 60;
+                        - beatsOf(previous);
                     connected = true;
                 } catch (const std::exception& ex) {
                     error = cydaw::base::Text("Link: ") + ex.what();
@@ -250,6 +254,7 @@ public:
         auto state = obj();
         put(state, "playing", s.playing);
         put(state, "position", s.seconds);
+        put(state, "beats", beatsOf(s));
         put(state, "bpm", s.bpm);
         put(state, "available", s.available);
         put(v, "transport", state);
@@ -285,6 +290,7 @@ public:
                 return "injection: MIDI receive only";
             config = c;
             config.enabled = false;
+            tempoHere = read_(config.target).bpm;
             const auto packets = request.getProperty("packets", {});
             const auto* a = packets.getArray();
             if (!a || a->size() > 4096)
@@ -344,10 +350,15 @@ private:
     std::unique_ptr<cydaw::midi::Output> output;
     std::unique_ptr<ableton::Link> link;
     bool remoteRunning {}, clockArmed {}, lastLinkPlaying {}, linkPending {};
-    double linkStartTime {}, linkBeatOffset {}, linkLocalStart {};
+    double linkStartTime {}, linkBeatOffset {}, linkLocalStart {}, linkLocalStartBeats {};
     State previous, incoming;
     double previousAt {}, lastSignal {}, lastClock {}, clockBeats {}, incomingAt {}, lastTempoApplied {};
     bool pendingPlay {}, pendingPosition {}, pendingTempo {};
+    // A song position was received (Start, SPP) and not followed yet.
+    bool located {};
+    // The tempo at the playhead (State::bpm is the project's first one), and
+    // the last one measured between two readings.
+    double tempoHere { 120.0 }, lastSlope {};
     std::deque<double> clockIntervals;
     std::array<int, 8> qf {};
     int qfExpected { -1 }, qfCount {};
@@ -356,7 +367,8 @@ private:
     std::vector<Packet> received;
     std::deque<std::vector<std::uint8_t>> sent;
     State outputState;
-    double outputAt {};
+    double outputAt {}, outputTempo { 120.0 };
+    double clockBeat {}; // Where the next MIDI clock lies in the song.
     bool outputReset {};
     double nextPulse {};
     int quarterPiece {};
@@ -364,7 +376,8 @@ private:
     cydaw::base::DynamicLibrary jackLibrary;
     jack_client_t* client {};
     std::atomic<bool> jackDead {};
-    std::atomic<double> jackBpm { 120 };
+    // The tempo played, and the beat the song's start would have at it.
+    std::atomic<double> jackBpm { 120 }, jackBeatAtZero {};
     std::atomic<int> jackNumerator { 4 }, jackDenominator { 4 };
     using Open = jack_client_t* (*)(const char*, jack_options_t, jack_status_t*, ...);
     Open jackOpen {};
@@ -407,7 +420,7 @@ private:
         std::lock_guard guard(ioMutex);
         received.clear();
         sent.clear();
-        pendingPlay = pendingPosition = pendingTempo = false;
+        pendingPlay = pendingPosition = pendingTempo = located = false;
         nextPulse = 0;
         outputReset = false;
         connected = false;
@@ -429,6 +442,30 @@ private:
     bool acceptDevice(int id) const { return id == 127 || config.device == 127 || config.device == id; }
     void applyIncoming(bool extrapolate);
     void timerCallback() override;
+    static double beatsOf(const State& s, double bpm) { return s.beats >= 0 ? s.beats : s.seconds * bpm / 60; }
+    static double beatsOf(const State& s) { return beatsOf(s, s.bpm); }
+    // Not past a tempo change of the project: its one tempo gives the place.
+    static bool inFirstTempo(const State& s)
+    {
+        return s.beats < 0 || std::abs(s.beats - s.seconds * s.bpm / 60) < 1.0e-6;
+    }
+    // Past one, the tempo is the slope between two readings of the same map.
+    // Seen twice, it is no average across a change, nor an edit of the map.
+    void measureTempo(const State& s)
+    {
+        if (inFirstTempo(s)) {
+            tempoHere = s.bpm;
+            lastSlope = 0;
+            return;
+        }
+        const auto seconds = s.seconds - previous.seconds;
+        if (previous.beats < 0 || seconds < 0.001 || seconds > 0.25)
+            return;
+        const auto slope = (s.beats - previous.beats) / seconds * 60;
+        if (std::abs(slope - lastSlope) < 0.01)
+            tempoHere = std::clamp(slope, 20.0, 400.0);
+        lastSlope = slope;
+    }
     bool seeked(const State& s, double t) const
     {
         return std::abs(s.seconds - previous.seconds - (previous.playing ? t - previousAt : 0)) > 0.075;
@@ -453,7 +490,7 @@ private:
     void connectJack();
     static void timebase(jack_transport_state_t, jack_nframes_t, jack_position_t*, int, void*);
     void tickJack(const State&);
-    void tickLink(const State&);
+    void tickLink(const State&, double tempoBefore);
 };
 
 void TransportSync::Impl::receive(const Packet& packet)
@@ -511,7 +548,7 @@ void TransportSync::Impl::receive(const Packet& packet)
                 clockBeats = 0;
                 incoming.seconds = 0;
                 incomingAt = t;
-                pendingPosition = true;
+                pendingPosition = located = true;
             }
             if (b[0] == 0xfb) {
                 incomingAt = t;
@@ -522,7 +559,7 @@ void TransportSync::Impl::receive(const Packet& packet)
             clockBeats = (b[1] + (b[2] << 7)) / 4.0;
             incoming.seconds = clockBeats * 60 / incoming.bpm;
             incomingAt = t;
-            pendingPosition = true;
+            pendingPosition = located = true;
         }
         return;
     }
@@ -591,19 +628,40 @@ void TransportSync::Impl::applyIncoming(bool extrapolate)
         return;
     Update change;
     change.state = incoming;
-    if (config.protocol == 0 && !config.tempo)
-        change.state.seconds = clockBeats * 60 / std::max(20.0, local.bpm);
-    change.state.seconds = std::max(0.0,
-        change.state.seconds + config.offsetMs / 1000
-            + (extrapolate && remoteRunning && incomingAt > 0 ? std::clamp(nowSeconds() - incomingAt, 0.0, 0.1) : 0));
+    const auto shift = config.offsetMs / 1000
+        + (extrapolate && remoteRunning && incomingAt > 0 ? std::clamp(nowSeconds() - incomingAt, 0.0, 0.1) : 0);
     change.play = config.play && pendingPlay && local.playing != incoming.playing;
     const bool tempoChanged = std::abs(local.bpm - incoming.bpm) > 0.05 || local.numerator != incoming.numerator
         || local.denominator != incoming.denominator;
-    change.tempo = config.tempo && pendingTempo && tempoChanged && nowSeconds() - lastTempoApplied >= 0.1;
+    // Past a tempo change of the project, its own tempo holds: the one received
+    // would only rewrite its beginning, and move all that follows.
+    const bool follows = config.tempo && inFirstTempo(local);
+    change.tempo = follows && pendingTempo && tempoChanged && nowSeconds() - lastTempoApplied >= 0.1;
+    // MIDI clocks count beats, which the project's tempo map places. While its
+    // tempo follows them, only a place received or a real change of tempo is
+    // sought by its beat: the measured tempo always trembles a little, and
+    // each correction would be a jump in the song.
+    const bool byBeats = config.protocol == 0 && local.beats >= 0
+        && (located || !follows || (change.tempo && std::abs(local.bpm - incoming.bpm) >= 1));
+    if (byBeats) {
+        change.state.beats = std::max(0.0, clockBeats + shift * tempoHere / 60);
+        change.state.seconds = std::max(0.0, local.seconds + (change.state.beats - local.beats) * 60 / tempoHere);
+    } else {
+        if (config.protocol == 0 && !config.tempo)
+            change.state.seconds = clockBeats * 60 / std::max(20.0, local.bpm);
+        change.state.seconds = std::max(0.0, change.state.seconds + shift);
+    }
     change.position = config.position && pendingPosition
-        && (change.play || std::abs(local.seconds - change.state.seconds) > (local.playing ? 0.045 : 0.00001));
+        && (change.play || (byBeats && change.tempo)
+            || std::abs(local.seconds - change.state.seconds) > (local.playing ? 0.045 : 0.00001));
     if (change.play || change.tempo || change.position)
         apply_(config.target, change);
+    if (pendingPosition) {
+        // The clocks that follow go on from the place found.
+        if (byBeats)
+            incoming.seconds = (change.position ? read_(config.target).seconds : change.state.seconds) - shift;
+        located = false;
+    }
     if (change.tempo)
         lastTempoApplied = nowSeconds();
     pendingPlay = pendingPosition = false;
@@ -615,6 +673,8 @@ void TransportSync::Impl::timerCallback()
         return;
     auto local = read_(config.target);
     const auto t = nowSeconds();
+    const auto tempoBefore = tempoHere;
+    measureTempo(local);
     if (config.protocol < 2) {
         if (config.send)
             publishOutput(local, false);
@@ -640,8 +700,10 @@ void TransportSync::Impl::timerCallback()
     } else if (config.protocol == 2)
         tickJack(local);
     else
-        tickLink(local);
+        tickLink(local, tempoBefore);
     previous = read_(config.target);
+    if (inFirstTempo(previous))
+        tempoHere = previous.bpm; // One just received is no change of ours.
     previousAt = t;
 }
 void TransportSync::Impl::sendCode(double seconds)
@@ -666,8 +728,9 @@ void TransportSync::Impl::publishOutput(const State& s, bool initial)
         if (config.position && (initial || seek || (changed && s.playing))) {
             if (seek && s.playing && config.play)
                 sendBytes({ 0xfc });
-            const auto spp = std::clamp(
-                static_cast<int>(std::max(0.0, s.seconds - config.offsetMs / 1000) * s.bpm / 60 * 4), 0, 16383);
+            // In sixteenths: a beat read a hair short of one is that one.
+            const auto beats = std::clamp(beatsOf(s) - config.offsetMs / 1000 * tempoHere / 60, 0.0, 1.0e5);
+            const auto spp = std::clamp(static_cast<int>(beats * 4 + 1.0e-6), 0, 16383);
             sendBytes({ 0xf2, static_cast<std::uint8_t>(spp & 127), static_cast<std::uint8_t>((spp >> 7) & 127) });
             if (seek && s.playing && config.play && !changed)
                 sendBytes({ 0xfb });
@@ -682,6 +745,7 @@ void TransportSync::Impl::publishOutput(const State& s, bool initial)
                 static_cast<std::uint8_t>(s.playing ? 2 : 1), 0xf7 });
     }
     outputState = s;
+    outputTempo = tempoHere;
     outputAt = t;
     outputReset = outputReset || initial || seek || changed;
 }
@@ -691,9 +755,11 @@ void TransportSync::Impl::hiResTimerCallback()
     if (!output || !outputState.available)
         return;
     const auto t = nowSeconds();
+    const auto beat = outputState.beats + (t - outputAt) * outputTempo / 60;
     if (outputReset) {
         outputReset = false;
         nextPulse = t;
+        clockBeat = beat;
         quarterPiece = 0;
     }
     const bool clock = config.protocol == 0;
@@ -701,16 +767,21 @@ void TransportSync::Impl::hiResTimerCallback()
         nextPulse = 0;
         return;
     }
-    const auto interval = clock ? 60 / (std::max(20.0, outputState.bpm) * 24) : 1 / (timecode::fps(config.rate) * 4);
+    auto interval = clock ? 60 / (std::max(20.0, outputTempo) * 24) : 1 / (timecode::fps(config.rate) * 4);
+    // The clocks sent stay on the song's beats through its tempo changes: a
+    // little closer or further apart, as the position read moves by blocks.
+    if (clock && outputState.playing && outputState.beats >= 0)
+        interval *= 1 - 0.04 * std::clamp((beat - clockBeat) * 24, -1.0, 1.0);
     if (nextPulse <= 0)
         nextPulse = t;
     if (t - nextPulse > interval * 2)
         nextPulse = t; // Never burst stale clocks after an OS stall.
     if (t + 0.0001 < nextPulse)
         return;
-    if (clock)
+    if (clock) {
         sendBytes({ 0xf8 });
-    else {
+        clockBeat += 1.0 / 24;
+    } else {
         if (quarterPiece == 0)
             outgoingCode = timecode::fromSeconds(
                 std::max(0.0, outputState.seconds + (t - outputAt) - config.offsetMs / 1000), config.rate);
@@ -730,8 +801,11 @@ void TransportSync::Impl::connectJack()
         const auto pf = cydaw::base::SystemStats::getEnvironmentVariable("ProgramW6432", "C:/Program Files");
         paths.add(pf + "/JACK2/lib/libjack64.dll");
         paths.add(pf + "/JACK2/lib/libjack.dll");
-        paths.add("libjack64.dll");
-        paths.add("libjack.dll");
+        // JACK2's installer also puts them in the Windows folder. By full path:
+        // a name alone would be looked for elsewhere too.
+        const auto windows = cydaw::base::SystemStats::getEnvironmentVariable("SystemRoot", "C:/Windows");
+        paths.add(windows + "/libjack64.dll");
+        paths.add(windows + "/libjack.dll");
     }
 #else
     else {
@@ -770,7 +844,8 @@ void TransportSync::Impl::connectJack()
     }
     jackDead = false;
     jackShutdown(client, [](void* p) { static_cast<Impl*>(p)->jackDead = true; }, this);
-    jackBpm = previous.bpm;
+    jackBpm = tempoHere;
+    jackBeatAtZero = beatsOf(previous) - previous.seconds * tempoHere / 60;
     jackNumerator = previous.numerator;
     jackDenominator = previous.denominator;
     if (config.send && config.tempo && jackTimebase(client, 1, &timebase, this) != 0) {
@@ -798,7 +873,9 @@ void TransportSync::Impl::timebase(jack_transport_state_t, jack_nframes_t, jack_
     const auto bpm = self.jackBpm.load();
     const auto num = self.jackNumerator.load();
     const auto den = self.jackDenominator.load();
-    const auto beat = p->frame_rate > 0 ? static_cast<double>(p->frame) / p->frame_rate * bpm / 60 * den / 4 : 0;
+    const auto beat = p->frame_rate > 0
+        ? std::max(0.0, self.jackBeatAtZero.load() + static_cast<double>(p->frame) / p->frame_rate * bpm / 60) * den / 4
+        : 0;
     const auto bar = std::floor(beat / std::max(1, num));
     const auto inBar = beat - bar * num;
     p->valid = JackPositionBBT;
@@ -828,7 +905,8 @@ void TransportSync::Impl::tickJack(const State& local)
     if (!client)
         return;
     if (config.send) {
-        jackBpm = local.bpm;
+        jackBpm = tempoHere;
+        jackBeatAtZero = beatsOf(local) - local.seconds * tempoHere / 60;
         jackNumerator = local.numerator;
         jackDenominator = local.denominator;
         if (!local.available)
@@ -856,6 +934,7 @@ void TransportSync::Impl::tickJack(const State& local)
         return;
     lastSignal = nowSeconds();
     incoming = local;
+    incoming.beats = -1;
     incoming.seconds = static_cast<double>(p.frame) / p.frame_rate;
     incomingAt = lastSignal;
     incoming.playing = state == JackTransportRolling;
@@ -870,7 +949,7 @@ void TransportSync::Impl::tickJack(const State& local)
     }
     applyIncoming(false);
 }
-void TransportSync::Impl::tickLink(const State& local)
+void TransportSync::Impl::tickLink(const State& local, const double tempoBefore)
 {
     if (!link || !local.available)
         return;
@@ -881,12 +960,19 @@ void TransportSync::Impl::tickLink(const State& local)
     Update u;
     u.state = local;
     // Compare with the last state AFTER applying remote changes, preventing feedback.
-    if (config.tempo && std::abs(local.bpm - previous.bpm) > 0.01) {
-        state.setTempo(local.bpm, time);
+    // A tempo change the song goes through is one of ours.
+    bool apart = false;
+    if (config.tempo && std::abs(tempoHere - tempoBefore) > 0.01) {
+        state.setTempo(tempoHere, time);
         changed = true;
-    } else if (config.tempo && std::abs(state.tempo() - local.bpm) > 0.01) {
-        u.state.bpm = state.tempo();
-        u.tempo = true;
+    } else if (config.tempo && std::abs(state.tempo() - tempoHere) > 0.01) {
+        // Past such a change, a peer's tempo would only rewrite the project's
+        // beginning: not followed, nor its phase, a jump at every beat.
+        apart = !inFirstTempo(local);
+        if (!apart) {
+            u.state.bpm = state.tempo();
+            u.tempo = true;
+        }
     }
     if (config.tempo && (state.tempo() < 20 || state.tempo() > 400)) {
         state.setTempo(std::clamp(state.tempo(), 20.0, 400.0), time);
@@ -900,12 +986,14 @@ void TransportSync::Impl::tickLink(const State& local)
         if (local.playing) {
             linkPending = config.position;
             linkLocalStart = local.seconds;
+            linkLocalStartBeats = local.beats;
             linkStartTime = std::ceil(beat / config.quantum) * config.quantum;
         } else
             linkPending = false;
     } else if (config.play && remotePlay != lastLinkPlaying) {
         if (remotePlay) {
             linkLocalStart = local.seconds;
+            linkLocalStartBeats = local.beats;
             linkStartTime = std::ceil(beat / config.quantum) * config.quantum;
             linkPending = true;
         } else {
@@ -921,21 +1009,26 @@ void TransportSync::Impl::tickLink(const State& local)
             u.state.playing = true;
             u.play = !local.playing;
             u.state.seconds = linkLocalStart + std::max(0.0, beat - linkStartTime) * 60 / u.state.bpm;
+            const auto start = linkLocalStartBeats >= 0 ? linkLocalStartBeats : linkLocalStart * u.state.bpm / 60;
+            if (local.beats >= 0)
+                u.state.beats = start + std::max(0.0, beat - linkStartTime);
             u.position = config.position;
-            linkBeatOffset = linkStartTime - linkLocalStart * u.state.bpm / 60;
+            linkBeatOffset = linkStartTime - start;
         } else if (local.playing) {
             u.state.playing = false;
             u.play = true;
         }
-    } else if (config.position && local.playing) {
+    } else if (config.position && local.playing && !apart) {
         // Link shares phase, not an absolute song position. Preserve the local bar number.
+        const auto here = beatsOf(local, u.state.bpm);
         if (seeked(local, nowSeconds()))
-            linkBeatOffset = std::floor((beat - local.seconds * u.state.bpm / 60) / config.quantum) * config.quantum;
-        const auto expected = (beat - linkBeatOffset) * 60 / u.state.bpm;
-        const auto period = config.quantum * 60 / u.state.bpm;
-        const auto difference = std::remainder(expected - local.seconds, period);
-        if (std::abs(difference) > 0.045) {
-            u.state.seconds = std::max(0.0, local.seconds + difference);
+            linkBeatOffset = std::floor((beat - here) / config.quantum) * config.quantum;
+        const auto difference = std::remainder(beat - linkBeatOffset - here, config.quantum);
+        const auto late = difference * 60 / (local.beats >= 0 ? tempoHere : u.state.bpm);
+        if (std::abs(late) > 0.045) {
+            u.state.seconds = std::max(0.0, local.seconds + late);
+            if (local.beats >= 0)
+                u.state.beats = std::max(0.0, here + difference);
             u.position = true;
         }
     }

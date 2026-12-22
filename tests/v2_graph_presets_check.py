@@ -4,6 +4,7 @@ import json
 import socket
 import uuid
 from pathlib import Path
+from control_port import read_answer
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--port", type=int, required=True)
@@ -15,7 +16,7 @@ def request(**command):
     with socket.create_connection(("127.0.0.1", args.port), timeout=10) as sock:
         sock.settimeout(120)
         sock.sendall((json.dumps(command) + "\n").encode())
-        return json.loads(sock.makefile("rb").readline())
+        return read_answer(sock, args.port)
 
 def need(**command):
     response = request(**command)

@@ -3,11 +3,13 @@ Usage: python tests/v2_master_inspector_check.py --exe <CyDAW.exe> --output <scr
 """
 import argparse,os,json,socket,subprocess,time,uuid
 from pathlib import Path
+from control_port import free_port, read_answer
 parser=argparse.ArgumentParser()
 parser.add_argument('--exe',required=True,type=Path)
 parser.add_argument('--output',required=True,type=Path)
 parser.add_argument('--port',type=int,default=48046)
 args=parser.parse_args()
+args.port = free_port(args.port)
 out=args.output.resolve()/uuid.uuid4().hex;out.mkdir(parents=True,exist_ok=True)
 keys=('cache','devices','pluginExports','presets','mixes','foundry','banks','downloads','companion','aiModels','soundModels','processings')
 locations=out/'locations.json';locations.write_text(json.dumps(dict(format='CyDAW Locations',version=1,folders={k:str(out/k) for k in keys})),encoding='utf-8')
@@ -16,7 +18,7 @@ info=subprocess.STARTUPINFO();info.dwFlags|=subprocess.STARTF_USESHOWWINDOW;info
 app=subprocess.Popen([str(args.exe.resolve()),'--silent','--window-size=1800x1100','--language=en',f'--control-port={args.port}'],env=env,startupinfo=info,stdout=(out/'app.log').open('w'),stderr=subprocess.STDOUT)
 def q(**data):
  with socket.create_connection(('127.0.0.1',args.port),timeout=10) as s:
-  s.settimeout(120);s.sendall((json.dumps(data)+'\n').encode());r=json.loads(s.makefile('rb').readline())
+  s.settimeout(120);s.sendall((json.dumps(data)+'\n').encode());r=read_answer(s, args.port)
  assert r.get('ok'),r
  return r['result']
 def events(*actions):return q(cmd='ui_input',events=list(actions)+[dict(type='wait',frames=3)])

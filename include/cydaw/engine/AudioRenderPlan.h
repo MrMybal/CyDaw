@@ -74,7 +74,9 @@ public:
         };
 
         NodeId id {};
-        std::unique_ptr<AudioProcessor> processor;
+        // Shared with the plan this one replaces when the node goes on in it:
+        // the audio thread runs one plan at a time, so never both.
+        std::shared_ptr<AudioProcessor> processor;
         MultiBusAudioProcessor* multiBusProcessor {};
         std::vector<RuntimeConnection> predecessors;
         std::vector<InputBus> inputBuses;
@@ -109,6 +111,9 @@ public:
     // (the faster ones wait), so this is the whole graph's. Any thread: it
     // reads the processors' own, which are atomics.
     [[nodiscard]] std::uint32_t latencySamples() const noexcept;
+    // How many times a node gave out something that is not a number and was
+    // started again (its block silenced), since the plan was compiled.
+    [[nodiscard]] std::uint32_t repairs() const noexcept { return repairs_.load(std::memory_order_relaxed); }
     // The longest wait a path can be given, set when the plan is compiled.
     [[nodiscard]] std::uint32_t maximumLatencySamples() const noexcept { return maximumLatency_; }
     // The nodes switched off, every other one on. Any thread: the shape does
@@ -116,6 +121,12 @@ public:
     // warm) and reporting its latency, its input held back as long, so the
     // mix's alignment never moves; the change is crossfaded.
     void setBypasses(std::span<const BypassedNode> nodes) noexcept;
+    // The switches where they were last set at once, not faded to: before the
+    // plan plays.
+    void settleBypasses() noexcept;
+    // A node's processor, for the plan that replaces this one; null when it
+    // has none. Any thread: the plan's shape does not change.
+    [[nodiscard]] std::shared_ptr<AudioProcessor> processor(NodeId node) const noexcept;
     // The loudest each of these nodes gave out since it was last asked
     // (its first two channels; the second as the first for a mono one), for
     // an interface's meters; 0 for a node the plan has not. Any thread.
@@ -125,6 +136,9 @@ public:
     // modulator follows it.
     [[nodiscard]] int nodeIndex(NodeId node) const noexcept;
     [[nodiscard]] float lastLevel(int index) const noexcept;
+    // The loudest any node's processor gave out in the last block, heard at
+    // the output or not. The audio thread's.
+    [[nodiscard]] float loudestInside() const noexcept { return loudestInside_; }
     // What a node's processor shows of its work now (AudioProcessor::
     // readings): up to `count` values, how many; none for a node the plan
     // has not. Any thread.
@@ -162,14 +176,19 @@ private:
     // Each node's output latency this block (the audio thread's).
     std::vector<std::uint32_t> nodeLatency_;
     std::uint32_t maximumLatency_ {};
+    std::atomic<std::uint32_t> repairs_ {};
+    float loudestInside_ {};
 };
 
 class AudioRenderPlanBuilder final {
 public:
+    // `prepared`: it already is, for the spec compile() is given, and may be
+    // playing in another plan: it is taken as it stands.
     [[nodiscard]] RenderPlanError addNode(NodeId id,
-                                          std::unique_ptr<AudioProcessor> processor,
+                                          std::shared_ptr<AudioProcessor> processor,
                                           bool receivesExternalInput = false,
-                                          std::uint32_t externalBus = 0);
+                                          std::uint32_t externalBus = 0,
+                                          bool prepared = false);
     [[nodiscard]] RenderPlanError connect(NodeId source, NodeId destination,
                                           std::uint64_t sourcePort = 0,
                                           std::uint64_t destinationPort = 0);
@@ -177,9 +196,10 @@ public:
 
 private:
     struct BuildNode {
-        std::unique_ptr<AudioProcessor> processor;
+        std::shared_ptr<AudioProcessor> processor;
         bool receivesExternalInput {};
         std::uint32_t externalBus {};
+        bool prepared {};
     };
     struct BuildConnection {
         NodeId source {};

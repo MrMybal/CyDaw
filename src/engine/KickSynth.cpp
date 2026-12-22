@@ -215,6 +215,7 @@ struct Voice::State {
     double phase {};
     double subPhase {};
     double tuning { 1.0 };
+    double bend { 1.0 };
     double gain { 1.0 };
     double end {};
     std::uint32_t random { 0x9e3779b9u };
@@ -260,6 +261,11 @@ void Voice::kill() noexcept
     state_->active = false;
 }
 
+void Voice::setPitchRatio(const double ratio) noexcept
+{
+    state_->bend = ratio;
+}
+
 bool Voice::active() const noexcept
 {
     return state_->active;
@@ -280,7 +286,7 @@ bool Voice::render(const KickValues& values, float* left, float* right, const in
     const auto clickTime = std::max(0.0002, static_cast<double>(values[clickDecay]) * 0.001);
     const auto subGain = values[subLevel] <= -59.5f ? 0.0 : dbToGain(values[subLevel]);
     const auto subTime = std::max(0.01, static_cast<double>(values[subDecay]) * 0.001);
-    const auto subFrequency = static_cast<double>(values[pitchEnd]) * s.tuning * (choice(values, subOctave) == 1 ? 0.5 : 1.0);
+    const auto subFrequency = static_cast<double>(values[pitchEnd]) * s.tuning * s.bend * (choice(values, subOctave) == 1 ? 0.5 : 1.0);
     const auto driveGain = dbToGain(values[drive]);
     const auto driven = values[drive] > 0.05f;
     const auto cutLow = values[lowCut] > 10.5f;
@@ -292,7 +298,7 @@ bool Voice::render(const KickValues& values, float* left, float* right, const in
     for (int index = 0; index < count; ++index) {
         const auto t = s.time;
         // The body: its wave at the falling pitch, under its envelope.
-        const auto frequency = pitchAt(values, t, s.tuning);
+        const auto frequency = pitchAt(values, t, s.tuning) * s.bend;
         const auto body = bodyWave(shape, std::sin(kTwoPi * s.phase)) * amplitudeAt(values, t) * bodyGain;
         s.phase += frequency * step;
         s.phase -= std::floor(s.phase);

@@ -5,6 +5,7 @@
 #define NOMINMAX
 #endif
 #include "CinemaVideo.h"
+#include "WorkerText.h"
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
@@ -19,10 +20,10 @@ extern "C" {
 #include <vector>
 namespace cydaw::v2 {
 namespace {
-cydaw::base::Text mediaError(const char* action,int code)
+cydaw::base::Text mediaError(const cydaw::base::Text& action,int code)
 {
     char message[AV_ERROR_MAX_STRING_SIZE]{};av_strerror(code,message,sizeof(message));
-    return cydaw::base::Text::fromUTF8(action)+" : "+cydaw::base::Text::fromUTF8(message);
+    return action+" : "+cydaw::base::Text::fromUTF8(message);
 }
 // One demuxer and decoder per worker; FFmpeg never touches the audio device.
 class MediaStream final {
@@ -33,23 +34,23 @@ public:
     ~MediaStream(){av_frame_free(&frame);av_packet_free(&packet);avcodec_free_context(&codec);avformat_close_input(&format);}
     cydaw::base::Result open(const cydaw::base::File& file,AVMediaType type,int threads,const std::function<bool()>& cancel)
     {
-        cancelled=cancel;format=avformat_alloc_context();if(!format)return cydaw::base::Result::fail("FFmpeg : mémoire insuffisante");
+        cancelled=cancel;format=avformat_alloc_context();if(!format)return cydaw::base::Result::fail(ui::workerText("FFmpeg : mémoire insuffisante", "FFmpeg: not enough memory"));
         format->interrupt_callback={[](void* self){const auto& f=static_cast<MediaStream*>(self)->cancelled;return f&&f()?1:0;},this};
         auto result=avformat_open_input(&format,file.getFullPathName().toRawUTF8(),nullptr,nullptr);
-        if(result<0)return cydaw::base::Result::fail(mediaError("FFmpeg, ouverture",result));
+        if(result<0)return cydaw::base::Result::fail(mediaError(ui::workerText("FFmpeg, ouverture", "FFmpeg, opening"),result));
         result=avformat_find_stream_info(format,nullptr);
-        if(result<0)return cydaw::base::Result::fail(mediaError("FFmpeg, analyse des pistes",result));
+        if(result<0)return cydaw::base::Result::fail(mediaError(ui::workerText("FFmpeg, analyse des pistes", "FFmpeg, reading the streams"),result));
         const AVCodec* decoder=nullptr;index=av_find_best_stream(format,type,-1,-1,&decoder,0);
         if(index==AVERROR_STREAM_NOT_FOUND)return cydaw::base::Result::ok();
-        if(index<0)return cydaw::base::Result::fail(mediaError("FFmpeg, décodeur indisponible",index));
-        codec=avcodec_alloc_context3(decoder);if(!codec)return cydaw::base::Result::fail("FFmpeg : mémoire insuffisante");
+        if(index<0)return cydaw::base::Result::fail(mediaError(ui::workerText("FFmpeg, décodeur indisponible", "FFmpeg, no decoder"),index));
+        codec=avcodec_alloc_context3(decoder);if(!codec)return cydaw::base::Result::fail(ui::workerText("FFmpeg : mémoire insuffisante", "FFmpeg: not enough memory"));
         result=avcodec_parameters_to_context(codec,format->streams[index]->codecpar);
-        if(result<0)return cydaw::base::Result::fail(mediaError("FFmpeg, paramètres du codec",result));
+        if(result<0)return cydaw::base::Result::fail(mediaError(ui::workerText("FFmpeg, paramètres du codec", "FFmpeg, codec settings"),result));
         codec->thread_count=threads;
         result=avcodec_open2(codec,decoder,nullptr);
-        if(result<0)return cydaw::base::Result::fail(mediaError("FFmpeg, codec",result));
+        if(result<0)return cydaw::base::Result::fail(mediaError(cydaw::base::Text("FFmpeg, codec"),result));
         packet=av_packet_alloc();frame=av_frame_alloc();
-        if(!packet||!frame)return cydaw::base::Result::fail("FFmpeg : mémoire insuffisante");
+        if(!packet||!frame)return cydaw::base::Result::fail(ui::workerText("FFmpeg : mémoire insuffisante", "FFmpeg: not enough memory"));
         const auto* stream=format->streams[index];
         origin=stream->start_time!=AV_NOPTS_VALUE?stream->start_time*av_q2d(stream->time_base):
             format->start_time!=AV_NOPTS_VALUE?format->start_time/static_cast<double>(AV_TIME_BASE):0.0;
@@ -115,21 +116,21 @@ public:
                 reader=std::make_unique<MediaStream>();loaded={};metadata={};metadata.file=file.getFullPathName();
                 const auto result=reader->open(file,AVMEDIA_TYPE_VIDEO,maximumWidth<=160?1:2,[this]{return threadShouldExit();});
                 if(result.failed()){problem(result.getErrorMessage(),seq);reader.reset();continue;}
-                if(reader->index<0){problem("FFmpeg : aucune piste vidéo dans ce fichier",seq);reader.reset();continue;}
+                if(reader->index<0){problem(ui::workerText("FFmpeg : aucune piste vidéo dans ce fichier", "FFmpeg: no video in this file"),seq);reader.reset();continue;}
                 const auto* stream=reader->format->streams[reader->index];
                 const auto rate=av_guess_frame_rate(reader->format,reader->format->streams[reader->index],nullptr);
                 if(rate.num>0&&rate.den>0)metadata.fps=av_q2d(rate);
                 metadata.codec=avcodec_get_name(reader->codec->codec_id);metadata.width=reader->codec->width;metadata.height=reader->codec->height;
                 metadata.duration=stream->duration!=AV_NOPTS_VALUE?stream->duration*av_q2d(stream->time_base):
                     reader->format->duration!=AV_NOPTS_VALUE?reader->format->duration/static_cast<double>(AV_TIME_BASE):0;
-                if(metadata.width<=0||metadata.height<=0||metadata.width>16384||metadata.height>16384){problem("FFmpeg : dimensions vidéo non prises en charge",seq);reader.reset();continue;}
+                if(metadata.width<=0||metadata.height<=0||metadata.width>16384||metadata.height>16384){problem(ui::workerText("FFmpeg : dimensions vidéo non prises en charge", "FFmpeg: unsupported picture size"),seq);reader.reset();continue;}
                 loaded=file;last=-1;
             }
             wanted=metadata.duration>0?std::clamp(wanted,0.0,std::max(0.0,metadata.duration-1/metadata.fps)):std::max(0.0,wanted);
             if(last<0||wanted<last-.25/metadata.fps||wanted>last+.5){
-                if(!reader->seek(wanted)){problem(mediaError("FFmpeg, déplacement vidéo",reader->error),seq);continue;}last=-1;
+                if(!reader->seek(wanted)){problem(mediaError(ui::workerText("FFmpeg, déplacement vidéo", "FFmpeg, seeking"),reader->error),seq);continue;}last=-1;
             }
-            AVFrame* selected=av_frame_alloc();if(!selected){problem("FFmpeg : mémoire insuffisante",seq);continue;}
+            AVFrame* selected=av_frame_alloc();if(!selected){problem(ui::workerText("FFmpeg : mémoire insuffisante", "FFmpeg: not enough memory"),seq);continue;}
             bool obsolete=false;
             while(reader->next()){
                 av_frame_unref(selected);av_frame_ref(selected,reader->frame);last=reader->lastTime;
@@ -137,11 +138,11 @@ public:
                 {std::lock_guard guard(mutex);if(sequence!=seq){obsolete=true;break;}}
             }
             if(obsolete||threadShouldExit()||!selected->data[0]){av_frame_free(&selected);continue;}
-            if(reader->error<0&&reader->error!=AVERROR_EOF){problem(mediaError("FFmpeg, décodage vidéo",reader->error),seq);av_frame_free(&selected);continue;}
+            if(reader->error<0&&reader->error!=AVERROR_EOF){problem(mediaError(ui::workerText("FFmpeg, décodage vidéo", "FFmpeg, video decoding"),reader->error),seq);av_frame_free(&selected);continue;}
             const auto factor=std::min(1.0,static_cast<double>(maximumWidth)/std::max(static_cast<double>(selected->width),selected->height*16.0/9));
             const auto outW=std::max(1,static_cast<int>(selected->width*factor)),outH=std::max(1,static_cast<int>(selected->height*factor));
             scaler=sws_getCachedContext(scaler,selected->width,selected->height,static_cast<AVPixelFormat>(selected->format),outW,outH,AV_PIX_FMT_RGBA,SWS_BILINEAR,nullptr,nullptr,nullptr);
-            if(!scaler){problem("FFmpeg : conversion de l'image impossible",seq);av_frame_free(&selected);continue;}
+            if(!scaler){problem(ui::workerText("FFmpeg : conversion de l'image impossible", "FFmpeg: the picture cannot be converted"),seq);av_frame_free(&selected);continue;}
             cydaw::base::Image image(outW,outH);
             {std::uint8_t* planes[]={image.writableData(),nullptr,nullptr,nullptr};int strides[]={image.stride(),0,0,0};
                 sws_scale(scaler,selected->data,selected->linesize,0,selected->height,planes,strides);
@@ -170,9 +171,9 @@ cydaw::base::Result CinemaVideo::extractAudio(const cydaw::base::File& source,co
     struct Cleanup{SwrContext*& context;AVChannelLayout& layout;~Cleanup(){swr_free(&context);av_channel_layout_uninit(&layout);}} cleanup{converter,sourceLayout};
     int sourceRate=0,sourceFormat=-1;std::uint64_t bytes=0;std::vector<std::uint8_t> pcm;
     auto write=[&](int count)->cydaw::base::Result{
-        if(count<0)return cydaw::base::Result::fail(mediaError("FFmpeg, conversion audio",count));
+        if(count<0)return cydaw::base::Result::fail(mediaError(ui::workerText("FFmpeg, conversion audio", "FFmpeg, audio conversion"),count));
         const auto size=static_cast<std::size_t>(count)*4;
-        if(bytes+size>0xffffff00u)return cydaw::base::Result::fail("Bande son trop longue pour un WAV PCM classique");
+        if(bytes+size>0xffffff00u)return cydaw::base::Result::fail(ui::workerText("Bande son trop longue pour un WAV PCM classique", "Soundtrack too long for a plain PCM WAV"));
         if(!out.write(pcm.data(),size))return out.getStatus();bytes+=size;return cydaw::base::Result::ok();
     };
     // What the resampler still holds, written out (at the end, and before the
@@ -198,20 +199,20 @@ cydaw::base::Result CinemaVideo::extractAudio(const cydaw::base::File& source,co
             if(frame->sample_rate<=0||frame->ch_layout.nb_channels<=0)continue;
             sourceRate=frame->sample_rate;sourceFormat=frame->format;
             av_channel_layout_uninit(&sourceLayout);
-            if(av_channel_layout_copy(&sourceLayout,&frame->ch_layout)<0)return cydaw::base::Result::fail("FFmpeg, préparation audio");
+            if(av_channel_layout_copy(&sourceLayout,&frame->ch_layout)<0)return cydaw::base::Result::fail(ui::workerText("FFmpeg, préparation audio", "FFmpeg, audio set-up"));
             auto result=swr_alloc_set_opts2(&converter,&stereo,AV_SAMPLE_FMT_S16,48000,&frame->ch_layout,static_cast<AVSampleFormat>(frame->format),sourceRate,0,nullptr);
             if(result>=0)result=swr_init(converter);
-            if(result<0)return cydaw::base::Result::fail(mediaError("FFmpeg, préparation audio",result));
+            if(result<0)return cydaw::base::Result::fail(mediaError(ui::workerText("FFmpeg, préparation audio", "FFmpeg, audio set-up"),result));
         }
         const auto count=static_cast<int>(av_rescale_rnd(swr_get_delay(converter,sourceRate)+frame->nb_samples,48000,sourceRate,AV_ROUND_UP));
         pcm.resize(static_cast<std::size_t>(count)*4);std::uint8_t* output[]={pcm.data()};
         const auto written=write(swr_convert(converter,output,count,const_cast<const std::uint8_t**>(frame->extended_data),frame->nb_samples));
         if(written.failed())return written;
     }
-    if(cancel&&cancel())return cydaw::base::Result::fail("Import audio annulé");
-    if(input.error!=AVERROR_EOF)return cydaw::base::Result::fail(mediaError("FFmpeg, décodage audio",input.error));
+    if(cancel&&cancel())return cydaw::base::Result::fail(ui::workerText("Import audio annulé", "Audio import cancelled"));
+    if(input.error!=AVERROR_EOF)return cydaw::base::Result::fail(mediaError(ui::workerText("FFmpeg, décodage audio", "FFmpeg, audio decoding"),input.error));
     if(const auto drained=drain();drained.failed())return drained;
-    if(!bytes)return cydaw::base::Result::fail("Bande son vide");
+    if(!bytes)return cydaw::base::Result::fail(ui::workerText("Bande son vide", "Empty soundtrack"));
     out.setPosition(4);out.writeInt(static_cast<int>(bytes+36));out.setPosition(40);out.writeInt(static_cast<int>(bytes));out.flush();
     return out.getStatus();
 }

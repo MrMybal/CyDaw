@@ -685,7 +685,9 @@ public:
         designedLow_ = designedHigh_ = -1.0f;
         reset();
         stop_.store(false, std::memory_order_relaxed);
-        worker_ = std::thread([this] { work(); });
+        // (What it has to make is told from here: it may start running after
+        // the first change has been asked for.)
+        worker_ = std::thread([this, built = serial_] { work(built); });
     }
 
     void reset() noexcept override
@@ -1118,9 +1120,9 @@ private:
         return response;
     }
 
-    void work()
+    // `built`: the last request answered.
+    void work(std::uint32_t built)
     {
-        auto built = static_cast<std::uint32_t>(request_.load(std::memory_order_acquire) >> 32);
         while (!stop_.load(std::memory_order_acquire)) {
             for (auto& slot : retired_)
                 delete slot.exchange(nullptr, std::memory_order_acq_rel);

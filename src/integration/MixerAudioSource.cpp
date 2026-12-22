@@ -18,24 +18,46 @@ void MixerAudioSource::addInputSource(AudioSource *source, bool owned) {
   if (!source)
     return;
   auto &n = *native_;
-  std::lock_guard guard(n.mutex);
-  if (std::ranges::any_of(
-          n.inputs, [&](const auto &input) { return input.source == source; }))
-    return;
-  if (n.prepared)
-    source->prepareToPlay(n.frames, n.rate);
-  n.inputs.push_back({source, owned});
+  const auto known = [&] {
+    return std::ranges::any_of(n.inputs, [&](const auto &input) {
+      return input.source == source;
+    });
+  };
+  // Prepared before it joins, out of the lock the callback takes; again when
+  // the format changed meanwhile.
+  int frames{};
+  double rate{};
+  for (;;) {
+    {
+      std::lock_guard guard(n.mutex);
+      if (known())
+        return;
+      if (!n.prepared || (frames == n.frames && rate == n.rate)) {
+        n.inputs.push_back({source, owned});
+        return;
+      }
+      frames = n.frames;
+      rate = n.rate;
+    }
+    source->prepareToPlay(frames, rate);
+  }
 }
 void MixerAudioSource::removeInputSource(AudioSource *source) {
   auto &n = *native_;
-  std::lock_guard guard(n.mutex);
-  const auto found = std::ranges::find_if(
-      n.inputs, [&](const auto &input) { return input.source == source; });
-  if (found == n.inputs.end())
-    return;
-  const auto entry = *found;
-  n.inputs.erase(found);
-  if (n.prepared)
+  Native::Input entry;
+  bool prepared{};
+  {
+    std::lock_guard guard(n.mutex);
+    const auto found = std::ranges::find_if(
+        n.inputs, [&](const auto &input) { return input.source == source; });
+    if (found == n.inputs.end())
+      return;
+    entry = *found;
+    prepared = n.prepared;
+    n.inputs.erase(found);
+  }
+  // Out of the callback's reach: what it frees is freed out of its lock.
+  if (prepared)
     entry.source->releaseResources();
   if (entry.owned)
     delete entry.source;

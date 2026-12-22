@@ -139,6 +139,12 @@ struct InflateStream::Impl {
       crc = mz_crc32(crc, begin + produced, count);
       position += count;
       produced += int(count);
+      // Deflate never expands more than 1032 times. A broken table of codes,
+      // which miniz does not refuse, can yield bytes for ever from none read.
+      if (position > (int64(stream.total_in) + 64) * 1032) {
+        fail("Invalid compressed stream");
+        break;
+      }
       if (result == MZ_STREAM_END) {
         ended = true;
         if (format == gzipFormat)

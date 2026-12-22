@@ -21,7 +21,6 @@ import argparse
 import json
 import math
 import os
-import socket
 import struct
 import subprocess
 import sys
@@ -30,21 +29,14 @@ import time
 import wave
 from pathlib import Path
 
+from control_port import exchange, free_port
+
 failures: list[str] = []
 port = 47855
 
 
 def request(command: dict) -> dict:
-    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as connection:
-        connection.settimeout(120)
-        connection.sendall((json.dumps(command) + "\n").encode("utf-8"))
-        data = b""
-        while not data.endswith(b"\n"):
-            chunk = connection.recv(1 << 20)
-            if not chunk:
-                break
-            data += chunk
-    return json.loads(data.decode("utf-8"))
+    return exchange(port, command, 120)
 
 
 def need(command: dict, what: str) -> dict:
@@ -88,7 +80,7 @@ def main() -> int:
     parser.add_argument("--exe", required=True)
     parser.add_argument("--port", type=int, default=port)
     args = parser.parse_args()
-    port = args.port
+    port = free_port(args.port)
     scratch = Path(tempfile.mkdtemp(prefix="cydaw-foundry-check-"))
     tone = scratch / "tone.wav"
     make_tone(tone)

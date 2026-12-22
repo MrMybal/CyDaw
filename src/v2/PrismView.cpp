@@ -810,7 +810,7 @@ void PrismView::drawOscillator(const int osc, const float width, const float hei
     if (own != nullptr) {
         // Its name, and a cross back to the factory's.
         ImGui::PushStyleColor(ImGuiCol_Button, theme::alpha(prismOrange, 0.30f));
-        (void) ImGui::Button((cydaw::base::Text::fromUTF8("\xe2\x99\xaa ") + cydaw::base::Text(own->name) + "##own").toRawUTF8(),
+        (void) ImGui::Button((cydaw::base::Text::fromUTF8(icon::note) + " " + cydaw::base::Text(own->name) + "##own").toRawUTF8(),
                              ImVec2(listWidth - dp(24.0f), 0.0f));
         ImGui::PopStyleColor();
         ui::tooltip((ui::Ls("Table importée, ", "Imported table, ") + cydaw::base::Text(own->frameCount)

@@ -68,18 +68,18 @@ void ContainerHeadProcessor::Crossover::design(const float hz, const double samp
     const auto alpha = std::sin(w) / (2.0 * std::numbers::sqrt2 * 0.5);
     const auto a0 = 1.0 + alpha;
     const auto setLow = [&](Biquad& biquad) {
-        biquad.b0 = static_cast<float>((1.0 - cosine) * 0.5 / a0);
-        biquad.b1 = static_cast<float>((1.0 - cosine) / a0);
+        biquad.b0 = (1.0 - cosine) * 0.5 / a0;
+        biquad.b1 = (1.0 - cosine) / a0;
         biquad.b2 = biquad.b0;
-        biquad.a1 = static_cast<float>(-2.0 * cosine / a0);
-        biquad.a2 = static_cast<float>((1.0 - alpha) / a0);
+        biquad.a1 = -2.0 * cosine / a0;
+        biquad.a2 = (1.0 - alpha) / a0;
     };
     const auto setHigh = [&](Biquad& biquad) {
-        biquad.b0 = static_cast<float>((1.0 + cosine) * 0.5 / a0);
-        biquad.b1 = static_cast<float>(-(1.0 + cosine) / a0);
+        biquad.b0 = (1.0 + cosine) * 0.5 / a0;
+        biquad.b1 = -(1.0 + cosine) / a0;
         biquad.b2 = biquad.b0;
-        biquad.a1 = static_cast<float>(-2.0 * cosine / a0);
-        biquad.a2 = static_cast<float>((1.0 - alpha) / a0);
+        biquad.a1 = -2.0 * cosine / a0;
+        biquad.a2 = (1.0 - alpha) / a0;
     };
     for (auto& stage : low)
         setLow(stage);
@@ -191,8 +191,8 @@ void ContainerHeadProcessor::split(const AudioBlockView input, const std::uint32
     for (std::uint32_t frame = 0; frame < frames; ++frame) {
         const auto index = (at + frame) % ringSize_;
         const float sides[2] { left[frame], right[frame] };
-        const auto write = [&](const int part, const std::size_t channel, const float value) {
-            ring.channel(static_cast<std::uint32_t>(part * 2) + static_cast<std::uint32_t>(channel))[index] = value;
+        const auto write = [&](const int part, const std::size_t channel, const double value) {
+            ring.channel(static_cast<std::uint32_t>(part * 2) + static_cast<std::uint32_t>(channel))[index] = static_cast<float>(value);
         };
         switch (kind) {
         case NativeDspNodeKind::midSideSplit: {
@@ -257,6 +257,8 @@ void ContainerHeadProcessor::replace(const AudioBlockView input, const std::uint
     const auto fastDown = follow(0.008, sampleRate_);
     const auto slowUp = follow(0.015, sampleRate_);
     const auto slowDown = follow(0.1, sampleRate_);
+    const auto thresholdGain = std::pow(10.0f, threshold / 20.0f);
+    const auto sensitivityGain = std::pow(10.0f, sensitivity / 20.0f);
     const auto step = 1.0 / sampleRate_;
     constexpr auto twoPi = 2.0 * std::numbers::pi;
     // An instrument: its voices rendered piece by piece, each piece up to
@@ -299,9 +301,10 @@ void ContainerHeadProcessor::replace(const AudioBlockView input, const std::uint
         fast_ += (level - fast_) * (level > fast_ ? fastUp : fastDown);
         slow_ += (level - slow_) * (level > slow_ ? slowUp : slowDown);
         sinceTrigger_ += step;
-        const auto fastDb = 20.0f * std::log10(fast_ + 1.0e-9f);
-        const auto slowDb = 20.0f * std::log10(slow_ + 1.0e-9f);
-        if (fastDb > threshold && fastDb - slowDb > sensitivity && sinceTrigger_ > hold) {
+        // Over the threshold, and over what came before by the sensitivity:
+        // compared as amplitudes, in decibels only once it is a transient.
+        if (fast_ + 1.0e-9f > thresholdGain && fast_ + 1.0e-9f > (slow_ + 1.0e-9f) * sensitivityGain && sinceTrigger_ > hold) {
+            const auto fastDb = 20.0f * std::log10(fast_ + 1.0e-9f);
             // A transient: the sound starts again, as loud as it struck.
             const auto strength = std::clamp((fastDb - threshold) / 24.0f, 0.0f, 1.0f);
             voiceLevel_ = 1.0f - velocity + velocity * strength;

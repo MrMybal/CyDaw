@@ -409,16 +409,17 @@ void InterfaceEditor::drawCode(GraphSlot &slot)
             if (const auto *source = parsed.getProperty("controls", {}).getArray())
             {
                 if (static_cast<std::size_t>(source->size()) != candidate.controls.size())
-                    result = cydaw::base::Result::fail("Contrôles ignorés : vérifiez les identifiants et les types.");
+                    result = cydaw::base::Result::fail(ui::Ls("Contrôles ignorés : vérifiez les identifiants et les types.",
+                                                                      "Controls left out: check their identifiers and types."));
                 for (const auto &c : *source)
                 {
                     const auto binding = c.getProperty("binding", {}).toString();
                     if (binding.isNotEmpty() && !parameter(binding))
-                        result = cydaw::base::Result::fail("Paramètre inconnu : " + binding);
+                        result = cydaw::base::Result::fail(ui::Ls("Paramètre inconnu : ", "Unknown parameter: ") + binding);
                 }
             }
             else
-                result = cydaw::base::Result::fail("La liste controls est requise.");
+                result = cydaw::base::Result::fail(ui::Ls("La liste controls est requise.", "The controls list is required."));
             if (result.wasOk())
             {
                 interface_ = std::move(candidate);

@@ -638,6 +638,33 @@ struct Envelope {
         }
         return value;
     }
+    // `samples` of them at once, the value where that many calls of next()
+    // leave it: what is read once a block needs no curve in between.
+    void advance(const float* p, const double dt, int samples) noexcept
+    {
+        while (samples > 0) {
+            if (stage == idle) {
+                value = 0.0;
+                return;
+            }
+            auto count = 1;
+            if (stage == sustain) {
+                next(p, dt);
+            } else {
+                const auto seconds = std::max(0.0, static_cast<double>(p[stage == attack ? envAttack : stage == hold ? envHold
+                                                                             : stage == decay ? envDecay : envRelease]));
+                // All of this stage's steps but the last, then that one.
+                if (seconds >= 1.0e-5) {
+                    const auto step = dt / seconds;
+                    const auto left = std::ceil((1.0 - t) / step);
+                    count = static_cast<int>(std::clamp(left, 1.0, static_cast<double>(samples)));
+                    t += step * (count - 1);
+                }
+                next(p, dt);
+            }
+            samples -= count;
+        }
+    }
 };
 
 struct LfoState {
@@ -736,6 +763,9 @@ struct Block {
     double cutoff {};
     double q {};
     double drive {};
+    double driveGain { 1.0 };
+    double driveScale { 1.0 };
+    double peakGain { 1.0 };
     double variation {};
     double mix {};
     double ladderG {};
@@ -948,6 +978,8 @@ TablesRef resolveTables(const PrismValues& values, const TablesRef& own)
 
 struct Voice::State {
     synth::detail::parts::PhaseWaveforms waveforms;
+    // Its own among the voices: two of them on one note start apart.
+    const std::uint32_t serial { synth::detail::parts::nextSeed() };
     static constexpr int maximumUnison = 16;
     static constexpr int blockLength = 32;
 
@@ -1019,7 +1051,10 @@ void Voice::start(const PrismValues& values, const int note, const float velocit
     const auto glide = static_cast<double>(values[voiceBase + voiceGlide]);
     s.glideStep = glide > 1.0e-4 ? std::abs(s.target - s.pitch) / (glide * s.rate) : 1.0e9;
     s.seed = 0x9e3779b9u ^ static_cast<std::uint32_t>(note * 7'919 + static_cast<int>(velocity * 1'000.0f))
-             ^ static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(this) >> 4);
+             ^ s.serial;
+    // Not a state this generator could leave.
+    if (s.seed == 0)
+        s.seed = 0x1234567u;
     s.randomValue = s.random();
     s.releasingNow = false;
     s.expressionPitch = 0.0;
@@ -1259,6 +1294,7 @@ bool Voice::render(const PrismValues& values, const Tables& tables, const Contex
             int level {};
             Warp warp { Warp::off };
             double amount {};
+            double warpBy {}; // the warp's own exponent, ratio or steps
             int unison { 1 };
             double increments[State::maximumUnison] {};
             double gainsLeft[State::maximumUnison] {};
@@ -1287,6 +1323,14 @@ bool Voice::render(const PrismValues& values, const Tables& tables, const Contex
             o.frameT = position - o.frameA;
             o.warp = static_cast<Warp>(std::clamp(pick(base + oscWarp), 0, static_cast<int>(Warp::count) - 1));
             o.amount = modulated(base + oscWarpAmount);
+            switch (o.warp) {
+            case Warp::sync: o.warpBy = 1.0 + o.amount * 15.0; break;
+            case Warp::bendPlus: o.warpBy = 1.0 / (1.0 + o.amount * 6.0); break;
+            case Warp::bendMinus:
+            case Warp::bendBoth: o.warpBy = 1.0 + o.amount * 6.0; break;
+            case Warp::quantise: o.warpBy = std::pow(2.0, 1.0 + (1.0 - o.amount) * 7.0); break;
+            default: break;
+            }
             o.unison = std::clamp(pick(base + oscUnison), 1, State::maximumUnison);
             const auto semitones = notePitch + value(base + oscOctave) * 12.0 + value(base + oscSemi) + modulated(base + oscCoarse)
                                    + modulated(base + oscFine) / 100.0;
@@ -1317,6 +1361,11 @@ bool Voice::render(const PrismValues& values, const Tables& tables, const Contex
                 o.gainsLeft[u] *= normalisation;
                 o.gainsRight[u] *= normalisation;
             }
+            // Synced, the cycle is read that many times as fast: so are its
+            // harmonics, and the ones past the band folded back as a whistle
+            // on high notes.
+            if (o.warp == Warp::sync)
+                highest *= o.warpBy;
             // The band limit no voice of it can alias past.
             const auto allowed = rate * 0.5 * 0.92 / std::max(highest, 1.0);
             auto level = 0;
@@ -1388,6 +1437,10 @@ bool Voice::render(const PrismValues& values, const Tables& tables, const Contex
                 block.drive = sideValue(filterBase + filterDrive);
                 block.variation = sideValue(filterBase + filterVariation);
                 block.mix = sideValue(filterBase + filterMix);
+                block.driveGain = 1.0 + block.drive * 12.0;
+                block.driveScale = 1.0 / std::sqrt(block.driveGain);
+                if (filterKind == FilterType::peak)
+                    block.peakGain = std::pow(10.0, (block.variation - 0.5) * 36.0 / 20.0);
                 {
                     auto& channel = s.filters[side];
                     switch (filterKind) {
@@ -1438,11 +1491,9 @@ bool Voice::render(const PrismValues& values, const Tables& tables, const Contex
         }
         const auto runFilter = [&](const int side, FilterChannel& channel, const double input) {
             const auto& block = blocks[side];
-            const auto driveGain = 1.0 + block.drive * 12.0;
-            const auto driveScale = 1.0 / std::sqrt(driveGain);
             auto x = input;
             if (block.drive > 0.001 && filterKind != FilterType::ladder)
-                x = std::tanh(x * driveGain) * driveScale * 1.5;
+                x = std::tanh(x * block.driveGain) * block.driveScale * 1.5;
             double low {};
             double band {};
             double high {};
@@ -1464,12 +1515,10 @@ bool Voice::render(const PrismValues& values, const Tables& tables, const Contex
                 channel.first.process(x, low, band, high);
                 y = x - channel.first.k * band;
                 break;
-            case FilterType::peak: {
+            case FilterType::peak:
                 channel.first.process(x, low, band, high);
-                const auto gain = std::pow(10.0, (block.variation - 0.5) * 36.0 / 20.0);
-                y = x + (gain - 1.0) * channel.first.k * band;
+                y = x + (block.peakGain - 1.0) * channel.first.k * band;
                 break;
-            }
             case FilterType::lowpass24:
                 channel.first.process(x, low, band, high);
                 channel.second.process(low, low, band, high);
@@ -1544,36 +1593,35 @@ bool Voice::render(const PrismValues& values, const Tables& tables, const Contex
         s.masterHeard = master;
         s.masterRightHeard = masterRight;
 
-        // LFOs this block.
-        double lfoIncrements[lfoCount] {};
+        // The LFOs, and the envelopes but the first (the level, below, sample
+        // by sample): the modulation reads them once a block, so they are
+        // moved a block at a time, to where the last of its samples has them.
+        for (int env = 1; env < envelopeCount; ++env)
+            s.envelopes[env].advance(values.data() + envBase(env), dt, length);
         for (int lfo = 0; lfo < lfoCount; ++lfo) {
+            auto& state = s.lfos[lfo];
             const auto base = lfoBase(lfo);
-            const auto hz = on(base + lfoSync) ? context.tempo / 60.0 / divisionBeats(pick(base + lfoDivision))
-                                              : modulated(base + lfoRate);
-            lfoIncrements[lfo] = hz / rate;
-        }
-
-        // ---- Samples ------------------------------------------------------------------------
-        for (int i = 0; i < length; ++i) {
-            // The envelopes and LFOs move every sample.
-            for (int env = 0; env < envelopeCount; ++env)
-                s.envelopes[env].next(values.data() + envBase(env), dt);
-            for (int lfo = 0; lfo < lfoCount; ++lfo) {
-                auto& state = s.lfos[lfo];
-                const auto base = lfoBase(lfo);
-                const auto mode = static_cast<LfoMode>(std::clamp(pick(base + lfoMode), 0, 2));
-                const auto shape = static_cast<LfoShape>(std::clamp(pick(base + lfoShape), 0, static_cast<int>(LfoShape::count) - 1));
+            const auto mode = static_cast<LfoMode>(std::clamp(pick(base + lfoMode), 0, 2));
+            const auto shape = static_cast<LfoShape>(std::clamp(pick(base + lfoShape), 0, static_cast<int>(LfoShape::count) - 1));
+            const auto beats = on(base + lfoSync) ? divisionBeats(pick(base + lfoDivision)) : 0.0;
+            const auto increment = (beats > 0.0 ? context.tempo / 60.0 / beats : modulated(base + lfoRate)) / rate;
+            const auto smooth = static_cast<double>(value(base + lfoSmooth));
+            // Smoothed, it follows what it is given: shorter steps.
+            const auto step = smooth > 0.001 ? std::min(length, 8) : length;
+            const auto coefficient = smooth > 0.001 ? 1.0 - std::exp(-dt * step / (smooth * 0.08)) : 1.0;
+            for (int done = 0; done < length; done += step) {
+                const auto samples = std::min(step, length - done);
                 double phase {};
                 if (mode == LfoMode::free) {
-                    // From the session clock once (the voices' free LFOs move
-                    // together), then by its rate: a rate turned or modulated
-                    // changes its speed, never jumps its phase.
+                    // From the song (or the session's clock) once: the voices'
+                    // free LFOs move together, a synced one on the beat. Then
+                    // by its rate: a rate turned or modulated changes its
+                    // speed, never jumps its phase.
                     if (!state.running) {
-                        const auto clock = context.clockSeconds + static_cast<double>(offset + i) * dt;
-                        state.cycles = clock * lfoIncrements[lfo] * rate;
+                        state.cycles = context.turns(increment * rate, beats) + increment * (offset + samples - 1);
                         state.running = true;
                     } else {
-                        state.cycles += lfoIncrements[lfo];
+                        state.cycles += increment * samples;
                     }
                     state.cycles -= std::floor(state.cycles);
                     const auto cycles = state.cycles + value(base + lfoPhase);
@@ -1584,7 +1632,7 @@ bool Voice::render(const PrismValues& values, const Tables& tables, const Contex
                     }
                     state.phase = phase;
                 } else if (!state.finished) {
-                    state.phase += lfoIncrements[lfo];
+                    state.phase += increment * samples;
                     if (state.phase >= 1.0) {
                         if (mode == LfoMode::envelope) {
                             state.phase = 1.0 - 1.0e-9;
@@ -1603,23 +1651,25 @@ bool Voice::render(const PrismValues& values, const Tables& tables, const Contex
                 if (on(base + lfoUnipolar))
                     output = 0.5 * (output + 1.0);
                 // Delay, then rise.
-                state.elapsed += dt;
+                state.elapsed += dt * samples;
                 const auto delay = static_cast<double>(value(base + lfoDelay));
                 const auto rise = static_cast<double>(value(base + lfoRise));
                 auto amplitude = state.elapsed < delay ? 0.0 : 1.0;
                 if (amplitude > 0.0 && rise > 1.0e-4)
                     amplitude = std::min(1.0, (state.elapsed - delay) / rise);
                 output *= amplitude;
-                const auto smooth = static_cast<double>(value(base + lfoSmooth));
-                if (smooth > 0.001) {
-                    const auto coefficient = 1.0 - std::exp(-dt / (smooth * 0.08));
-                    state.smoothed += (output - state.smoothed) * coefficient;
-                    output = state.smoothed;
-                } else {
+                state.smoothed += (output - state.smoothed)
+                                  * (samples == step ? coefficient : 1.0 - std::exp(-dt * samples / (std::max(smooth, 1.0e-9) * 0.08)));
+                if (smooth <= 0.001)
                     state.smoothed = output;
-                }
-                state.value = output;
+                state.value = state.smoothed;
             }
+        }
+        const auto* const levelEnvelope = values.data() + envBase(0);
+
+        // ---- Samples ------------------------------------------------------------------------
+        for (int i = 0; i < length; ++i) {
+            s.envelopes[0].next(levelEnvelope, dt);
 
             double filterLeft {};
             double filterRight {};
@@ -1649,17 +1699,15 @@ bool Voice::render(const PrismValues& values, const Tables& tables, const Contex
                     auto mirror = -1.0;
                     switch (o.warp) {
                     case Warp::sync: {
-                        const auto q = p * (1.0 + o.amount * 15.0);
+                        const auto q = p * o.warpBy;
                         p = q - std::floor(q);
                         break;
                     }
-                    case Warp::bendPlus: p = std::pow(p, 1.0 / (1.0 + o.amount * 6.0)); break;
-                    case Warp::bendMinus: p = std::pow(p, 1.0 + o.amount * 6.0); break;
-                    case Warp::bendBoth: {
-                        const auto e = 1.0 + o.amount * 6.0;
-                        p = p < 0.5 ? 0.5 * std::pow(2.0 * p, e) : 1.0 - 0.5 * std::pow(2.0 * (1.0 - p), e);
+                    case Warp::bendPlus: p = std::pow(p, o.warpBy); break;
+                    case Warp::bendMinus: p = std::pow(p, o.warpBy); break;
+                    case Warp::bendBoth:
+                        p = p < 0.5 ? 0.5 * std::pow(2.0 * p, o.warpBy) : 1.0 - 0.5 * std::pow(2.0 * (1.0 - p), o.warpBy);
                         break;
-                    }
                     case Warp::pwm: {
                         const auto width = 1.0 - o.amount * 0.95;
                         if (p < width)
@@ -1726,11 +1774,7 @@ bool Voice::render(const PrismValues& values, const Tables& tables, const Contex
                         if (p >= 1.0 - o.amount * 0.5)
                             sample = -sample;
                         break;
-                    case Warp::quantise: {
-                        const auto steps = std::pow(2.0, 1.0 + (1.0 - o.amount) * 7.0);
-                        sample = std::round(sample * steps) / steps;
-                        break;
-                    }
+                    case Warp::quantise: sample = std::round(sample * o.warpBy) / o.warpBy; break;
                     case Warp::am: sample *= 1.0 - o.amount * 0.5 * (1.0 - other); break;
                     case Warp::rm: sample *= 1.0 + (other - 1.0) * o.amount; break;
                     default: break;

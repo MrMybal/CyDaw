@@ -1,0 +1,28 @@
+<REAPER_PROJECT 0.1 "7.0/win64" 1700000000
+  TEMPO 128 4 4
+  <TRACK {A}
+    NAME "Bass"
+    VOLPAN 0.8 -0.2 -1 -1 1
+    MUTESOLO 0 0 0
+    <ITEM
+      POSITION 1.5
+      LENGTH 4
+      LOOP 1
+      NAME "loop"
+      SOFFS 0.25
+      <SOURCE WAVE
+        FILE "\\\\server\\share\\loop.wav"
+      >
+    >
+    <ITEM
+      POSITION 0
+      LENGTH 2
+      <SOURCE MIDI
+        HASDATA 1 960 QN
+        E 0 90 3c 60
+        E 480 80 3c 00
+        E 480 b0 7b 00
+      >
+    >
+  >
+>

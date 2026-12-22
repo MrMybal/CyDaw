@@ -1,3 +1,4 @@
+#include "DspParts.h"
 #include <cydaw/engine/ContainerProcessors.h>
 #include <cydaw/engine/DspHistory.h>
 #include <cydaw/engine/EffectProcessors.h>
@@ -294,11 +295,12 @@ public:
         const auto mix = value(4);
         const auto increment = static_cast<float>(rate / sampleRate_);
         const auto msToSamples = static_cast<float>(sampleRate_ / 1'000.0);
+        const auto glide = static_cast<float>(dsp::followAt48k(0.0015f, sampleRate_));
         if (smoothedDelay_ < 0.0f)
             smoothedDelay_ = delayMs;
         for (std::uint32_t frame = 0; frame < frames; ++frame) {
             phase_ = wrap(phase_ + increment);
-            smoothedDelay_ += 0.0015f * (delayMs - smoothedDelay_);
+            smoothedDelay_ += glide * (delayMs - smoothedDelay_);
             for (std::uint32_t channel = 0; channel < channels; ++channel) {
                 // The right channel a quarter cycle on: a chorus by its width.
                 const auto offset = channel % 2 == 1 ? (flanger_ ? 0.25f : 0.25f * fourth) : 0.0f;
@@ -1240,8 +1242,9 @@ public:
         if (smoothedTime_ < 0.0f)
             smoothedTime_ = time;
         const auto msToSamples = static_cast<float>(sampleRate_ / 1'000.0);
+        const auto glide = static_cast<float>(dsp::followAt48k(0.0008f, sampleRate_));
         for (std::uint32_t frame = 0; frame < frames; ++frame) {
-            smoothedTime_ += 0.0008f * (time - smoothedTime_);
+            smoothedTime_ += glide * (time - smoothedTime_);
             const auto distance = smoothedTime_ * msToSamples;
             const auto left = lines_.read(0, distance);
             const auto right = lines_.read(1, distance);

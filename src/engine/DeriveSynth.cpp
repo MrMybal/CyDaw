@@ -484,7 +484,8 @@ public:
         const auto riseShare = (1.0 - holdShare) * std::clamp(0.5 + 0.49 * v(env2Tilt), 0.01, 0.99);
         const auto fallShare = 1.0 - holdShare - riseShare;
         const auto lfoShape = choice(lfo1Shape, lfoShapeCount);
-        const auto lfoSynced = noteDivisionFor(values[static_cast<std::size_t>(lfo1Sync)]) != nullptr;
+        const auto* const lfoDivision = noteDivisionFor(values[static_cast<std::size_t>(lfo1Sync)]);
+        const auto lfoSynced = lfoDivision != nullptr;
         const auto lfoBaseHz = paceOf(lfo1Rate, lfo1Sync);
         const auto retrigger = v(lfo1Retrigger) >= 0.5;
         const auto bend = static_cast<double>(context.pitchBend) * std::round(v(voicingBend));
@@ -538,10 +539,11 @@ public:
             const auto lfoHz = std::clamp(lfoBaseHz * std::exp2(4.0 * std::clamp(rateShift, -1.5, 1.5)), 0.001, 80.0);
             if (lfoFresh_) {
                 lfoFresh_ = false;
-                // Free: where one LFO running on the song's clock would be, every voice's together.
+                // Free: where one LFO running on the song's clock would be, every voice's
+                // together; one that follows a note value, on the song's beat.
                 if (!retrigger) {
-                    const auto turns = context.clockSeconds * lfoHz;
-                    lfoPhase_ = context.clockSeconds > 0.0 ? turns - std::floor(turns) : 0.5 * (random() + 1.0);
+                    const auto turns = context.turns(lfoHz, lfoSynced ? lfoDivision->beats : 0.0);
+                    lfoPhase_ = context.clockSeconds > 0.0 || context.beats >= 0.0 ? turns - std::floor(turns) : 0.5 * (random() + 1.0);
                 }
             }
             lfoPhase_ += lfoHz * seconds;

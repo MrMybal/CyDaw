@@ -5,6 +5,8 @@
 #include <cydaw/base/File.h>
 #pragma once
 
+#include "EditOrder.h"
+#include "OfflineRender.h"
 #include "RemoteCommands.h"
 #include "Studio.h"
 #include "UiState.h"
@@ -54,6 +56,7 @@ class Vst3Build;
 class ContextMenus;
 class ComputerKeyboard;
 class ThemesView;
+class MissingFilesView;
 class TransportSync;
 class Controllers;
 class JsfxView;
@@ -85,8 +88,10 @@ public:
     std::function<void()> onQuit;
     // Quits without asking (after the question, the control port).
     std::function<void()> onQuitNow;
-    // "Save the changes?" before quitting.
+    // "Save the changes?" before quitting, each workspace with work not
+    // saved in turn; and whether there is any.
     void askBeforeQuit();
+    [[nodiscard]] bool unsavedWork() const;
     // The window's title changed (project name, unsaved changes).
     std::function<void(const cydaw::base::Text&)> onTitle;
 
@@ -194,6 +199,7 @@ public:
     void chooseSaveAs();
     void chooseImportProject();
     void chooseExportMix();
+    // What to render and how (format, rate, resolution) is asked, then where.
     void chooseOfflineRender(bool stems);
     void chooseCollectMedia();
     void chooseImportMidi();
@@ -327,6 +333,15 @@ public:
     cydaw::base::Result saveLayoutAs(const cydaw::base::Text& name) override;
     cydaw::base::Result loadLayout(const cydaw::base::Text& name) override;
     bool deleteLayout(const cydaw::base::Text& name) override;
+    // For the control port: the last thing done in the studio taken back or
+    // done again, whatever it was (EditOrder.h); the question on screen, read,
+    // asked or answered.
+    bool undoEdit(bool undo) override;
+    void editsDone() override;
+    cydaw::base::Value question(const cydaw::base::Value& request);
+    // The arrangement's clips cut, copied, pasted, split... as by hand.
+    cydaw::base::Value arrangement(const cydaw::base::Value& request);
+
     // Between frames: a layout asked for is put in place (Dear ImGui reads
     // a layout only outside a frame), then the scripted mouse.
     void beforeNewFrame();
@@ -343,6 +358,47 @@ private:
     void drawUnsavedPrompt();
     void drawFoundryPrompt();
     void chooseSaveAsThen(std::function<void()> then);
+    // Where to save, from a dialog: `extension` added to the name when it is
+    // not there (the dots of "Song v1.2" are its own); a file that this names
+    // and the dialog could not ask about is asked about here.
+    void withSaveName(const cydaw::base::File& chosen, const char* extension, std::function<void(const cydaw::base::File&)> then);
+    void drawOverwritePrompt();
+    cydaw::base::File overwriting_;
+    std::function<void(const cydaw::base::File&)> overwriteAction_;
+    bool overwritePromptRequested_ {};
+    // A track deleted, asked about first (its clips go with it).
+    void drawTrackDeletionPrompt();
+    void deleteTrack(const TrackRef& track);
+    std::uint64_t deletingTrack_ {};
+    cydaw::base::Text deletingContent_;
+    bool deletionAsksNoMore_ {};
+    // A render written in the background: followed in the status bar.
+    struct RenderChoice {
+        double from {};
+        double to {};
+        bool stems {};
+        std::optional<TrackRef> onlyTrack;
+        // As ArrangementRender's.
+        std::string format { "wav" };
+        int rate { 48'000 };
+        int bits { 24 };
+    };
+    void drawRenderOptions();
+    void chooseRenderDestination(const RenderChoice& choice);
+    void startRender(const cydaw::base::File& destination, const RenderChoice& choice);
+    std::optional<RenderChoice> renderAsked_;
+    bool renderPromptRequested_ {};
+    void followRender();
+    void drawRenderProgress();
+    std::shared_ptr<app::ArrangementRender> render_;
+    // The session's order of edits: Ctrl+Z takes back the last one, whichever
+    // editor made it.
+    EditOrder edits_;
+    bool editsFromNow_ { true };
+    [[nodiscard]] EditOrder::Counts editCounts() const;
+    bool takeBack(const EditOrder::Source& step, bool redo);
+    [[nodiscard]] cydaw::base::Text editName(const EditOrder::Source& step) const;
+    void undoOrRedo(bool redo);
     void drawMenuBar();
     void drawTransportBar();
     void drawStatusBar();
@@ -363,8 +419,8 @@ private:
     void buildDefaultLayout(unsigned int dockspaceId);
     void handleShortcuts();
     void saveLayoutIfNeeded();
-    void undo();
-    void redo();
+    void undo() { undoOrRedo(false); }
+    void redo() { undoOrRedo(true); }
     void toggleRecording();
     void drawAudioSettings();
     // One entry point for physical inputs, virtual controllers and keyboard.
@@ -456,10 +512,14 @@ private:
     std::unique_ptr<ComputerKeyboard> computerKeyboard_;
     // The colour themes.
     std::unique_ptr<ThemesView> themes_;
+    // What the open project names and could not be brought back.
+    std::unique_ptr<MissingFilesView> missingFiles_;
     // The audio settings open on the card's inputs and outputs.
     bool showSoundCard_ {};
     bool selectSoundCardTab_ {};
     bool recoveryChecked_ {};
+    // Said once: another CyDAW keeps the recovery copy, this one keeps none.
+    bool noRecoverySaid_ {};
     cydaw::base::Text recoveryWhen_;
     cydaw::base::TextList dialogLines_;
     cydaw::base::Text dialogTitle_;
@@ -492,6 +552,8 @@ private:
     float scriptedY_ {};
     cydaw::base::Value scriptedEvent_;
     bool scriptedShift_ {};
+    // The recording offset is being dragged: saved when it is let go.
+    bool recordingOffsetMoved_ {};
 };
 
 } // namespace cydaw::v2

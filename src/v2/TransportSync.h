@@ -16,6 +16,10 @@ public:
     struct State {
         bool playing {};
         double seconds {}, bpm { 120.0 };
+        // The place in quarter notes, for a target with a tempo map (the
+        // arrangement: `bpm` is only its first tempo). Negative: not told, one
+        // tempo everywhere. In an Update, where to go: `seconds` otherwise.
+        double beats { -1.0 };
         int numerator { 4 }, denominator { 4 };
         bool available { true };
     };

@@ -2,7 +2,7 @@
 
 [Documentation française](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/fr/mcp) · [English documentation](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/mcp)
 
-Pour un client MCP Streamable HTTP, ouvrir **Aide → Assistant IA** dans CyDaw. Cliquer sur **Activer MCP local**, puis sur **Copier l’adresse**. Le profil **Free**, utilisé en l’absence de choix enregistré, autorise les appels locaux avec cette adresse seule. **Local contrôlé**, **Jeton seul** et **Protégé** restent disponibles. Le chat, cydawctl et le serveur local partagent le même registre. Le manuel fourni avec l’application détaille les quatre profils.
+Pour un client MCP Streamable HTTP, ouvrir **Aide → Assistant IA** dans CyDaw. Cliquer sur **Activer MCP local**, puis sur **Copier l’adresse**. Le profil **Protégé**, utilisé en l’absence de choix enregistré, demande en plus le jeton affiché par **Copier le jeton** et ne modifie la session que si l’assistant y est autorisé. **Free**, **Local contrôlé** et **Jeton seul** restent disponibles ; un choix déjà enregistré est conservé. Le chat, cydawctl et le serveur local partagent le même registre. Le manuel fourni avec l’application détaille les quatre profils.
 
 Les instructions ci-dessous concernent les clients qui lancent la passerelle Python via stdio.
 
@@ -124,7 +124,8 @@ place de `jobId`. Vérifiez les plages du dernier rendu associé à ce chemin.
 
 ### Exemple sur le port historique
 
-Envoyez une ligne à la fois avec le jeton configuré ajouté par le client.
+Envoyez une ligne à la fois ; le client y ajoute le jeton de la session
+(voir **Sécurité** plus bas).
 L’option `async:true` rend la main dès l’acceptation. Sans cette option,
 l’ancien appel attend la fin, y compris au-delà de 30 secondes. Le client
 doit prévoir son propre délai de lecture. Les deux passerelles MCP activent
@@ -141,6 +142,35 @@ Un seul rendu hors ligne peut être actif. Pendant `queued`, `running`,
 `jobId` et reste possible avant `publishing`. Attendez `cancelled`, `failed`
 avec son erreur ou `completed` avec le format, la durée et les fichiers vérifiés.
 Une déconnexion ne justifie pas un second export.
+
+### Choisir le format
+
+Sans précision, le rendu est un WAV stéréo à 48 kHz et 24 bits. L’extension de
+`path` choisit entre WAV, FLAC, AIFF et OGG. `sampleRate` accepte 44100, 48000,
+88200, 96000, 176400 et 192000 ; `bitsPerSample` accepte 16, 24 et, en WAV
+seulement, 32 (virgule flottante). Avec `stems:true`, `path` est un dossier
+existant et `format` (`wav`, `flac`, `aiff` ou `ogg`) donne le format des
+pistes. Un extrait tiré d’un master par `sourceJobId` garde sa fréquence.
+
+```jsonl
+{"cmd":"render_arrangement","path":"D:/Audio/master.flac","sampleRate":96000,"async":true}
+{"cmd":"render_arrangement","path":"D:/Audio/pistes","stems":true,"format":"wav","bitsPerSample":32,"async":true}
+```
+
+### Commandes de la passerelle Python seulement
+
+| Commande | Usage |
+|---|---|
+| `missing_files` | Sons, plug-ins et serveurs que le projet ne trouve pas : `list`, `retry`, `locate`, `search`, `stop`, `allow_server`, `start` |
+| `arrangement_edit` | Copier, couper, coller, dupliquer, scinder, supprimer ou rogner plusieurs clips audio et MIDI |
+| `question` | Lire la question affichée par CyDaw (travail non enregistré) et y répondre |
+| `audio_settings`, `set_audio_device` | Surcharges, carte son débranchée, rendu parallèle (`parallelRendering`), décalage d’enregistrement (`recordingOffsetMs`, de -500 à 500) |
+
+`missing_files` avec `allow_server` et `question` avec `answer: "discard"`
+demandent l’accord de la personne : le premier contacte un serveur du réseau,
+auquel Windows présente ses identifiants, le second abandonne du travail.
+Dans `foundry` et `cinema`, `close` refuse de fermer une session non
+enregistrée, sauf avec `discard: true`.
 
 ### Comparer deux passages
 
@@ -220,9 +250,17 @@ Hors de portée, faute de fonction dans le moteur : tempo variable dans le
 temps, annulation globale (l'undo est par portée), création de modules
 réutilisables et édition de leur interface, inversion d'un clip audio.
 
-Sécurité : le port n'écoute que sur 127.0.0.1. Pour exiger un jeton, mettre
-`CYDAW_CONTROL_TOKEN` dans l'environnement du serveur MCP : le DAW qu'il
-lance l'hérite et refuse toute requête sans ce jeton.
+Sécurité : le port n'écoute que sur 127.0.0.1 et chaque requête porte un
+jeton (`"token"`). CyDAW en tire un au hasard à chaque session et le dépose dans
+`%APPDATA%/CyDAW/control-<port>.token` (Linux : `~/.config/CyDAW/`, copie
+portable : `UserData/config/CyDAW/`), un fichier que seul l'utilisateur peut
+lire et qui disparaît avec la session. Ce serveur le lit tout seul : rien à
+régler. `CYDAW_CONTROL_TOKEN` dans l'environnement impose un jeton choisi ;
+définie mais vide, elle ouvre le port sans jeton (tests). Une session
+automatisée (`--silent` avec `--control-port=N`) n'en demande pas non plus.
+
+Une requête tient sur une ligne de 64 Mio au plus. Plusieurs clients sont
+servis à la fois ; un client muet est quitté au bout de cinq minutes.
 
 Les pistes se désignent par leur nom ou par leur index dans la liste
 pistes audio puis pistes MIDI (celle de `status`).

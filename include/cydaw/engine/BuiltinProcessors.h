@@ -13,6 +13,34 @@
 
 namespace cydaw::engine {
 
+// A knob's value over a block: it goes from where the last block left it to
+// where the knob is now, instead of stepping there. Still, it is that value
+// exactly, frame after frame.
+class BlockGlide final {
+public:
+    // The next block starts where the knob is.
+    void reset() noexcept { started_ = false; }
+    void begin(const float target, const std::uint32_t frames) noexcept
+    {
+        from_ = started_ ? to_ : target;
+        to_ = target;
+        step_ = frames == 0 ? 0.0f : (to_ - from_) / static_cast<float>(frames);
+        started_ = true;
+    }
+    [[nodiscard]] bool moving() const noexcept { return from_ != to_; }
+    [[nodiscard]] float from() const noexcept { return from_; }
+    [[nodiscard]] float at(const std::uint32_t frame) const noexcept
+    {
+        return from_ + step_ * static_cast<float>(frame + 1);
+    }
+
+private:
+    float from_ {};
+    float to_ {};
+    float step_ {};
+    bool started_ {};
+};
+
 class PassthroughProcessor final : public AudioProcessor {
 public:
     void prepare(const ProcessSpec& spec) override;
@@ -172,6 +200,8 @@ private:
     std::atomic<float> damping_ { 0.35f };
     std::atomic<float> decaySeconds_ { 4.0f };
     double sampleRate_ { 48'000.0 };
+    // The offset blocker's, at this rate (StringLoop.h).
+    double dcPole_ { 0.995 };
     std::vector<Loop> loops_;
 };
 
@@ -187,6 +217,7 @@ public:
 
 private:
     std::atomic<float> driveDb_ {};
+    BlockGlide glide_;
 };
 
 class OnePoleLowPassProcessor final : public AudioProcessor {
@@ -286,6 +317,7 @@ public:
 
 private:
     std::atomic<float> width_ { 1.0f };
+    BlockGlide glide_;
 };
 
 class PanProcessor final : public AudioProcessor {
@@ -300,6 +332,7 @@ public:
 
 private:
     std::atomic<float> pan_ {};
+    BlockGlide left_, right_;
 };
 
 // Audio-transparent detector used by control-rate Graph modulation. The
@@ -333,6 +366,7 @@ public:
                  const ProcessContext& context) noexcept override;
 
 private:
+    float pole_ { 0.995f };
     std::vector<float> previousInput_;
     std::vector<float> previousOutput_;
 };
@@ -356,6 +390,9 @@ private:
     std::atomic<float> mix_ { 0.28f };
     double sampleRate_ { 48'000.0 };
     std::uint32_t writePosition_ {};
+    // The time the last block played with (0: none yet).
+    std::uint32_t playedDelay_ {};
+    BlockGlide feedbackGlide_, mixGlide_;
     AudioBuffer delayBuffer_;
 };
 

@@ -28,9 +28,13 @@ def main():
         cases.append(name); print('PASS:', name, flush=True)
     with tempfile.TemporaryDirectory(prefix='cydaw-modelhub-') as temporary:
         root = Path(temporary)
-        # Copy the executable so the test never locks a shared developer build.
+        # Copy the executable so the test never locks a shared developer build,
+        # with the folders it reads at start (documentation, locales…).
         service = root/'bin/CyModelHubService.exe'; service.parent.mkdir()
         shutil.copy2(args.service, service)
+        for resources in args.service.resolve().parent.iterdir():
+            if resources.is_dir():
+                shutil.copytree(resources, service.parent/resources.name)
         # Use the exact built application with a tiny private Factory catalogue.
         # The production catalogue's large sampler maps are unrelated to this test.
         app_exe = root/'app/CyDAW 2.exe'; app_exe.parent.mkdir()

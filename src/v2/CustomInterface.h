@@ -5,6 +5,7 @@
 #include <cydaw/base/Text.h>
 #pragma once
 #include "CustomInterfaceABI.h"
+#include "WorkerText.h"
 
 #include <atomic>
 #include <map>
@@ -81,7 +82,7 @@ class CustomInterface final
             const auto imgui = root.getChildFile("third_party/imgui");
             if (!imgui.getChildFile("imgui.cpp").existsAsFile())
             {
-                finish("Sources Dear ImGui introuvables : " + imgui.getFullPathName());
+                finish(ui::workerText("Sources Dear ImGui introuvables : ", "Dear ImGui sources not found: ") + imgui.getFullPathName());
                 return;
             }
             auto cache = cydaw::base::SystemStats::getEnvironmentVariable("CYDAW_UI_COMPONENT_CACHE", {});
@@ -92,7 +93,7 @@ class CustomInterface final
                     .getChildFile(key(source));
             if (folder.createDirectory().failed())
             {
-                finish("Impossible de créer le cache du composant.");
+                finish(ui::workerText("Impossible de créer le cache du composant.", "The component's cache cannot be made."));
                 return;
             }
             folder.getChildFile("Component.cpp").replaceWithText(source);
@@ -135,7 +136,7 @@ class CustomInterface final
                 cydaw::base::ChildProcess child;
                 if (!child.start(clean))
                 {
-                    output += "Impossible de lancer CMake.\n";
+                    output += ui::workerText("Impossible de lancer CMake.\n", "CMake cannot be started.\n");
                     return false;
                 }
                 char buffer[4096];
@@ -148,7 +149,7 @@ class CustomInterface final
                     if (cydaw::base::Time::getMillisecondCounterHiRes() - started > 240000)
                     {
                         child.kill();
-                        output += "Compilation expirée.\n";
+                        output += ui::workerText("Compilation expirée.\n", "The build took too long.\n");
                         return false;
                     }
                     cydaw::base::Thread::sleep(15);

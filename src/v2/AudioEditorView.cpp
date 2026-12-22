@@ -220,7 +220,7 @@ void AudioEditorView::fit(const AudioClip& clip, const std::vector<AudioEvent>& 
 
 double AudioEditorView::beatSeconds() const
 {
-    return 60.0 / std::max(1.0, studio_.engine().tempo());
+    return 60.0 / std::max(1.0, tempo_);
 }
 
 double AudioEditorView::snap(const double seconds) const
@@ -319,6 +319,7 @@ void AudioEditorView::remember(const TrackRef& track, const cydaw::base::Text& l
     if (undo_.size() > 64)
         undo_.erase(undo_.begin());
     redo_.clear();
+    ++steps_;
 }
 
 void AudioEditorView::dropStaleSteps()
@@ -335,15 +336,16 @@ bool AudioEditorView::undoLauncher(const bool redo)
     dropStaleSteps();
     auto& from = redo ? redo_ : undo_;
     auto& to = redo ? undo_ : redo_;
-    if (from.empty() || !launcher())
+    if (from.empty())
         return false;
     const auto step = from.back();
     from.pop_back();
     auto& engine = studio_.engine();
-    if (const auto now = engine.launcherClip(step.track.audioIndex, step.clip.sceneIndex))
-        to.push_back({ step.track, *now, step.label });
+    const auto now = engine.launcherClip(step.track.audioIndex, step.clip.sceneIndex);
     if (!engine.restoreLauncherClip(step.track.audioIndex, step.clip))
         return false;
+    if (now)
+        to.push_back({ step.track, *now, step.label });
     studio_.markDirty();
     report((redo ? ui::Ls("Rétabli : ", "Redone: ") : ui::Ls("Annulé : ", "Undone: ")) + step.label, false);
     return true;
@@ -598,7 +600,7 @@ void AudioEditorView::fitToTempo(const TrackRef& track, const AudioClip& clip, c
         report(ui::Ls("Le tempo du son n'est pas connu : détectez-le ou tapez-le", "The sound's tempo is not known: detect it or type it"), true);
         return;
     }
-    const auto length = event.sourceDurationSeconds * event.sourceTempoBpm / std::max(1.0, studio_.engine().tempo());
+    const auto length = event.sourceDurationSeconds * event.sourceTempoBpm / std::max(1.0, tempo_);
     if (updateEvent(track, clip, event.id, event.startSeconds, event.sourceOffsetSeconds, length, event.sourceDurationSeconds,
                     std::min(event.fadeInSeconds, length * 0.5), std::min(event.fadeOutSeconds, length * 0.5)))
         studio_.markDirty();
@@ -657,6 +659,7 @@ void AudioEditorView::drawClip(const TrackRef& track, const AudioClip& clip)
         selectedEvent_ = 0;
     gridOrigin_ = boundsOf(clip).loopStart;
     auto& engine = studio_.engine();
+    tempo_ = launcher() ? engine.tempo() : engine.tempoMap().atBeat(engine.beatAtTime(clip.startSeconds)).bpm;
     // Hearing a sound or a part stops at its end.
     if (previewEnd_ && (!engine.isSamplePreviewing() || engine.samplePreviewPositionSeconds() >= *previewEnd_)) {
         engine.stopSamplePreview();
@@ -665,10 +668,6 @@ void AudioEditorView::drawClip(const TrackRef& track, const AudioClip& clip)
     if (previewEnd_ || engine.isAudioClipPreviewing() || engine.isPlaying() || (launcher() && studio_.playingScene(track) == scene_))
         host_.wake(2);
     drawToolbar(track, clip, events);
-    if (std::exchange(clipReplaced_, false)) {
-        host_.wake(2);
-        return;
-    }
     if (mode_ == Mode::takes) {
         drawTakes(track, clip);
         return;
@@ -828,30 +827,16 @@ void AudioEditorView::drawToolbar(const TrackRef& track, const AudioClip& clip, 
         }
     }
     ui::toolbarSeparator();
-    const auto canUndo = launcher() ? !undo_.empty() : engine.canUndoArrangementEdit();
-    const auto canRedo = launcher() ? !redo_.empty() : engine.canRedoArrangementEdit();
-    ImGui::BeginDisabled(!canUndo);
-    if (ui::iconButton(icon::undo, L("Annuler (Ctrl+Z)", "Undo (Ctrl+Z)"))) {
-        if (launcher())
-            (void) undoLauncher(false);
-        else
-            (void) engine.undoArrangementEdit();
-        clipReplaced_ = true;
-    }
+    // As the keys: the last thing done, taken back before the next frame.
+    ImGui::BeginDisabled(!state_.canUndo);
+    if (ui::iconButton(icon::undo, L("Annuler (Ctrl+Z)", "Undo (Ctrl+Z)")))
+        state_.undoRequest = false;
     ImGui::EndDisabled();
     ImGui::SameLine(0.0f, dp(2.0f));
-    ImGui::BeginDisabled(!canRedo);
-    if (ui::iconButton(icon::redo, L("Rétablir (Ctrl+Y)", "Redo (Ctrl+Y)"))) {
-        if (launcher())
-            (void) undoLauncher(true);
-        else
-            (void) engine.redoArrangementEdit();
-        clipReplaced_ = true;
-    }
+    ImGui::BeginDisabled(!state_.canRedo);
+    if (ui::iconButton(icon::redo, L("Rétablir (Ctrl+Y)", "Redo (Ctrl+Y)")))
+        state_.undoRequest = true;
     ImGui::EndDisabled();
-    // The clip given may be gone now: drawn again from the next frame.
-    if (clipReplaced_)
-        return;
     ui::toolbarSeparator();
     // On the sound picked.
     const auto selected = std::find_if(events.begin(), events.end(), [this](const auto& e) { return e.id == selectedEvent_; });
@@ -1867,7 +1852,7 @@ void AudioEditorView::eventMenu(const TrackRef& track, const AudioClip& clip, co
             }
         }
         char follow[96];
-        std::snprintf(follow, sizeof(follow), "%s (%.2f BPM)", L("Caler sur le tempo du projet", "Fit to the project's tempo"), engine.tempo());
+        std::snprintf(follow, sizeof(follow), "%s (%.2f BPM)", L("Caler sur le tempo du projet", "Fit to the project's tempo"), tempo_);
         if (ImGui::MenuItem(follow, nullptr, false, event.sourceTempoBpm > 0.0))
             fitToTempo(track, clip, event);
         if (ImGui::MenuItem(L("Vitesse d'origine (100 %)", "Original speed (100 %)"))

@@ -5,6 +5,7 @@
 #include "ControlTargets.h"
 #include "AddTrackMenu.h"
 #include "Locations.h"
+#include "MidiClipEdits.h"
 
 #include "Icons.h"
 #include "ImGuiHost.h"
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 
 namespace cydaw::v2 {
 
@@ -170,10 +172,9 @@ void ArrangementView::dropStaleRefs()
     refsSerial_ = studio_.trackRefsSerial();
     automationUndo_.clear();
     automationRedo_.clear();
-    automationLastEdit_ = false;
     midiClipsUndo_.clear();
     midiClipsRedo_.clear();
-    midiClipsLastEdit_ = false;
+    midiClipsBefore_.reset();
     curveEditors_.clear();
     focusedCurve_.clear();
     focusedCurveTrack_.reset();
@@ -191,6 +192,7 @@ void ArrangementView::draw()
     laneChooserId_ = ImGui::GetID("##laneChooser");
     drawToolbar();
     drawCurveBar();
+    missingAudio_ = studio_.engine().missingAudioFiles();
     drawCanvas();
     clipContextMenu();
     trackContextMenu();
@@ -882,6 +884,15 @@ void ArrangementView::drawAudioClip(ImDrawList* list, const ClipHit& hit, const 
     // the file.
     const auto drawSegment = [&](const cydaw::base::File& file, const double timelineStart, const double timelineDuration,
                                  const auto& sourceAt) {
+        // A sound the project names and that is not there: silent, and said.
+        if (std::ranges::find(missingAudio_, file) != missingAudio_.end()) {
+            const auto left = std::max(lanesMin_.x, timeToX(timelineStart)) + dp(5.0f);
+            const auto right = std::min(lanesMax_.x, timeToX(timelineStart + timelineDuration)) - dp(3.0f);
+            if (right > left)
+                ui::clippedText(list, ImVec2(left, centre - ImGui::GetFontSize() * 0.5f), right - left, p.record,
+                                L("Son introuvable", "Sound not found"));
+            return;
+        }
         auto* thumbnail = waveforms_.get(file);
         if (thumbnail == nullptr || timelineDuration <= 0.0)
             return;
@@ -1028,25 +1039,26 @@ void ArrangementView::drawMidiClip(ImDrawList* list, const ClipHit& hit, const M
         const auto bodyHeight = hit.max.y - dp(2.0f) - bodyTop;
         const auto noteHeight = std::max(1.5f, bodyHeight / static_cast<float>(range));
         const auto& engine = studio_.engine();
-        const auto loopLength = clip.looping && clip.loopEndBeats > clip.loopStartBeats
-                                    ? clip.loopEndBeats - clip.loopStartBeats : 0.0;
         const auto noteColour = theme::brighter(colour, 0.3f);
-        const auto drawPass = [&](const double offsetBeats) {
-            for (const auto& note : clip.notes) {
-                const auto start = note.startBeats + offsetBeats;
-                if (start >= clip.lengthBeats)
-                    continue;
-                const auto end = std::min(clip.lengthBeats, start + note.durationBeats);
-                const auto x0 = timeToX(engine.timeAtBeat(clip.startBeats + start));
-                const auto x1 = std::max(x0 + 1.5f, timeToX(engine.timeAtBeat(clip.startBeats + end)));
-                const auto yy = bodyTop + static_cast<float>(high - note.noteNumber) / static_cast<float>(range) * bodyHeight;
-                list->AddRectFilled(ImVec2(x0, yy), ImVec2(x1, yy + noteHeight), noteColour, 1.0f);
+        // As it is heard, its loop's turns included.
+        clip.eachHeard([&](const auto& note, const double start, const double end) {
+            const auto x0 = timeToX(engine.timeAtBeat(clip.startBeats + start));
+            if (x0 > lanesMax_.x)
+                return;
+            const auto x1 = std::max(x0 + 1.5f, timeToX(engine.timeAtBeat(clip.startBeats + end)));
+            if (x1 < lanesMin_.x)
+                return;
+            const auto yy = bodyTop + static_cast<float>(high - note.noteNumber) / static_cast<float>(range) * bodyHeight;
+            list->AddRectFilled(ImVec2(x0, yy), ImVec2(x1, yy + noteHeight), noteColour, 1.0f);
+        });
+        if (const auto turn = clip.turnBeats(); turn > 0.0)
+            for (auto beat = clip.loopEndBeats; beat < clip.lengthBeats - 1.0e-6; beat += turn) {
+                const auto x = timeToX(engine.timeAtBeat(clip.startBeats + beat));
+                if (x > lanesMax_.x)
+                    break;
+                if (x >= lanesMin_.x)
+                    list->AddLine(ImVec2(x, bodyTop), ImVec2(x, hit.max.y - dp(2.0f)), theme::alpha(noteColour, 0.35f), dp(1.0f));
             }
-        };
-        drawPass(0.0);
-        if (loopLength > 0.0)
-            for (auto pass = 1; pass < 64 && clip.loopStartBeats + loopLength * pass < clip.lengthBeats; ++pass)
-                drawPass(loopLength * pass);
     }
     ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.8f);
     ui::clippedText(list, ImVec2(std::max(hit.min.x, lanesMin_.x) + dp(4.0f), hit.min.y + (headerHeight - ImGui::GetFontSize()) * 0.5f),
@@ -1347,6 +1359,7 @@ void ArrangementView::handleLaneInput(const std::vector<ClipHit>& clips, const s
         } else if (const auto* lane = laneAt(lanes, mouse.y)) {
             state_.selectTrack(lane->track);
             contextTrack_ = lane->track;
+            contextSeconds_ = xToTime(mouse.x);
             ImGui::OpenPopup(trackPopupId_);
         }
     }
@@ -1402,6 +1415,7 @@ void ArrangementView::beginDrag(const Drag drag, const std::vector<ClipHit>&)
             origin.start = engine.timeAtBeat(clip->startBeats);
             origin.duration = engine.timeAtBeat(clip->startBeats + clip->lengthBeats) - origin.start;
             origin.lengthBeats = clip->lengthBeats;
+            origin.midi = *clip;
         }
         dragOrigins_.push_back(origin);
     }
@@ -1409,8 +1423,6 @@ void ArrangementView::beginDrag(const Drag drag, const std::vector<ClipHit>&)
         drag_ = Drag::none;
         return;
     }
-    automationLastEdit_ = false;
-    midiClipsLastEdit_ = false;
     if (drag != Drag::box)
         if (const auto tracks = pickedMidiTracks(); !tracks.empty())
             rememberMidiClips(tracks);
@@ -1443,8 +1455,27 @@ void ArrangementView::applyDrag(const std::vector<LaneHit>& lanes)
             lane != nullptr && !lane->track.master && (lane->track.midi == lead.ref.track.midi || !studio_.isBusTrack(lane->track)))
             dragLaneTrack_ = lane->track;
         studio_.markDirty();
-    } else if (drag_ == Drag::trimRight) {
-        const auto end = std::max(lead.start + kMinimumClipSeconds, snap(lead.start + lead.duration + (mouseTime - dragStartTime_)));
+    } else if (drag_ == Drag::trimLeft || drag_ == Drag::trimRight) {
+        applyTrim(snap(lead.start + (drag_ == Drag::trimRight ? lead.duration : 0.0) + (mouseTime - dragStartTime_)));
+    } else if ((drag_ == Drag::fadeIn || drag_ == Drag::fadeOut) && !lead.ref.track.midi) {
+        // A fade as long as dragged (not past the other one).
+        const auto inside = std::clamp(mouseTime - lead.start, 0.0, lead.duration);
+        const auto fadeIn = drag_ == Drag::fadeIn ? std::min(inside, lead.duration - lead.fadeOut) : lead.fadeIn;
+        const auto fadeOut = drag_ == Drag::fadeOut ? std::min(lead.duration - inside, lead.duration - lead.fadeIn) : lead.fadeOut;
+        (void) engine.updateAudioClip(lead.ref.track.audioIndex, lead.ref.clipId, lead.start, lead.offset, lead.duration, fadeIn, fadeOut,
+                                      lead.sourceDuration);
+        studio_.markDirty();
+    }
+}
+
+void ArrangementView::applyTrim(const double seconds)
+{
+    if (dragOrigins_.empty())
+        return;
+    auto& engine = studio_.engine();
+    const auto& lead = dragOrigins_.front();
+    if (drag_ == Drag::trimRight) {
+        const auto end = std::max(lead.start + kMinimumClipSeconds, seconds);
         const auto duration = end - lead.start;
         if (!lead.ref.track.midi) {
             const auto ratio = lead.duration > 0.0 ? lead.sourceDuration / lead.duration : 1.0;
@@ -1457,25 +1488,22 @@ void ArrangementView::applyDrag(const std::vector<LaneHit>& lanes)
                                                     std::min(clip->playStartBeats, beats - 0.25), beats,
                                                     std::min(clip->loopStartBeats, loopEnd - 0.25), loopEnd, clip->looping);
         }
-        studio_.markDirty();
-    } else if ((drag_ == Drag::fadeIn || drag_ == Drag::fadeOut) && !lead.ref.track.midi) {
-        // A fade as long as dragged (not past the other one).
-        const auto inside = std::clamp(mouseTime - lead.start, 0.0, lead.duration);
-        const auto fadeIn = drag_ == Drag::fadeIn ? std::min(inside, lead.duration - lead.fadeOut) : lead.fadeIn;
-        const auto fadeOut = drag_ == Drag::fadeOut ? std::min(lead.duration - inside, lead.duration - lead.fadeIn) : lead.fadeOut;
-        (void) engine.updateAudioClip(lead.ref.track.audioIndex, lead.ref.clipId, lead.start, lead.offset, lead.duration, fadeIn, fadeOut,
-                                      lead.sourceDuration);
-        studio_.markDirty();
-    } else if (drag_ == Drag::trimLeft && !lead.ref.track.midi) {
+    } else if (!lead.ref.track.midi) {
         const auto ratio = lead.duration > 0.0 ? lead.sourceDuration / lead.duration : 1.0;
-        auto start = snap(lead.start + (mouseTime - dragStartTime_));
-        start = std::clamp(start, std::max(0.0, lead.start - lead.offset / ratio), lead.start + lead.duration - kMinimumClipSeconds);
+        const auto start = std::clamp(seconds, std::max(0.0, lead.start - lead.offset / ratio), lead.start + lead.duration - kMinimumClipSeconds);
         const auto delta = start - lead.start;
         const auto duration = lead.duration - delta;
         (void) engine.updateAudioClip(lead.ref.track.audioIndex, lead.ref.clipId, start, lead.offset + delta * ratio, duration,
                                       -1.0, -1.0, duration * ratio);
-        studio_.markDirty();
+    } else {
+        // Always from the clip as it was: notes passed over come back when
+        // the edge does.
+        const auto beats = std::min(engine.beatAtTime(std::max(0.0, seconds)) - lead.midi.startBeats,
+                                    std::max(0.0, lead.midi.lengthBeats - midi_clip_edits::shortestClip));
+        (void) replaceMidiClip(lead.ref.track, midi_clip_edits::withLeftEdgeMoved(
+                                                   lead.midi, beats, engine.timeAtBeat(lead.midi.startBeats + beats) - lead.start));
     }
+    studio_.markDirty();
 }
 
 void ArrangementView::endDrag(const std::vector<LaneHit>&)
@@ -1515,35 +1543,27 @@ void ArrangementView::endDrag(const std::vector<LaneHit>&)
     } else if (landing && landing->midi) {
         // MIDI clips moved to another instrument track: copied, then removed.
         std::vector<ClipRef> moved;
+        alsoRememberMidiClips(*landing);
         for (const auto& origin : dragOrigins_) {
             if (!origin.ref.track.midi)
                 continue;
             const auto* clip = findMidiClip(engine, origin.ref.track.midiId, origin.ref.clipId);
             if (clip == nullptr)
                 continue;
-            alsoRememberMidiClips(*landing);
-            const auto copy = *clip;
-            const auto id = engine.addMidiClip(landing->midiId, copy.name, copy.startBeats, copy.lengthBeats,
-                                               copy.looping, copy.colour);
-            if (id == 0)
+            const auto added = addMidiClips(*landing, { *clip });
+            if (added.empty())
                 continue;
-            (void) engine.setMidiClipTimelineBounds(landing->midiId, id, copy.lengthBeats, copy.playStartBeats,
-                                                    copy.playEndBeats, copy.loopStartBeats, copy.loopEndBeats,
-                                                    copy.looping);
-            for (const auto& note : copy.notes)
-                (void) engine.copyMidiNote(landing->midiId, id, note, note.startBeats);
-            for (const auto& point : copy.automation)
-                if (const auto pointId = engine.addMidiClipAutomationPoint(landing->midiId, id, point.timeSeconds, point.valueDb))
-                    (void) engine.setMidiClipAutomationPointCurve(landing->midiId, id, pointId, point.curve, point.curveAmount);
             (void) engine.removeMidiClip(origin.ref.track.midiId, origin.ref.clipId);
-            moved.push_back({ *landing, id });
+            if (state_.editedClip && *state_.editedClip == origin.ref)
+                state_.editedClip = ClipRef { *landing, added.front() };
+            moved.push_back({ *landing, added.front() });
         }
         if (!moved.empty())
             state_.selectedClips = moved;
     }
     if (drag_ != Drag::box && drag_ != Drag::none) {
         (void) engine.endArrangementEditBatch();
-        forgetUnchangedMidiClips();
+        keepMidiClipsStep();
     }
     drag_ = Drag::none;
     dragOrigins_.clear();
@@ -1564,63 +1584,151 @@ void ArrangementView::handleKeys()
         splitSelectionAtPlayhead();
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_A, false))
         selectAll();
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_C, false))
+        (void) copySelection();
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_X, false))
+        cutSelection();
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_V, false))
+        paste();
 }
 
 // ---- Commands ----------------------------------------------------------------------------------
 
-void ArrangementView::deleteSelection()
+void ArrangementView::report(const cydaw::base::Text& message, const bool error)
+{
+    state_.status = message;
+    state_.statusIsError = error;
+    state_.statusTime = ImGui::GetTime();
+}
+
+void ArrangementView::removeClips(const std::vector<ClipRef>& clips)
 {
     auto& engine = studio_.engine();
-    if (state_.selectedClips.empty())
-        return;
-    if (const auto tracks = pickedMidiTracks(); !tracks.empty())
-        rememberMidiClips(tracks);
+    std::vector<TrackRef> midiTracks;
+    for (const auto& ref : clips)
+        if (ref.track.midi && std::find(midiTracks.begin(), midiTracks.end(), ref.track) == midiTracks.end())
+            midiTracks.push_back(ref.track);
+    if (!midiTracks.empty())
+        rememberMidiClips(midiTracks);
     engine.beginArrangementEditBatch();
-    for (const auto& ref : state_.selectedClips) {
+    for (const auto& ref : clips) {
         if (!ref.track.midi)
             (void) engine.removeAudioClip(ref.track.audioIndex, ref.clipId);
         else
             (void) engine.removeMidiClip(ref.track.midiId, ref.clipId);
-        if (state_.editedClip && *state_.editedClip == ref)
-            state_.editedClip.reset();
     }
     (void) engine.endArrangementEditBatch();
-    state_.selectedClips.clear();
+    keepMidiClipsStep();
+    forgetMissingClips();
     studio_.markDirty();
+}
+
+void ArrangementView::colourSelection(const std::uint32_t colour)
+{
+    auto& engine = studio_.engine();
+    std::vector<TrackRef> midiTracks;
+    for (const auto& ref : state_.selectedClips)
+        if (ref.track.midi && std::find(midiTracks.begin(), midiTracks.end(), ref.track) == midiTracks.end())
+            midiTracks.push_back(ref.track);
+    if (!midiTracks.empty())
+        rememberMidiClips(midiTracks);
+    engine.beginArrangementEditBatch();
+    for (const auto& ref : state_.selectedClips)
+        if (ref.track.midi)
+            (void) engine.setMidiClipPresentation(ref.track.midiId, ref.clipId, {}, colour);
+        else
+            (void) engine.setAudioClipPresentation(ref.track.audioIndex, ref.clipId, {}, colour);
+    (void) engine.endArrangementEditBatch();
+    keepMidiClipsStep();
+    studio_.markDirty();
+}
+
+void ArrangementView::deleteSelection()
+{
+    if (state_.selectedClips.empty())
+        return;
+    const auto clips = std::exchange(state_.selectedClips, {});
+    removeClips(clips);
+}
+
+std::vector<std::uint64_t> ArrangementView::addMidiClips(const TrackRef& track, std::vector<MidiClip> added)
+{
+    auto clips = std::move(midiClipsOf({ track }).tracks.front().second);
+    const auto before = clips.size();
+    for (auto& clip : added)
+        clips.push_back(midi_clip_edits::copyOf(std::move(clip)));
+    std::vector<std::uint64_t> ids;
+    if (!studio_.engine().setArrangementMidiClips(track.midiId, std::move(clips), &ids) || ids.size() < before)
+        return {};
+    return { ids.begin() + static_cast<std::ptrdiff_t>(before), ids.end() };
+}
+
+bool ArrangementView::replaceMidiClip(const TrackRef& track, MidiClip clip)
+{
+    auto clips = std::move(midiClipsOf({ track }).tracks.front().second);
+    const auto found = std::find_if(clips.begin(), clips.end(), [&clip](const auto& kept) { return kept.id == clip.id; });
+    if (found == clips.end())
+        return false;
+    *found = std::move(clip);
+    return studio_.engine().setArrangementMidiClips(track.midiId, std::move(clips));
 }
 
 void ArrangementView::duplicateSelection()
 {
     auto& engine = studio_.engine();
-    std::vector<ClipRef> copies;
-    if (const auto tracks = pickedMidiTracks(); !tracks.empty())
-        rememberMidiClips(tracks);
-    engine.beginArrangementEditBatch();
+    // The whole selection again right after itself: clips picked together
+    // keep the times between them.
+    struct Picked {
+        ClipRef ref;
+        double startBeats {};
+        MidiClip midi;
+    };
+    std::vector<Picked> picked;
+    auto first = std::numeric_limits<double>::max();
+    auto last = 0.0;
     for (const auto& ref : state_.selectedClips) {
+        Picked entry { ref, 0.0, {} };
+        auto endBeats = 0.0;
         if (!ref.track.midi) {
             const auto* clip = findAudioClip(engine, ref.track.audioIndex, ref.clipId);
             if (clip == nullptr)
                 continue;
-            const auto id = engine.duplicateAudioClip(ref.track.audioIndex, ref.clipId, clip->startSeconds + clip->durationSeconds);
-            if (id != 0)
-                copies.push_back({ ref.track, id });
-        } else if (const auto* clip = findMidiClip(engine, ref.track.midiId, ref.clipId)) {
-            const auto copy = *clip;
-            const auto id = engine.addMidiClip(ref.track.midiId, copy.name, copy.startBeats + copy.lengthBeats,
-                                               copy.lengthBeats, copy.looping, copy.colour);
-            if (id == 0)
+            entry.startBeats = engine.beatAtTime(clip->startSeconds);
+            endBeats = engine.beatAtTime(clip->startSeconds + clip->durationSeconds);
+        } else {
+            const auto* clip = findMidiClip(engine, ref.track.midiId, ref.clipId);
+            if (clip == nullptr || clip->launcherScene >= 0)
                 continue;
-            (void) engine.setMidiClipTimelineBounds(ref.track.midiId, id, copy.lengthBeats, copy.playStartBeats,
-                                                    copy.playEndBeats, copy.loopStartBeats, copy.loopEndBeats, copy.looping);
-            for (const auto& note : copy.notes)
-                (void) engine.copyMidiNote(ref.track.midiId, id, note, note.startBeats);
-            for (const auto& point : copy.automation)
-                if (const auto pointId = engine.addMidiClipAutomationPoint(ref.track.midiId, id, point.timeSeconds, point.valueDb))
-                    (void) engine.setMidiClipAutomationPointCurve(ref.track.midiId, id, pointId, point.curve, point.curveAmount);
-            copies.push_back({ ref.track, id });
+            entry.midi = *clip;
+            entry.startBeats = clip->startBeats;
+            endBeats = clip->startBeats + clip->lengthBeats;
+        }
+        first = std::min(first, entry.startBeats);
+        last = std::max(last, endBeats);
+        picked.push_back(std::move(entry));
+    }
+    if (picked.empty())
+        return;
+    const auto span = last - first;
+    if (const auto tracks = pickedMidiTracks(); !tracks.empty())
+        rememberMidiClips(tracks);
+    std::vector<ClipRef> copies;
+    engine.beginArrangementEditBatch();
+    for (auto& entry : picked) {
+        if (!entry.ref.track.midi) {
+            if (const auto id = engine.duplicateAudioClip(entry.ref.track.audioIndex, entry.ref.clipId, engine.timeAtBeat(entry.startBeats + span)))
+                copies.push_back({ entry.ref.track, id });
+        } else {
+            entry.midi.startBeats += span;
+            for (const auto id : addMidiClips(entry.ref.track, { std::move(entry.midi) }))
+                copies.push_back({ entry.ref.track, id });
         }
     }
     (void) engine.endArrangementEditBatch();
+    keepMidiClipsStep();
+    if (copies.size() < picked.size())
+        report(ui::Ls("Des clips n'ont pas pu être dupliqués (64 clips audio au plus par piste)",
+                      "Some clips could not be duplicated (64 audio clips at most on a track)"), true);
     if (!copies.empty())
         state_.selectedClips = copies;
     studio_.markDirty();
@@ -1628,14 +1736,301 @@ void ArrangementView::duplicateSelection()
 
 void ArrangementView::splitSelectionAtPlayhead()
 {
+    splitSelectionAt(studio_.engine().position());
+}
+
+void ArrangementView::splitSelectionAt(const double seconds)
+{
     auto& engine = studio_.engine();
-    const auto at = engine.position();
+    if (state_.selectedClips.empty())
+        return;
+    if (const auto tracks = pickedMidiTracks(); !tracks.empty())
+        rememberMidiClips(tracks);
+    auto cut = false;
+    std::vector<ClipRef> after;
     engine.beginArrangementEditBatch();
-    for (const auto& ref : state_.selectedClips)
-        if (!ref.track.midi)
-            (void) engine.splitAudioClip(ref.track.audioIndex, ref.clipId, at);
+    for (const auto& ref : state_.selectedClips) {
+        after.push_back(ref);
+        if (!ref.track.midi) {
+            if (const auto right = engine.splitAudioClip(ref.track.audioIndex, ref.clipId, seconds)) {
+                after.push_back({ ref.track, right });
+                cut = true;
+            }
+        } else if (const auto* clip = findMidiClip(engine, ref.track.midiId, ref.clipId)) {
+            auto halves = midi_clip_edits::split(*clip, engine.beatAtTime(seconds) - clip->startBeats, seconds - engine.timeAtBeat(clip->startBeats));
+            if (!halves || !replaceMidiClip(ref.track, std::move(halves->first)))
+                continue;
+            for (const auto id : addMidiClips(ref.track, { std::move(halves->second) }))
+                after.push_back({ ref.track, id });
+            cut = true;
+        }
+    }
     (void) engine.endArrangementEditBatch();
+    keepMidiClipsStep();
+    if (!cut) {
+        report(ui::Ls("La tête de lecture n'est dans aucun des clips choisis", "The playhead is in none of the picked clips"), false);
+        return;
+    }
+    // Both halves stay picked.
+    state_.selectedClips = after;
     studio_.markDirty();
+}
+
+// ---- Cut, copy, paste ----------------------------------------------------------------------------
+
+bool ArrangementView::copySelection()
+{
+    const auto& engine = studio_.engine();
+    const auto shown = studio_.shownTracks();
+    const auto row = [&](const TrackRef& track) {
+        const auto owner = studio_.shownTrackOf(track);
+        const auto found = std::find(shown.begin(), shown.end(), owner);
+        return found != shown.end() ? static_cast<int>(found - shown.begin()) : 0;
+    };
+    std::vector<CopiedClip> copied;
+    auto firstRow = std::numeric_limits<int>::max();
+    auto first = std::numeric_limits<double>::max();
+    for (const auto& ref : state_.selectedClips) {
+        CopiedClip entry;
+        entry.midi = ref.track.midi;
+        entry.trackOffset = row(ref.track);
+        if (!ref.track.midi) {
+            const auto* clip = findAudioClip(engine, ref.track.audioIndex, ref.clipId);
+            if (clip == nullptr)
+                continue;
+            entry.audioClip = *clip;
+            // A clip of its track's own file names it: it plays it anywhere.
+            if (entry.audioClip.sourceFile == cydaw::base::File {} && !entry.audioClip.usesEventTimeline)
+                entry.audioClip.sourceFile = engine.trackInfo(ref.track.audioIndex).file;
+            entry.offsetSeconds = clip->startSeconds;
+            entry.offsetBeats = engine.beatAtTime(clip->startSeconds);
+        } else {
+            const auto* clip = findMidiClip(engine, ref.track.midiId, ref.clipId);
+            if (clip == nullptr || clip->launcherScene >= 0)
+                continue;
+            entry.midiClip = midi_clip_edits::copyOf(*clip);
+            entry.offsetSeconds = engine.timeAtBeat(clip->startBeats);
+            entry.offsetBeats = clip->startBeats;
+        }
+        firstRow = std::min(firstRow, entry.trackOffset);
+        first = std::min(first, entry.offsetSeconds);
+        copied.push_back(std::move(entry));
+    }
+    if (copied.empty())
+        return false;
+    const auto firstBeat = engine.beatAtTime(first);
+    for (auto& entry : copied) {
+        entry.trackOffset -= firstRow;
+        entry.offsetSeconds -= first;
+        entry.offsetBeats -= firstBeat;
+    }
+    clipboard_ = std::move(copied);
+    report(clipboard_.size() == 1 ? ui::Ls("Clip copié", "Clip copied")
+                                  : cydaw::base::Text(static_cast<int>(clipboard_.size())) + ui::Ls(" clips copiés", " clips copied"), false);
+    return true;
+}
+
+void ArrangementView::cutSelection()
+{
+    if (copySelection())
+        deleteSelection();
+}
+
+void ArrangementView::paste(const std::optional<double> at)
+{
+    if (clipboard_.empty())
+        return;
+    auto& engine = studio_.engine();
+    const auto selected = state_.selectedTrack ? studio_.shownTrackOf(*state_.selectedTrack) : TrackRef {};
+    const auto shown = studio_.shownTracks();
+    const auto top = std::find(shown.begin(), shown.end(), selected);
+    if (!state_.selectedTrack || state_.selectedTrack->master || top == shown.end()) {
+        report(ui::Ls("Choisissez la piste où coller", "Pick the track to paste on"), true);
+        return;
+    }
+    const auto start = std::max(0.0, at ? *at : snap(engine.position()));
+    const auto startBeat = engine.beatAtTime(start);
+    // Each clip's track: as far under the selected one as it was under the
+    // topmost copied. One that is not there is made, of the clip's kind.
+    auto rows = std::vector<std::optional<TrackRef>>(top, shown.end());
+    const auto partFor = [&](const CopiedClip& entry) -> std::optional<TrackRef> {
+        const auto row = static_cast<std::size_t>(entry.trackOffset);
+        if (rows.size() <= row)
+            rows.resize(row + 1);
+        if (!rows[row])
+            rows[row] = entry.midi ? studio_.addMidiTrack({}, "opale-instrument") : studio_.addAudioTrack();
+        if (!rows[row])
+            return std::nullopt;
+        // A bus holds automation alone.
+        if (studio_.isBusTrack(*rows[row]))
+            return !entry.midi && entry.audioClip.usesEventTimeline && entry.audioClip.events.empty() ? rows[row] : std::nullopt;
+        return studio_.makePartFor(*rows[row], entry.midi);
+    };
+    std::vector<std::pair<TrackRef, std::vector<AudioClip>>> audio;
+    std::vector<std::pair<TrackRef, std::vector<MidiClip>>> midi;
+    const auto listFor = [](auto& lists, const TrackRef& track) -> auto& {
+        const auto found = std::find_if(lists.begin(), lists.end(), [&track](const auto& entry) { return entry.first == track; });
+        return found != lists.end() ? found->second : lists.emplace_back(track, typename std::decay_t<decltype(lists)>::value_type::second_type {}).second;
+    };
+    for (const auto& entry : clipboard_) {
+        const auto part = partFor(entry);
+        if (!part)
+            continue;
+        if (entry.midi) {
+            auto clip = entry.midiClip;
+            clip.startBeats = startBeat + entry.offsetBeats;
+            listFor(midi, *part).push_back(std::move(clip));
+        } else {
+            auto clip = entry.audioClip;
+            clip.startSeconds = start + entry.offsetSeconds;
+            listFor(audio, *part).push_back(std::move(clip));
+        }
+    }
+    std::vector<ClipRef> pasted;
+    if (!midi.empty()) {
+        std::vector<TrackRef> tracks;
+        for (const auto& [track, clips] : midi)
+            tracks.push_back(track);
+        rememberMidiClips(tracks);
+    }
+    engine.beginArrangementEditBatch();
+    for (const auto& [track, clips] : audio) {
+        auto first = std::numeric_limits<double>::max();
+        for (const auto& clip : clips)
+            first = std::min(first, clip.startSeconds);
+        for (const auto id : engine.insertAudioClips(track.audioIndex, clips, first))
+            pasted.push_back({ track, id });
+    }
+    for (auto& [track, clips] : midi)
+        for (const auto id : addMidiClips(track, std::move(clips)))
+            pasted.push_back({ track, id });
+    (void) engine.endArrangementEditBatch();
+    keepMidiClipsStep();
+    if (pasted.size() < clipboard_.size())
+        report(ui::Ls("Des clips n'ont pas pu être collés (un bus ne prend que de l'automation, une piste 64 clips audio au plus)",
+                      "Some clips could not be pasted (a bus takes automation only, a track 64 audio clips at most)"), true);
+    if (pasted.empty())
+        return;
+    state_.selectedClips = pasted;
+    studio_.markDirty();
+}
+
+void ArrangementView::clipboardMenu(const bool onClip)
+{
+    if (onClip) {
+        if (ImGui::MenuItem(L("Couper", "Cut"), "Ctrl+X"))
+            cutSelection();
+        if (ImGui::MenuItem(L("Copier", "Copy"), "Ctrl+C"))
+            (void) copySelection();
+    } else if (ImGui::MenuItem(L("Coller ici", "Paste here"), nullptr, false, canPaste())) {
+        paste(snap(contextSeconds_));
+    }
+    if (ImGui::MenuItem(L("Coller à la tête de lecture", "Paste at the playhead"), "Ctrl+V", false, canPaste()))
+        paste();
+}
+
+cydaw::base::Value ArrangementView::command(const cydaw::base::Value& request)
+{
+    const auto action = request.getProperty("action", "status").toString().trim().toLowerCase();
+    // A track by its index among the tracks shown, or its name.
+    const auto trackNamed = [this](const cydaw::base::Value& value) -> std::optional<TrackRef> {
+        const auto shown = studio_.shownTracks();
+        if (value.isString()) {
+            for (const auto& track : shown)
+                if (studio_.trackName(track) == value.toString())
+                    return track;
+            return std::nullopt;
+        }
+        const auto index = static_cast<int>(value);
+        return index >= 0 && index < static_cast<int>(shown.size()) ? std::optional(shown[static_cast<std::size_t>(index)]) : std::nullopt;
+    };
+    auto& engine = studio_.engine();
+    if (const auto* clips = request.getProperty("clips", {}).getArray()) {
+        std::vector<ClipRef> picked;
+        for (const auto& entry : *clips) {
+            const auto id = static_cast<std::uint64_t>(entry.getProperty("clip", {}).toString().getLargeIntValue());
+            const auto track = trackNamed(entry.getProperty("track", 0));
+            if (!track)
+                return cydaw::base::Text("unknown track");
+            auto found = false;
+            for (const auto& part : { std::optional(*track), studio_.companionOf(*track) })
+                if (part && (part->midi ? findMidiClip(engine, part->midiId, id) != nullptr : findAudioClip(engine, part->audioIndex, id) != nullptr)
+                    && (!entry.hasProperty("midi") || static_cast<bool>(entry.getProperty("midi", false)) == part->midi)) {
+                    picked.push_back({ *part, id });
+                    found = true;
+                    break;
+                }
+            if (!found)
+                return "no clip " + cydaw::base::Text(static_cast<std::int64_t>(id)) + " on that track";
+        }
+        state_.selectedClips = std::move(picked);
+    }
+    if (request.hasProperty("track")) {
+        const auto track = trackNamed(request.getProperty("track", {}));
+        if (!track)
+            return cydaw::base::Text("unknown track");
+        state_.selectTrack(*track);
+    }
+    const auto at = request.hasProperty("at") ? std::optional(static_cast<double>(request.getProperty("at", 0.0))) : std::nullopt;
+    if (at && (!std::isfinite(*at) || *at < 0.0))
+        return cydaw::base::Text("at: seconds from the start");
+    if (action == "copy")
+        (void) copySelection();
+    else if (action == "cut")
+        cutSelection();
+    else if (action == "paste")
+        paste(at);
+    else if (action == "duplicate")
+        duplicateSelection();
+    else if (action == "split")
+        splitSelectionAt(at.value_or(engine.position()));
+    else if (action == "delete")
+        deleteSelection();
+    else if (action == "colour")
+        colourSelection(theme::toArgb(theme::trackColour(static_cast<int>(request.getProperty("index", 0)))));
+    else if (action == "trim") {
+        // An edge of the clips picked put at a time, as its drag does.
+        if (!at || state_.selectedClips.empty())
+            return cydaw::base::Text("trim: clips and at (seconds)");
+        const auto left = request.getProperty("edge", "left").toString() == "left";
+        const auto refs = state_.selectedClips;
+        for (const auto& ref : refs) {
+            state_.selectedClips = { ref };
+            beginDrag(left ? Drag::trimLeft : Drag::trimRight, {});
+            if (drag_ == Drag::none)
+                continue;
+            applyTrim(*at);
+            endDrag({});
+        }
+        state_.selectedClips = refs;
+    } else if (action != "select" && action != "status")
+        return "unknown action " + action;
+    cydaw::base::Array<cydaw::base::Value> selected;
+    const auto shown = studio_.shownTracks();
+    for (const auto& ref : state_.selectedClips) {
+        const auto owner = std::find(shown.begin(), shown.end(), studio_.shownTrackOf(ref.track));
+        auto* entry = new cydaw::base::Object();
+        entry->setProperty("track", owner != shown.end() ? static_cast<int>(owner - shown.begin()) : -1);
+        entry->setProperty("midi", ref.track.midi);
+        entry->setProperty("clip", cydaw::base::Text(static_cast<std::int64_t>(ref.clipId)));
+        if (!ref.track.midi) {
+            if (const auto* clip = findAudioClip(engine, ref.track.audioIndex, ref.clipId)) {
+                entry->setProperty("start", clip->startSeconds);
+                entry->setProperty("duration", clip->durationSeconds);
+                entry->setProperty("colour", static_cast<std::int64_t>(clip->colour));
+            }
+        } else if (const auto* clip = findMidiClip(engine, ref.track.midiId, ref.clipId)) {
+            entry->setProperty("start", engine.timeAtBeat(clip->startBeats));
+            entry->setProperty("duration", engine.timeAtBeat(clip->startBeats + clip->lengthBeats) - engine.timeAtBeat(clip->startBeats));
+            entry->setProperty("notes", static_cast<int>(clip->notes.size()));
+            entry->setProperty("colour", static_cast<std::int64_t>(clip->colour));
+        }
+        selected.add(cydaw::base::Value(entry));
+    }
+    auto* result = new cydaw::base::Object();
+    result->setProperty("selected", selected);
+    result->setProperty("clipboard", static_cast<int>(clipboard_.size()));
+    return cydaw::base::Value(result);
 }
 
 void ArrangementView::selectAll()
@@ -1667,6 +2062,7 @@ void ArrangementView::createMidiClipAt(const TrackRef& track, const double secon
     rememberMidiClips({ *part });
     const auto id = engine.addMidiClip(part->midiId, {}, std::max(0.0, startBeats), measure.end - measure.start, false,
                                        studio_.trackColour(track));
+    keepMidiClipsStep();
     if (id == 0)
         return;
     const ClipRef ref { *part, id };
@@ -1684,8 +2080,8 @@ void ArrangementView::createAutomationClipAt(const TrackRef& track, const double
     for (int bar = 1; bar < 4; ++bar)
         end = engine.tempoMap().measureAt(end).end;
     // No sound: a container of lanes alone.
-    const auto id = engine.addAudioClip(track.audioIndex, start, 0.0, engine.timeAtBeat(end) - start, ui::Ls("Automation", "Automation"), studio_.trackColour(track),
-                                        {}, 0.0, 0.0);
+    const auto id = engine.addEmptyAudioClip(track.audioIndex, start, engine.timeAtBeat(end) - start, ui::Ls("Automation", "Automation"),
+                                             studio_.trackColour(track));
     if (id == 0)
         return;
     const ClipRef ref { track, id };
@@ -1703,9 +2099,8 @@ void ArrangementView::createAudioClipAt(const TrackRef& track, const double seco
     const auto measure = engine.tempoMap().measureAt(engine.beatAtTime(snap(seconds, true)));
     const auto start = engine.timeAtBeat(measure.start);
     const auto bar = engine.timeAtBeat(measure.end) - start;
-    // No sound yet: a bar to record or paste into.
-    const auto id = engine.addAudioClip(part->audioIndex, start, 0.0, bar, ui::Ls("Clip audio", "Audio clip"), studio_.trackColour(track),
-                                        {}, 0.0, 0.0);
+    // No sound yet, whatever the track plays: a bar to record or paste into.
+    const auto id = engine.addEmptyAudioClip(part->audioIndex, start, bar, ui::Ls("Clip audio", "Audio clip"), studio_.trackColour(track));
     if (id == 0)
         return;
     const ClipRef ref { *part, id };
@@ -1830,6 +2225,7 @@ void ArrangementView::grooveMenu(const ClipRef& ref)
                 applied |= engine.updateMidiNote(ref.track.midiId, ref.clipId, note.id, note.noteNumber, at,
                                                  std::min(note.durationBeats, length - at), note.velocity);
             }
+            keepMidiClipsStep();
         } else if (compatibleAudio) {
             std::vector<app::AudioTrackController::StretchMarker> markers;
             const auto origin = audio->startSeconds + (event ? event->startSeconds : 0.0);
@@ -1863,27 +2259,26 @@ void ArrangementView::clipContextMenu()
         return;
     auto& engine = studio_.engine();
     if (contextClip_) {
-        if (contextClip_->track.midi && ImGui::MenuItem(L("Ouvrir dans l'éditeur", "Open in the editor"), "Double-clic"))
+        if (contextClip_->track.midi && ImGui::MenuItem(L("Ouvrir dans l'éditeur", "Open in the editor"), L("Double-clic", "Double click")))
             openInEditor(*contextClip_);
         if (ImGui::MenuItem(contextClip_->track.midi ? L("Appliquer un traitement MIDI…", "Apply a MIDI processing…")
                                                      : L("Appliquer un traitement…", "Apply a processing…")))
             state_.processingRequest = *contextClip_;
         grooveMenu(*contextClip_);
         if (!contextClip_->track.midi)
-            if (const auto* clip = findAudioClip(engine, contextClip_->track.audioIndex, contextClip_->clipId)) {
+            if (const auto* found = findAudioClip(engine, contextClip_->track.audioIndex, contextClip_->clipId)) {
+                // A copy: what an item does may move the engine's clips.
+                const auto kept = *found;
+                const auto* clip = &kept;
                 const auto index = contextClip_->track.audioIndex;
                 const auto id = clip->id;
-                const auto reportStatus = [this](const cydaw::base::Text& message) {
-                    state_.status = message;
-                    state_.statusIsError = true;
-                    state_.statusTime = ImGui::GetTime();
-                };
+                const auto reportStatus = [this](const cydaw::base::Text& message) { report(message, true); };
                 const auto open = [this](const ClipRef& ref, const int face) {
                     state_.editedClip = ref;
                     state_.audioEditorFace = face;
                     state_.bringToFront = Panel::editor;
                 };
-                if (ImGui::MenuItem(L("Éditer le son", "Edit the sound"), "Double-clic"))
+                if (ImGui::MenuItem(L("Éditer le son", "Edit the sound"), L("Double-clic", "Double click")))
                     open(*contextClip_, 0);
                 if (ImGui::MenuItem(L("Prises et comping", "Takes and comping")))
                     open(*contextClip_, 1);
@@ -1917,7 +2312,10 @@ void ArrangementView::clipContextMenu()
                 }
                 if (clip->sourceTempoBpm > 0.0 && ImGui::MenuItem(L("Caler sur le tempo du projet", "Fit to the project's tempo"))) {
                     const auto source = clip->sourceDurationSeconds > 0.0 ? clip->sourceDurationSeconds : clip->durationSeconds;
-                    if (engine.stretchAudioClip(index, id, source * clip->sourceTempoBpm / std::max(1.0, engine.tempo())))
+                    // The tempo where the clip is: a song may have several.
+                    const auto beat = engine.beatAtTime(clip->startSeconds);
+                    const auto tempo = 60.0 / std::max(1.0e-3, engine.timeAtBeat(beat + 1.0) - engine.timeAtBeat(beat));
+                    if (engine.stretchAudioClip(index, id, source * clip->sourceTempoBpm / std::max(1.0, tempo)))
                         studio_.markDirty();
                 }
                 if (ImGui::MenuItem(L("Normaliser", "Normalize"))) {
@@ -1926,7 +2324,7 @@ void ArrangementView::clipContextMenu()
                     request.levelDb = -1.0f;
                     if (const auto done = studio_.editAudioClip(contextClip_->track, id, request, clip->sourceOffsetSeconds,
                                                                 clip->sourceDurationSeconds > 0.0 ? clip->sourceDurationSeconds : clip->durationSeconds,
-                                                                cydaw::base::Text::fromUTF8("Normaliser"));
+                                                                ui::Ls("Normaliser", "Normalize"));
                         done.failed())
                         reportStatus(done.getErrorMessage());
                 }
@@ -1934,18 +2332,17 @@ void ArrangementView::clipContextMenu()
                     if(const auto done=studio_.reverseAudioClip(contextClip_->track,id);done.failed())reportStatus(done.getErrorMessage());
                 ImGui::Separator();
             }
+        clipboardMenu(true);
         if (ImGui::MenuItem(L("Dupliquer", "Duplicate"), "Ctrl+D"))
             duplicateSelection();
-        if (!contextClip_->track.midi && ImGui::MenuItem(L("Scinder à la tête de lecture", "Split at the playhead"), "S"))
+        if (ImGui::MenuItem(L("Scinder à la tête de lecture", "Split at the playhead"), "S"))
             splitSelectionAtPlayhead();
         if (ImGui::BeginMenu(L("Couleur", "Colour"))) {
             for (auto index = 0; index < 12; ++index) {
                 ImGui::PushID(index);
                 const auto colour = theme::trackColour(index);
                 if (ui::colourChip("##c", colour, ImVec2(dp(18.0f), dp(18.0f)))) {
-                    for (const auto& ref : state_.selectedClips)
-                        if (ref.track.midi)
-                            (void) engine.setMidiClipPresentation(ref.track.midiId, ref.clipId, {}, theme::toArgb(colour));
+                    colourSelection(theme::toArgb(colour));
                     ImGui::CloseCurrentPopup();
                 }
                 ImGui::PopID();
@@ -1955,7 +2352,7 @@ void ArrangementView::clipContextMenu()
             ImGui::EndMenu();
         }
         ImGui::Separator();
-        if (ImGui::MenuItem(L("Supprimer", "Delete"), "Suppr"))
+        if (ImGui::MenuItem(L("Supprimer", "Delete"), L("Suppr", "Del")))
             deleteSelection();
     }
     ImGui::EndPopup();
@@ -2232,8 +2629,7 @@ void ArrangementView::rememberAutomation(const TrackRef& track, const cydaw::bas
     if (automationUndo_.size() > 64)
         automationUndo_.erase(automationUndo_.begin());
     automationRedo_.clear();
-    automationLastEdit_ = true;
-    midiClipsLastEdit_ = false;
+    ++automationSteps_;
 }
 
 std::vector<TrackRef> ArrangementView::pickedMidiTracks() const
@@ -2262,84 +2658,71 @@ ArrangementView::MidiClipsEdit ArrangementView::midiClipsOf(const std::vector<Tr
 
 void ArrangementView::restoreMidiClips(const MidiClipsEdit& edit)
 {
-    auto& engine = studio_.engine();
-    for (const auto& [track, clips] : edit.tracks) {
-        if (!studio_.isValid(track))
-            continue;
-        std::vector<std::uint64_t> now;
-        if (const auto* all = engine.midiClipsView(track.midiId))
-            for (const auto& clip : *all)
-                if (clip.launcherScene < 0)
-                    now.push_back(clip.id);
-        for (const auto id : now)
-            (void) engine.removeMidiClip(track.midiId, id);
-        for (const auto& clip : clips) {
-            const auto id = engine.addMidiClip(track.midiId, clip.name, clip.startBeats, clip.lengthBeats, clip.looping,
-                                               clip.colour);
-            if (id == 0)
-                continue;
-            (void) engine.setMidiClipTimelineBounds(track.midiId, id, clip.lengthBeats, clip.playStartBeats, clip.playEndBeats,
-                                                    clip.loopStartBeats, clip.loopEndBeats, clip.looping);
-            for (const auto& note : clip.notes)
-                (void) engine.copyMidiNote(track.midiId, id, note, note.startBeats);
-            for (const auto& point : clip.automation)
-                if (const auto pointId = engine.addMidiClipAutomationPoint(track.midiId, id, point.timeSeconds, point.valueDb))
-                    (void) engine.setMidiClipAutomationPointCurve(track.midiId, id, pointId, point.curve, point.curveAmount);
-        }
-    }
-    // The clips came back under new numbers: none picked, none open.
-    state_.selectedClips.clear();
-    if (state_.editedClip && state_.editedClip->track.midi)
-        state_.editedClip.reset();
+    // Whole, under the numbers they had: a clip still there stays open in
+    // the editor, its notes' history with it.
+    for (const auto& [track, clips] : edit.tracks)
+        if (studio_.isValid(track))
+            (void) studio_.engine().setArrangementMidiClips(track.midiId, clips);
+    forgetMissingClips();
     studio_.markDirty();
+}
+
+void ArrangementView::forgetMissingClips()
+{
+    const auto& engine = studio_.engine();
+    const auto missing = [&engine](const ClipRef& ref) {
+        if (ref.launcherAudio())
+            return false;
+        return ref.track.midi ? findMidiClip(engine, ref.track.midiId, ref.clipId) == nullptr
+                              : findAudioClip(engine, ref.track.audioIndex, ref.clipId) == nullptr;
+    };
+    std::erase_if(state_.selectedClips, missing);
+    if (state_.editedClip && missing(*state_.editedClip))
+        state_.editedClip.reset();
 }
 
 void ArrangementView::rememberMidiClips(const std::vector<TrackRef>& tracks)
 {
     dropStaleRefs();
-    midiClipsUndo_.push_back(midiClipsOf(tracks));
-    if (midiClipsUndo_.size() > 64)
-        midiClipsUndo_.erase(midiClipsUndo_.begin());
-    midiClipsRedo_.clear();
-    midiClipsLastEdit_ = true;
-    automationLastEdit_ = false;
+    midiClipsBefore_ = midiClipsOf(tracks);
 }
 
 void ArrangementView::alsoRememberMidiClips(const TrackRef& track)
 {
-    if (midiClipsUndo_.empty())
-        return;
-    auto& tracks = midiClipsUndo_.back().tracks;
+    if (!midiClipsBefore_)
+        midiClipsBefore_.emplace();
+    auto& tracks = midiClipsBefore_->tracks;
     if (std::none_of(tracks.begin(), tracks.end(), [&track](const auto& kept) { return kept.first == track; }))
         tracks.push_back(std::move(midiClipsOf({ track }).tracks.front()));
 }
 
-void ArrangementView::forgetUnchangedMidiClips()
+void ArrangementView::keepMidiClipsStep()
 {
-    if (!midiClipsLastEdit_ || midiClipsUndo_.empty())
+    auto before = std::exchange(midiClipsBefore_, std::nullopt);
+    if (!before)
         return;
-    const auto& kept = midiClipsUndo_.back();
     std::vector<TrackRef> tracks;
-    for (const auto& entry : kept.tracks)
+    for (const auto& entry : before->tracks)
         tracks.push_back(entry.first);
     const auto now = midiClipsOf(tracks);
-    const auto same = [](const MidiClip& a, const MidiClip& b) {
-        return a.id == b.id && a.startBeats == b.startBeats && a.lengthBeats == b.lengthBeats && a.notes.size() == b.notes.size();
-    };
-    for (std::size_t index = 0; index < kept.tracks.size(); ++index) {
-        const auto& before = kept.tracks[index].second;
-        const auto& after = now.tracks[index].second;
-        if (before.size() != after.size() || !std::equal(before.begin(), before.end(), after.begin(), same))
-            return;
-    }
-    midiClipsUndo_.pop_back();
-    midiClipsLastEdit_ = false;
+    const auto changed = !std::equal(before->tracks.begin(), before->tracks.end(), now.tracks.begin(), now.tracks.end(),
+                                     [](const auto& a, const auto& b) {
+                                         return std::equal(a.second.begin(), a.second.end(), b.second.begin(), b.second.end(),
+                                                           midi_clip_edits::same);
+                                     });
+    if (!changed)
+        return;
+    midiClipsUndo_.push_back(std::move(*before));
+    if (midiClipsUndo_.size() > 64)
+        midiClipsUndo_.erase(midiClipsUndo_.begin());
+    midiClipsRedo_.clear();
+    ++midiClipSteps_;
 }
 
 bool ArrangementView::undoMidiClips()
 {
     dropStaleRefs();
-    if (!midiClipsLastEdit_ || midiClipsUndo_.empty())
+    if (midiClipsUndo_.empty())
         return false;
     auto edit = std::move(midiClipsUndo_.back());
     midiClipsUndo_.pop_back();
@@ -2348,8 +2731,6 @@ bool ArrangementView::undoMidiClips()
         tracks.push_back(entry.first);
     midiClipsRedo_.push_back(midiClipsOf(tracks));
     restoreMidiClips(edit);
-    if (midiClipsUndo_.empty())
-        midiClipsLastEdit_ = false;
     return true;
 }
 
@@ -2365,24 +2746,20 @@ bool ArrangementView::redoMidiClips()
         tracks.push_back(entry.first);
     midiClipsUndo_.push_back(midiClipsOf(tracks));
     restoreMidiClips(edit);
-    midiClipsLastEdit_ = true;
-    automationLastEdit_ = false;
     return true;
 }
 
 bool ArrangementView::undoAutomation()
 {
     dropStaleRefs();
-    if (!automationLastEdit_ || automationUndo_.empty())
+    if (automationUndo_.empty())
         return false;
     auto edit = std::move(automationUndo_.back());
     automationUndo_.pop_back();
     if (!edit.track.isMaster() && !studio_.isValid(edit.track))
-        return undoAutomation();
+        return false;
     automationRedo_.push_back({ edit.track, edit.lane, studio_.lanePoints(edit.track, edit.lane) });
     studio_.setLanePoints(edit.track, edit.lane, edit.points);
-    if (automationUndo_.empty())
-        automationLastEdit_ = false;
     return true;
 }
 
@@ -2394,10 +2771,9 @@ bool ArrangementView::redoAutomation()
     auto edit = std::move(automationRedo_.back());
     automationRedo_.pop_back();
     if (!edit.track.isMaster() && !studio_.isValid(edit.track))
-        return redoAutomation();
+        return false;
     automationUndo_.push_back({ edit.track, edit.lane, studio_.lanePoints(edit.track, edit.lane) });
     studio_.setLanePoints(edit.track, edit.lane, edit.points);
-    automationLastEdit_ = true;
     return true;
 }
 
@@ -2581,7 +2957,7 @@ void ArrangementView::trackContextMenu()
         const auto track = *contextTrack_;
         ImGui::TextDisabled("%s", studio_.trackName(track).toRawUTF8());
         ImGui::Separator();
-        if (ImGui::MenuItem(L("Renommer", "Rename"), "Double-clic")) {
+        if (ImGui::MenuItem(L("Renommer", "Rename"), L("Double-clic", "Double click"))) {
             renamingTrack_ = track;
             focusRename_ = true;
             std::snprintf(renameBuffer_, sizeof(renameBuffer_), "%s", studio_.trackName(track).toRawUTF8());
@@ -2621,13 +2997,10 @@ void ArrangementView::trackContextMenu()
         }
         if (ImGui::MenuItem(L("Automation du volume", "Volume automation"), nullptr, studio_.automationVisible(track)))
             studio_.setAutomationVisible(track, !studio_.automationVisible(track));
+        clipboardMenu(false);
         ImGui::Separator();
-        if (ImGui::MenuItem(L("Supprimer la piste", "Delete track"))) {
-            state_.selectedClips.clear();
-            state_.editedClip.reset();
-            if (studio_.removeTrack(track))
-                state_.selectedTrack.reset();
-        }
+        if (ImGui::MenuItem(L("Supprimer la piste", "Delete track")))
+            state_.deleteTrackRequest = track;
     }
     ImGui::EndPopup();
 }

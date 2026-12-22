@@ -11,37 +11,38 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
-#include <cydsp/processors/Generators.h>
 #include <numbers>
 
 namespace cydaw::engine::synth::detail::parts {
 
 inline constexpr double kPi = std::numbers::pi;
 
-// Each voice/control renderer owns its evaluator. The host retains externally
-// modulated phase; CyDSP evaluates the actual anti-aliased waveform. Normalized
-// rate 1 makes frequency equal to cycles/sample. No shared/TLS state or allocation.
+// The anti-aliased waveforms at a phase the voice holds itself (0..1) and its
+// step a sample (a frequency over the rate): the formulas of
+// cydsp::Oscillator, a saw and its polyBLEP, evaluated in place. The SDK's
+// object keeps a phase of its own, so every sample cost a frequency set, a
+// phase reset and a call, twice for a pulse. No state, no allocation.
 class PhaseWaveforms
 {
   public:
-    PhaseWaveforms() noexcept
-    {
-        const auto s = processor_.prepare({1, 1, 1});
-        assert(s == cydsp::Status::ok);
-        (void)s;
-    }
     double operator()(int wave, double phase, double increment, double width) const noexcept
     {
+        // What the SDK refuses: a step out of the band.
+        if (!(increment >= 0 && increment <= 0.5))
+            return 0;
         if (wave == 1)
         {
             auto shifted = phase - width;
             if (shifted < 0)
                 shifted += 1;
-            return sample(cydsp::Waveform::saw, shifted, increment) - sample(cydsp::Waveform::saw, phase, increment);
+            return saw(wrapped(shifted), increment) - saw(wrapped(phase), increment);
         }
-        const auto shape = wave == 0 ? cydsp::Waveform::saw : wave == 2 ? cydsp::Waveform::triangle : cydsp::Waveform::sine;
-        const auto value = sample(shape, phase, increment);
-        return wave == 2 ? -value : value; // preserve CyDaw triangle polarity
+        const auto at = wrapped(phase);
+        if (wave == 0)
+            return saw(at, increment);
+        if (wave == 2)
+            return -(1 - 4 * std::abs(at - 0.5)); // preserve CyDaw triangle polarity
+        return std::sin(2 * kPi * at);
     }
     double pulse(double phase, double increment, double width) const noexcept
     {
@@ -49,17 +50,29 @@ class PhaseWaveforms
     }
 
   private:
-    double sample(cydsp::Waveform wave, double phase, double increment) const noexcept
+    static double wrapped(const double phase) noexcept
     {
-        const auto status = processor_.setFrequency(increment);
-        assert(status == cydsp::Status::ok);
-        if (status != cydsp::Status::ok)
-            return 0;
-        processor_.setWaveform(wave);
-        processor_.reset(phase);
-        return processor_.next();
+        if (phase >= 0 && phase < 1)
+            return phase;
+        return std::isfinite(phase) ? phase - std::floor(phase) : 0;
     }
-    mutable cydsp::Oscillator<double> processor_;
+    static double blep(const double phase, const double step) noexcept
+    {
+        if (step <= 0)
+            return 0;
+        if (phase < step)
+        {
+            const auto x = phase / step;
+            return x + x - x * x - 1;
+        }
+        if (phase > 1 - step)
+        {
+            const auto x = (phase - 1) / step;
+            return x * x + x + x + 1;
+        }
+        return 0;
+    }
+    static double saw(const double phase, const double step) noexcept { return 2 * phase - 1 - blep(phase, step); }
 };
 
 inline double lfoWave(const int shape, const double phase, const double held) noexcept

@@ -11,12 +11,15 @@
 #include "DeviceSignals.h"
 #include "DeviceVisuals.h"
 #include "IsolatedPluginHost.h"
+#include "Widgets.h"
+#include "MissingFiles.h"
 #include "NativeDspRuntime.h"
 #include "SignalAnalysis.h"
 
 #include <imgui.h>
 
 #include <array>
+#include <functional>
 #include <optional>
 #include <map>
 #include <memory>
@@ -104,6 +107,12 @@ private:
                            const app::GraphDocument::DeviceCatalogueEntry*& chosen,
                            std::optional<cydaw::base::File>& chosenFile);
     void drawPlugins(const TrackRef& track, float height);
+    // A plug-in not loaded (missing, not allowed, refusing its settings) or
+    // stopped since: why, and what brings it back in its place.
+    void drawPluginRepair(const MissingFiles::Plugin& plugin, bool settingsMayBeStale);
+    void startPlugin(const MissingFiles::Plugin& plugin, const cydaw::base::File& from = {}, bool keepSettings = true);
+    // Done once the cards are drawn: it changes what they show.
+    std::function<void()> pluginRepair_;
     // A plug-in's parameters in a window of their own: knobs or a list.
     void drawPluginParameters();
     void openPluginWindow(const TrackRef& track, std::size_t plugin, const cydaw::base::File& file, const cydaw::base::Text& name);

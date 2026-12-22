@@ -1,3 +1,4 @@
+#include "DspParts.h"
 #include <cydaw/engine/DspHistory.h>
 #include <cydaw/engine/ProEffects.h>
 
@@ -7,7 +8,6 @@
 #include <cydaw/engine/ProEffectsDesign.h>
 
 #include <cydsp/math/DspMath.h>
-#include <cydsp/processors/Diffusion.h>
 #include <cassert>
 #include <algorithm>
 #include <array>
@@ -23,21 +23,10 @@ namespace {
 
 constexpr double kPi = std::numbers::pi;
 
-double dbToGain(const double db) noexcept
-{
-    return cydsp::decibelsToGain(db, -std::numeric_limits<double>::infinity());
-}
-
-double gainToDb(const double gain) noexcept
-{
-    return cydsp::gainToDecibels(std::max(gain, 1.0e-12), -240.0);
-}
-
-// The coefficient of a one-pole smoother of that many milliseconds.
-double smoothing(const double milliseconds, const double rate) noexcept
-{
-    return std::exp(-1.0 / (std::max(0.001, milliseconds) * 0.001 * rate));
-}
+using dsp::dbToGain;
+using dsp::gainToDb;
+using dsp::smoothing;
+using dsp::SlidingMinimum;
 
 struct BiquadState {
     double z1 {};
@@ -70,9 +59,10 @@ public:
       const double rounded = static_cast<float>(value);
       history_.push({&rounded, 1});
   }
-  [[nodiscard]] double read(double delay) const noexcept
+  // `delay` 0 is the last sample pushed; the curve needs one either side.
+  [[nodiscard]] double read(double delay, const double shortest = 2.0) const noexcept
   {
-      return history_.read(0, std::max(2.0, delay), cydsp::HistoryInterpolation::catmullRom);
+      return history_.read(0, std::max(shortest, delay), cydsp::HistoryInterpolation::catmullRom);
   }
   [[nodiscard]] double readWhole(std::size_t delay) const noexcept
   {
@@ -130,7 +120,9 @@ public:
         for (int line = 0; line < pro::reverbLines; ++line) {
             phase_[static_cast<std::size_t>(line)] = static_cast<double>(line) * 0.618034;
             phase_[static_cast<std::size_t>(line)] -= std::floor(phase_[static_cast<std::size_t>(line)]);
+            sway_[static_cast<std::size_t>(line)] = std::sin(2.0 * kPi * phase_[static_cast<std::size_t>(line)]);
         }
+        swayLeft_ = 0;
         designed_ = {};
         reset();
     }
@@ -196,6 +188,14 @@ public:
         constexpr std::array<double, 12> earlyLevel { 0.9, -0.82, 0.74, -0.66, 0.6, -0.54, 0.48, -0.43, 0.38, -0.34, 0.3, -0.27 };
 
         const auto stereo = input.channelCount > 1;
+        const auto lengthGlide = dsp::followAt48k(0.0007, rate_);
+        std::array<double, reverbLines> targets {};
+        std::array<double, reverbLines> turns {};
+        for (int line = 0; line < reverbLines; ++line) {
+            const auto index = static_cast<std::size_t>(line);
+            targets[index] = reverbLineMs[index] * 0.001 * scale * rate_;
+            turns[index] = (0.11 + 0.093 * static_cast<double>(line)) * (0.4 + character) / rate_ * swayStep;
+        }
         for (std::uint32_t frame = 0; frame < frames; ++frame) {
             const auto inL = static_cast<double>(input.channel(0)[frame]);
             const auto inR = stereo ? static_cast<double>(input.channel(1)[frame]) : inL;
@@ -231,16 +231,26 @@ public:
             for (auto& stage : diffusers_[1])
                 lateR = stage.process(lateR, diffusion);
 
+            // Where each line sways: a sine of two turns a second at most, its
+            // points sixteen samples apart joined by straight lines (off the
+            // curve by a ten-thousandth of a sample).
+            if (swayLeft_ == 0) {
+                swayLeft_ = swayStep;
+                for (std::size_t index = 0; index < static_cast<std::size_t>(reverbLines); ++index) {
+                    phase_[index] += turns[index];
+                    phase_[index] -= std::floor(phase_[index]);
+                    swayBy_[index] = (std::sin(2.0 * kPi * phase_[index]) - sway_[index]) / swayStep;
+                }
+            }
+            --swayLeft_;
             std::array<double, reverbLines> taps {};
             for (int line = 0; line < reverbLines; ++line) {
                 const auto index = static_cast<std::size_t>(line);
-                const auto target = reverbLineMs[index] * 0.001 * scale * rate_;
                 // A space turned glides there instead of jumping.
-                lengths_[index] = lengths_[index] < 0.0 ? target : lengths_[index] + (target - lengths_[index]) * 0.0007;
-                phase_[index] += (0.11 + 0.093 * static_cast<double>(line)) * (0.4 + character) / rate_;
-                phase_[index] -= std::floor(phase_[index]);
-                const auto wander = depth * std::sin(2.0 * kPi * phase_[index]);
-                taps[index] = lines_[index].read(lengths_[index] + wander + depth + 2.0);
+                lengths_[index] = lengths_[index] < 0.0 ? targets[index]
+                                                        : lengths_[index] + (targets[index] - lengths_[index]) * lengthGlide;
+                sway_[index] += swayBy_[index];
+                taps[index] = lines_[index].read(lengths_[index] + depth * sway_[index] + depth + 2.0);
             }
             std::array<double, reverbLines> feedback {};
             for (int line = 0; line < reverbLines; ++line) {
@@ -293,9 +303,20 @@ private:
     // every other.
     static void hadamard(std::array<double, pro::reverbLines>& v) noexcept
     {
-        const auto status = cydsp::orthogonalMix<double>(v, v);
-        assert(status == cydsp::Status::ok);
-        (void) status;
+        // cydsp::orthogonalMix's own steps in the same order, in place: the
+        // call checked its sixteen values and went through a table of
+        // sixty-four at every sample.
+        for (std::size_t step = 1; step < v.size(); step *= 2)
+            for (std::size_t at = 0; at < v.size(); at += 2 * step)
+                for (std::size_t j = 0; j < step; ++j) {
+                    const auto a = v[at + j];
+                    const auto b = v[at + j + step];
+                    v[at + j] = a + b;
+                    v[at + j + step] = a - b;
+                }
+        static_assert(pro::reverbLines == 16);
+        for (auto& value : v)
+            value *= 0.25;
     }
 
     void designIfChanged(const double space, const double decay, const double brightness) noexcept
@@ -333,6 +354,12 @@ private:
     std::array<std::array<BiquadState, 3>, pro::reverbLines> loopStates_ {};
     std::array<double, pro::reverbLines> lengths_ {};
     std::array<double, pro::reverbLines> phase_ {};
+    // The lines' sway between two points of its sine: where it is, what a
+    // sample adds, how many are left.
+    static constexpr int swayStep = 16;
+    std::array<double, pro::reverbLines> sway_ {};
+    std::array<double, pro::reverbLines> swayBy_ {};
+    int swayLeft_ {};
     std::array<FractionalDelay, 2> predelay_;
     std::array<FractionalDelay, 2> early_;
     std::array<std::array<Allpass, 4>, 2> diffusers_;
@@ -582,47 +609,6 @@ private:
 };
 
 // ---- Limiteur Pro -------------------------------------------------------------------------------
-
-// The smallest of the last `length` values pushed, at a constant cost.
-class SlidingMinimum {
-public:
-    void prepare(const std::size_t capacity)
-    {
-        values_.assign(capacity + 1, 1.0);
-        times_.assign(capacity + 1, 0);
-        clear();
-    }
-    void clear() noexcept
-    {
-        head_ = 0;
-        size_ = 0;
-        time_ = 0;
-    }
-    double push(const double value, const std::size_t length) noexcept
-    {
-        const auto capacity = values_.size();
-        // Values behind that are not smaller can never be the minimum again.
-        while (size_ > 0 && values_[(head_ + size_ - 1) % capacity] >= value)
-            --size_;
-        values_[(head_ + size_) % capacity] = value;
-        times_[(head_ + size_) % capacity] = time_;
-        ++size_;
-        // Out of the window: gone.
-        while (size_ > 0 && time_ - times_[head_] >= static_cast<std::uint64_t>(std::max<std::size_t>(1, length))) {
-            head_ = (head_ + 1) % capacity;
-            --size_;
-        }
-        ++time_;
-        return values_[head_];
-    }
-
-private:
-    std::vector<double> values_;
-    std::vector<std::uint64_t> times_;
-    std::size_t head_ {};
-    std::size_t size_ {};
-    std::uint64_t time_ {};
-};
 
 // The average of the last `length` values pushed.
 class MovingAverage {
@@ -1144,7 +1130,10 @@ private:
             x = std::tanh(x * design.drive) / std::sqrt(design.drive);
         if (design.type == filterComb) {
             auto& comb = combs_[u][std::min<std::uint32_t>(channel, 7)];
-            const auto y = x + design.combFeedback * comb.read(design.combDelay);
+            // Read before this sample is pushed: the last one there is
+            // already one sample old, which made the loop a sample longer
+            // than its note (more than a semitone and a half flat at 5 kHz).
+            const auto y = x + design.combFeedback * comb.read(design.combDelay - 1.0, 1.0);
             comb.push(y);
             return y * (1.0 - design.combFeedback);
         }

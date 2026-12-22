@@ -10,6 +10,7 @@ import time
 import uuid
 import wave
 from pathlib import Path
+from control_port import read_answer
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--port", type=int, required=True)
@@ -22,7 +23,7 @@ def request(**c):
     with socket.create_connection(("127.0.0.1", a.port), timeout=10) as s:
         s.settimeout(120)
         s.sendall((json.dumps(c) + "\n").encode())
-        return json.loads(s.makefile("rb").readline())
+        return read_answer(s, a.port)
 
 def need(**c):
     r = request(**c)

@@ -8,7 +8,7 @@ previous: mixing
 next:
 section: Manuel / Composer et éditer
 parent: studio
-sourceRevision: 921857f939b7fb4f
+sourceRevision: b3c3b8a59e65f9d9
 ---
 
 ## Vue d’ensemble {#overview}
@@ -54,5 +54,7 @@ Fichier > Importer ouvre une nouvelle session et rapporte les pertes. Lecteurs :
   ]
 }
 ~~~
+
+Un rendu s'écrit en WAV (16, 24 ou 32 bits virgule flottante), FLAC ou AIFF (16 ou 24 bits), ou Ogg Vorbis (compressé avec perte), de 44,1 à 192 kHz. En 16 bits, un très léger bruit (dither) évite les paliers sur les sons faibles. Pour un disque ou une diffusion en 44,1 kHz, choisir cette fréquence ici plutôt que convertir le fichier ensuite.
 
 Le plugin demande son bundle et ses ressources ; un graphe transféré exige un schéma compatible et ses médias externes. Compiler pour une cible ne valide pas son exécution. Voir [formats](doc:plugin-formats), [Fonderie](doc:foundry#saving), [Cinéma](doc:cinema#delivery) et [licences](doc:licenses).

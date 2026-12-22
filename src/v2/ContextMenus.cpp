@@ -204,12 +204,8 @@ void ContextMenus::trackMenu(const TrackRef& track)
             (void) studio_.setTrackOutputs(track, outputs);
         }
     ImGui::Separator();
-    if (ImGui::MenuItem(L("Supprimer la piste", "Delete the track"))) {
-        state_.selectedClips.clear();
-        state_.editedClip.reset();
-        if (studio_.removeTrack(track))
-            state_.selectedTrack.reset();
-    }
+    if (ImGui::MenuItem(L("Supprimer la piste", "Delete the track")))
+        state_.deleteTrackRequest = track;
 }
 
 void ContextMenus::slotMenu(const TrackRef& owner, const int scene)
@@ -296,7 +292,7 @@ void ContextMenus::slotMenu(const TrackRef& owner, const int scene)
         if (clip == nullptr)
             return;
         const auto clipId = clip->id;
-        if (ImGui::MenuItem(L("Lancer", "Launch"), "\xe2\x96\xb6"))
+        if (ImGui::MenuItem(L("Lancer", "Launch")))
             (void) studio_.launchSlot(owner, scene);
         if (ImGui::MenuItem(L("Arrêter la piste", "Stop the track")))
             stopTrack();
@@ -343,7 +339,7 @@ void ContextMenus::slotMenu(const TrackRef& owner, const int scene)
     const auto clip = engine.launcherClip(track.audioIndex, scene);
     if (!clip)
         return;
-    if (ImGui::MenuItem(L("Lancer", "Launch"), "\xe2\x96\xb6"))
+    if (ImGui::MenuItem(L("Lancer", "Launch")))
         (void) studio_.launchSlot(owner, scene);
     if (ImGui::MenuItem(L("Arrêter la piste", "Stop the track")))
         stopTrack();

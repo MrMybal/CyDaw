@@ -4,6 +4,7 @@
 #include <cydaw/base/EventLoop.h>
 #include "SamplerMapFile.h"
 #include <cydaw/base/File.h>
+#include <cydaw/base/Process.h>
 #include "AppUi.h"
 #if defined(CYDAW_HAS_ASSISTANT)
 #include "Assistant.h"
@@ -232,6 +233,19 @@ class MainWindow final {
                 const MARGINS shadow{1,1,1,1};DwmExtendFrameIntoClientArea(window,&shadow);
             }
             if(message==WM_CLOSE){if(self->close_)self->close_();return 0;}
+            // Windows closes the session: the work is put aside first, and
+            // what is not saved holds it back, with the reason, as long as
+            // the person wants.
+            if(message==WM_QUERYENDSESSION){
+                if(!self->sessionEnding||self->sessionEnding(false,(l&ENDSESSION_CRITICAL)!=0))return TRUE;
+                ShutdownBlockReasonCreate(window,ui::Ls("Du travail n'est pas enregistré","Some work is not saved").toWideCharPointer());
+                return FALSE;
+            }
+            if(message==WM_ENDSESSION){
+                if(w&&self->sessionEnding)(void)self->sessionEnding(true,(l&ENDSESSION_CRITICAL)!=0);
+                ShutdownBlockReasonDestroy(window);
+                return 0;
+            }
             if(message==WM_SIZE&&w!=SIZE_MINIMIZED){if(self->content_)self->content_->host().setBounds({0,0,int(LOWORD(l)),int(HIWORD(l))});return 0;}
             if(message==WM_GETMINMAXINFO){
                 auto* info=reinterpret_cast<MINMAXINFO*>(l);
@@ -291,6 +305,8 @@ public:
     MainContent& content() noexcept {return *content_;}
     void poll(){if(content_)content_->host().poll();}
     void toFront(bool focus){if(hidden_)return;ShowWindow(window_,SW_RESTORE);if(focus)SetForegroundWindow(window_);}
+    // The system session ends (`ending`: now; before, it asks): whether it may.
+    std::function<bool(bool ending,bool critical)> sessionEnding;
 };
 #else
 class MainWindow final {
@@ -1067,6 +1083,11 @@ public:
             quit();
             return;
         }
+#if defined(CYDAW_HAS_ASSISTANT)
+        // Before the first setting is written; an automated session keeps nothing.
+        Assistant::noteInstallation(!options_.silent && !options_.hidden && options_.snapshot == cydaw::base::File {}
+                                    && cydaw::base::SystemStats::getEnvironmentVariable("CYDAW_NO_RECOVERY", {}).isEmpty());
+#endif
         if (options_.language.isNotEmpty())
             (void) app::Localization::instance().setLanguage(options_.language);
         ui::setLanguage(app::Localization::instance().languageCode());
@@ -1158,6 +1179,9 @@ public:
            #endif
         }
         window_ = std::make_unique<MainWindow>(*studio_, options_, [this]{systemRequestedQuit();}, [this]{quit();});
+#if defined(_WIN32)
+        window_->sessionEnding = [this](const bool ending, const bool critical) { return systemSessionEnding(ending, critical); };
+#endif
         window_->content().ui().setUpdater(updater_.get());
         if (options_.checkUpdates) window_->content().ui().showUpdates();
         window_->content().ui().setLayoutSaving(!noRecovery_);
@@ -1224,7 +1248,7 @@ public:
                     }
                     return handleRemoteCommand(*studio_, window_->content().ui(), request);
                 },
-                cydaw::base::SystemStats::getEnvironmentVariable("CYDAW_CONTROL_TOKEN", {}));
+                app::RemoteControlServer::sessionAccess(options_.controlPort, options_.silent || options_.hidden));
 
         if (probe) {
             cydaw::base::Timer::callAfterDelay(options_.snapshotDelayMs, [this] {
@@ -1259,17 +1283,32 @@ public:
     void systemRequestedQuit()
     {
         if (window_ == nullptr || studio_ == nullptr || options_.snapshot != cydaw::base::File {}
-            || (!studio_->isDirty() && !studio_->workshopAtRisk())) {
+            || !window_->content().ui().unsavedWork()) {
             quit();
             return;
         }
         window_->content().ui().askBeforeQuit();
     }
 
-    void anotherInstanceStarted(const cydaw::base::Text&)
+    // The computer is shutting down, or the person logs off. The project's
+    // recovery copy is written at once, whatever they answer next; true lets
+    // the session end, false holds it (something is not saved, and asked
+    // about in the window). `ending`: too late to ask.
+    bool systemSessionEnding(const bool ending, const bool critical)
     {
-        if (window_ != nullptr && !options_.hidden)
-            window_->toFront(true);
+        if (window_ == nullptr || studio_ == nullptr || options_.snapshot != cydaw::base::File {})
+            return true;
+        if (!noRecovery_ && (ending || studio_->isDirty()))
+            studio_->finishRecovery();
+        if (ending) {
+            studio_->saveAudioSetup();
+            studio_->flushVirtualIo();
+            return true;
+        }
+        if (critical || !window_->content().ui().unsavedWork())
+            return true;
+        window_->content().ui().askBeforeQuit();
+        return false;
     }
 
 private:
@@ -1309,6 +1348,7 @@ private:
 
 #if defined(_WIN32)
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR commandLine,int){
+    cydaw::base::DynamicLibrary::ignoreCurrentFolder();
 #if defined(CYDAW_HAS_ASSISTANT)
     cydaw::v2::AssistantInsight insight;
 #endif
@@ -1354,7 +1394,9 @@ int main(int argc,char** argv) {
         while(!app.quitting()) {
             if(linuxCloseRequested) {
                 linuxCloseRequested=0;
-                app.systemRequestedQuit();
+                // The session's end says it this way too: the recovery copy
+                // first, then the question.
+                if(app.systemSessionEnding(false,false))app.quit();
             }
             cydaw::base::EventLoop::dispatchPending();app.poll();
             std::this_thread::sleep_for(std::chrono::milliseconds(1));

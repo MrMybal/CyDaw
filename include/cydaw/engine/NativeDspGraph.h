@@ -368,8 +368,18 @@ struct NativeDspGraph {
     std::vector<NativeDspModulationConnection> modulations;
     std::uint64_t outputNodeId {};
     std::vector<NativeDspBypass> bypasses;
+    // The ids from here up were given out for this graph alone (the insides
+    // of a device): in the next one, the same id may be another card's. Those
+    // below are their cards' own, so a card found again under its id goes on
+    // sounding. 0: nothing is known of them.
+    std::uint64_t firstGeneratedId {};
 
-    [[nodiscard]] bool operator==(const NativeDspGraph&) const = default;
+    // The graph as it sounds: how its ids were given out is not part of it.
+    [[nodiscard]] bool operator==(const NativeDspGraph& other) const
+    {
+        return nodes == other.nodes && connections == other.connections && modulations == other.modulations
+               && outputNodeId == other.outputNodeId && bypasses == other.bypasses;
+    }
 };
 
 } // namespace cydaw::engine

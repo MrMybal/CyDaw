@@ -661,14 +661,25 @@ void GraphEditor::drawToolbar(GraphSlot& slot, const std::optional<TrackRef>& tr
         view_->touched = false;
     }
     ImGui::SameLine(0.0f, dp(2.0f));
-    ImGui::BeginDisabled(!graph.editorCanUndo());
-    if (ui::iconButton(icon::undo, L("Annuler (Ctrl+Z)", "Undo (Ctrl+Z)")))
-        (void) graph.editorUndo();
+    // A track's, as the keys: the last thing done in the session. The
+    // workshop's device has a history of its own.
+    const auto ofSession = !inWorkshop();
+    ImGui::BeginDisabled(ofSession ? !state_.canUndo : !graph.editorCanUndo());
+    if (ui::iconButton(icon::undo, L("Annuler (Ctrl+Z)", "Undo (Ctrl+Z)"))) {
+        if (ofSession)
+            state_.undoRequest = false;
+        else
+            (void) graph.editorUndo();
+    }
     ImGui::EndDisabled();
     ImGui::SameLine(0.0f, dp(2.0f));
-    ImGui::BeginDisabled(!graph.editorCanRedo());
-    if (ui::iconButton(icon::redo, L("Rétablir (Ctrl+Y)", "Redo (Ctrl+Y)")))
-        (void) graph.editorRedo();
+    ImGui::BeginDisabled(ofSession ? !state_.canRedo : !graph.editorCanRedo());
+    if (ui::iconButton(icon::redo, L("Rétablir (Ctrl+Y)", "Redo (Ctrl+Y)"))) {
+        if (ofSession)
+            state_.undoRequest = true;
+        else
+            (void) graph.editorRedo();
+    }
     ImGui::EndDisabled();
     ImGui::SameLine(0.0f, dp(2.0f));
     if (ui::iconButton(icon::view, L("Mini-carte", "Minimap"), showMinimap_))
@@ -2083,8 +2094,15 @@ void GraphEditor::drawDetails()
             ImGui::SameLine(); if(ImGui::SmallButton("Create Variable")) promoteValue(graph,node.id,param.inputPortId,param.binding,false);
             ImGui::EndDisabled();
             auto panel=param.showInDevice; auto host=param.publishToHost;
-            if(ImGui::Checkbox(L("Panneau","Panel"),&panel)) graph.setPublishedParameterExposure(param.binding,panel,host);
-            ImGui::SameLine(); if(ImGui::Checkbox("VST3",&host)) graph.setPublishedParameterExposure(param.binding,panel,host);
+            // Refused (a graph that is only read, a parameter gone): said.
+            const auto publish=[&] {
+                if(!graph.setPublishedParameterExposure(param.binding,panel,host)) {
+                    lastError_=ui::Ls("Ce paramètre ne peut pas être publié ici","This parameter cannot be published here");
+                    lastErrorTime_=ImGui::GetTime();
+                }
+            };
+            if(ImGui::Checkbox(L("Panneau","Panel"),&panel)) publish();
+            ImGui::SameLine(); if(ImGui::Checkbox("VST3",&host)) publish();
             if(param.inputPortId) {
                 const auto p=std::find_if(node.ports.begin(),node.ports.end(),[&](const auto& p){return p.id==param.inputPortId;});
                 auto exposed=p!=node.ports.end() && p->exposure==1;

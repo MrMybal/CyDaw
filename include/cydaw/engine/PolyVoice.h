@@ -5,7 +5,10 @@
 #include "PolyVoiceOscillator.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <optional>
+#include <vector>
 
 namespace cydaw::engine {
 
@@ -19,13 +22,32 @@ namespace cydaw::engine {
 class PolyVoice final {
 public:
     // Off the audio thread, before the first note: what the oscillator
-    // sizes for this rate.
-    void prepare(const double sampleRate)
+    // sizes for this rate. `only`: the one model of the synth family it will
+    // be asked for (none: no model), unless prepareModel() adds another.
+    void prepare(const double sampleRate, const std::optional<synth::Model> only = std::nullopt)
     {
         source_.prepare(std::max(1.0, sampleRate));
         prism_.prepare(std::max(1.0, sampleRate));
-        family_.prepare(std::max(1.0, sampleRate));
+        if (only)
+            family_.prepare(std::max(1.0, sampleRate), *only);
+        else
+            family_.prepare(std::max(1.0, sampleRate));
+        tailFrames_ = std::max(8, static_cast<int>(std::lround(tailSeconds * std::max(1.0, sampleRate))));
+        tail_.assign(static_cast<std::size_t>(tailFrames_) * 2, 0.0f);
+        tailLeft_ = 0;
     }
+
+    // Control thread, before a plan with this model is published to a voice
+    // prepared for another; it may be playing.
+    void prepareModel(const synth::Model model) { family_.prepareModel(model); }
+
+    // How long a voice taken for another note goes on under it, fading: long
+    // enough that no edge is heard, too short to be heard itself.
+    static constexpr double tailSeconds = 0.004;
+    // How far the pitch wheel bends an instrument that has no range of its
+    // own to set (Prisme and the synth family have): two semitones each way,
+    // General MIDI's and the SFZ's.
+    static constexpr double wheelSemitones = 2.0;
 
     // A note's expression, as the host's events for it say: its pitch moved
     // (semitones) and its gain (dB); 0 and 0 at its start.
@@ -46,16 +68,176 @@ public:
     // A note-on. False when the plan refuses it — disabled, or the note
     // outside the plan's range — and the voice is left silent.
     // glideFrom: the pitch it slides from (below 0: none); softAttack: a
-    // legato note, no new attack of its own.
+    // legato note, no new attack of its own. A voice still sounding is taken
+    // over without a click: what it played fades out under the new note.
     bool startNote(const PolySynthGraphPlan& plan, const int midiNote,
                    const float velocity, const double sampleRate, const double glideFrom = -1.0,
                    const bool softAttack = false) noexcept
     {
-        if (!plan.enabled || midiNote < plan.minimumMidiNote
-            || midiNote > plan.maximumMidiNote || plan.waveform == PolyOscillatorWaveform::rack) {
+        keepTail(plan, sampleRate);
+        return beginNote(plan, midiNote, velocity, sampleRate, glideFrom, softAttack) || tailLeft_ > 0;
+    }
+
+    // Legato: the voice slides to another note without starting again
+    // (Prisme only; the others start it again).
+    bool retarget(const PolySynthGraphPlan& plan, const int midiNote, const float velocity, const double sampleRate) noexcept
+    {
+        if (prismPlaying_ && prism_.active() && cutStep_ <= 0.0) {
+            prism_.retarget(plan.prismValues, std::clamp(midiNote + plan.transposeSemitones, 0, 127), velocity);
+            return true;
+        }
+        if (familyPlaying_ && family_.active() && cutStep_ <= 0.0) {
+            family_.retarget(plan.synthValues, std::clamp(midiNote + plan.transposeSemitones, 0, 127), velocity);
+            return true;
+        }
+        return startNote(plan, midiNote, velocity, sampleRate);
+    }
+
+    // The choke group whose notes cut this voice (a sampler's open hat), 0: none.
+    [[nodiscard]] int chokedBy(const PolySynthGraphPlan& plan) const noexcept
+    {
+        // Silex's open hat: cut by a closed or a pedal hat.
+        if (familyPlaying_ && familyModel_ == synth::Model::silex && sounding())
+            return synth::silexChokeGroupOf(familyNote_) == 1 && familyNote_ == synth::silexOpenHat ? 1 : 0;
+        if (prismPlaying_ || kickPlaying_ || familyPlaying_ || !sounding())
+            return 0;
+        return source_.samplerOffBy(plan);
+    }
+
+    // Where a voice's pitch is now, in semitones (a glide in progress); -1 silent.
+    // As the keys play it, before the plan's transposition: what startNote
+    // takes as glideFrom (it transposes it again).
+    [[nodiscard]] double currentPitch() const noexcept
+    {
+        if (prismPlaying_ && prism_.active())
+            return prism_.currentPitch() - transposeSemitones_;
+        if (familyPlaying_ && family_.active())
+            return family_.currentPitch() - transposeSemitones_;
+        if (kickPlaying_)
+            return static_cast<double>(kickNote_ - transposeSemitones_);
+        return noteFrequency_ > 0.0 ? notePitch_ + glideOffset_ : -1.0;
+    }
+
+    // Gives way (to the next note of a line played one note at a time, to its
+    // choke group, to a voice limit): a short fade, whatever its own release
+    // (a one-shot too).
+    void fadeOut(const double seconds) noexcept
+    {
+        if (kickPlaying_) {
+            // A kick cut by the next: quickly, so the two do not flam.
+            kickFadeStep_ = 1.0 / (std::clamp(seconds, 0.001, 0.01) * kickRate_);
+            return;
+        }
+        if (prismPlaying_ || familyPlaying_) {
+            // Their own release may last seconds: the level goes instead.
+            if (sounding() && cutStep_ <= 0.0)
+                cutStep_ = 1.0 / (std::max(0.001, seconds) * rate_);
+            return;
+        }
+        if (stage_ == Stage::idle)
+            return;
+        if (stage_ == Stage::tail)
+            return;
+        fadeSeconds_ = std::max(0.001, seconds);
+        if (stage_ != Stage::release)
+            source_.releaseNote(false);
+        stage_ = Stage::release;
+        oneShot_ = false;
+    }
+
+    // A note-off: the release runs when a tail is allowed, else silence now.
+    void stopNote(const bool allowTailOff) noexcept
+    {
+        // Nothing left but the note it was taken from, fading.
+        if (allowTailOff && !sounding())
+            return;
+        if (kickPlaying_) {
+            if (!allowTailOff)
+                clear();
+            return;
+        }
+        if (prismPlaying_) {
+            if (allowTailOff)
+                prism_.release();
+            else
+                clear();
+            return;
+        }
+        if (familyPlaying_) {
+            if (allowTailOff)
+                family_.release();
+            else
+                clear();
+            return;
+        }
+        if (allowTailOff && oneShot_ && stage_ != Stage::idle)
+            return;
+        if (allowTailOff && (stage_ == Stage::release || stage_ == Stage::tail))
+            return;
+        if (allowTailOff && stage_ != Stage::idle) {
+            stage_ = Stage::release;
+            source_.releaseNote();
+        } else {
+            clear();
+        }
+    }
+
+    void clear() noexcept
+    {
+        silence();
+        tailLeft_ = 0;
+    }
+
+    // What it plays now, for an interface to show: its modulated settings,
+    // LFOs and envelopes (Prisme and the synth family; false for the others).
+    bool live(VoiceLive& out) const noexcept
+    {
+        if (!sounding())
+            return false;
+        if (prismPlaying_) {
+            prism_.live(out);
+            return true;
+        }
+        if (familyPlaying_) {
+            out = family_.live();
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool isActive() const noexcept { return tailLeft_ > 0 || sounding(); }
+
+    // Renders `count` samples from `startSample`, added into each of the
+    // `channelCount` channels. False once the voice is silent — the plan
+    // disabled, or the release done — so the host can free it.
+    bool render(const PolySynthGraphPlan& plan, float* const* channels,
+                const int channelCount, const int startSample, const int count,
+                const double sampleRate) noexcept
+    {
+        if (!isActive())
+            return false;
+        if (!plan.enabled) {
             clear();
             return false;
         }
+        const auto alive = sounding() && renderNote(plan, channels, channelCount, startSample, count, sampleRate);
+        if (tailLeft_ > 0)
+            mixTail(channels, channelCount, startSample, count);
+        return alive || tailLeft_ > 0;
+    }
+
+private:
+    bool beginNote(const PolySynthGraphPlan& plan, const int midiNote, const float velocity, const double sampleRate,
+                   const double glideFrom, const bool softAttack) noexcept
+    {
+        if (!plan.enabled || midiNote < plan.minimumMidiNote
+            || midiNote > plan.maximumMidiNote || plan.waveform == PolyOscillatorWaveform::rack) {
+            silence();
+            return false;
+        }
+        rate_ = std::max(1.0, sampleRate);
+        cutGain_ = 1.0;
+        cutStep_ = 0.0;
         expressionPitch_ = 0.0;
         expressionGain_ = 1.0;
         currentGain_ = 1.0;
@@ -122,7 +304,7 @@ public:
         if (drumming_) {
             drumPiece_ = drum::pieceForNote(midiNote);
             if (drum::shapingFor(plan.drumValues, drumPiece_).gain <= 0.0) {
-                clear();
+                silence();
                 return false;
             }
             const auto humanise = static_cast<double>(plan.drumValues[static_cast<std::size_t>(drum::globalBase + drum::globalHumanise)]);
@@ -149,113 +331,8 @@ public:
         return true;
     }
 
-    // Legato: the voice slides to another note without starting again
-    // (Prisme only; the others start it again).
-    bool retarget(const PolySynthGraphPlan& plan, const int midiNote, const float velocity, const double sampleRate) noexcept
-    {
-        if (prismPlaying_ && prism_.active()) {
-            prism_.retarget(plan.prismValues, std::clamp(midiNote + plan.transposeSemitones, 0, 127), velocity);
-            return true;
-        }
-        if (familyPlaying_ && family_.active()) {
-            family_.retarget(plan.synthValues, std::clamp(midiNote + plan.transposeSemitones, 0, 127), velocity);
-            return true;
-        }
-        return startNote(plan, midiNote, velocity, sampleRate);
-    }
-
-    // The choke group whose notes cut this voice (a sampler's open hat), 0: none.
-    [[nodiscard]] int chokedBy(const PolySynthGraphPlan& plan) const noexcept
-    {
-        // Silex's open hat: cut by a closed or a pedal hat.
-        if (familyPlaying_ && familyModel_ == synth::Model::silex && isActive())
-            return synth::silexChokeGroupOf(familyNote_) == 1 && familyNote_ == synth::silexOpenHat ? 1 : 0;
-        if (prismPlaying_ || kickPlaying_ || familyPlaying_ || !isActive())
-            return 0;
-        return source_.samplerOffBy(plan);
-    }
-
-    // Where a voice's pitch is now, in semitones (a glide in progress); -1 silent.
-    // As the keys play it, before the plan's transposition: what startNote
-    // takes as glideFrom (it transposes it again).
-    [[nodiscard]] double currentPitch() const noexcept
-    {
-        if (prismPlaying_ && prism_.active())
-            return prism_.currentPitch() - transposeSemitones_;
-        if (familyPlaying_ && family_.active())
-            return family_.currentPitch() - transposeSemitones_;
-        if (kickPlaying_)
-            return static_cast<double>(kickNote_ - transposeSemitones_);
-        return noteFrequency_ > 0.0 ? notePitch_ + glideOffset_ : -1.0;
-    }
-
-    // Gives way to the next note of a line played one note at a time: a
-    // short fade, whatever its own release (a one-shot too).
-    void fadeOut(const double seconds) noexcept
-    {
-        if (kickPlaying_) {
-            // A kick cut by the next: quickly, so the two do not flam.
-            kickFadeStep_ = 1.0 / (std::clamp(seconds, 0.001, 0.01) * kickRate_);
-            return;
-        }
-        if (prismPlaying_) {
-            prism_.release();
-            return;
-        }
-        if (familyPlaying_) {
-            // A drum of Silex plays out whatever the key does: cut, it goes.
-            if (familyModel_ == synth::Model::silex)
-                family_.kill();
-            else
-                family_.release();
-            return;
-        }
-        if (stage_ == Stage::idle)
-            return;
-        if (stage_ == Stage::tail)
-            return;
-        fadeSeconds_ = std::max(0.001, seconds);
-        if (stage_ != Stage::release)
-            source_.releaseNote(false);
-        stage_ = Stage::release;
-        oneShot_ = false;
-    }
-
-    // A note-off: the release runs when a tail is allowed, else silence now.
-    void stopNote(const bool allowTailOff) noexcept
-    {
-        if (kickPlaying_) {
-            if (!allowTailOff)
-                clear();
-            return;
-        }
-        if (prismPlaying_) {
-            if (allowTailOff)
-                prism_.release();
-            else
-                clear();
-            return;
-        }
-        if (familyPlaying_) {
-            if (allowTailOff)
-                family_.release();
-            else
-                clear();
-            return;
-        }
-        if (allowTailOff && oneShot_ && stage_ != Stage::idle)
-            return;
-        if (allowTailOff && (stage_ == Stage::release || stage_ == Stage::tail))
-            return;
-        if (allowTailOff && stage_ != Stage::idle) {
-            stage_ = Stage::release;
-            source_.releaseNote();
-        } else {
-            clear();
-        }
-    }
-
-    void clear() noexcept
+    // The note, not the tail of the one before it.
+    void silence() noexcept
     {
         prism_.kill();
         prismPlaying_ = false;
@@ -274,24 +351,7 @@ public:
         source_.reset();
     }
 
-    // What it plays now, for an interface to show: its modulated settings,
-    // LFOs and envelopes (Prisme and the synth family; false for the others).
-    bool live(VoiceLive& out) const noexcept
-    {
-        if (!isActive())
-            return false;
-        if (prismPlaying_) {
-            prism_.live(out);
-            return true;
-        }
-        if (familyPlaying_) {
-            out = family_.live();
-            return true;
-        }
-        return false;
-    }
-
-    [[nodiscard]] bool isActive() const noexcept
+    [[nodiscard]] bool sounding() const noexcept
     {
         if (prismPlaying_)
             return prism_.active();
@@ -302,19 +362,9 @@ public:
         return stage_ != Stage::idle && noteFrequency_ > 0.0;
     }
 
-    // Renders `count` samples from `startSample`, added into each of the
-    // `channelCount` channels. False once the voice is silent — the plan
-    // disabled, or the release done — so the host can free it.
-    bool render(const PolySynthGraphPlan& plan, float* const* channels,
-                const int channelCount, const int startSample, const int count,
-                const double sampleRate) noexcept
+    bool renderNote(const PolySynthGraphPlan& plan, float* const* channels, const int channelCount, const int startSample,
+                    const int count, const double sampleRate) noexcept
     {
-        if (!isActive())
-            return false;
-        if (!plan.enabled) {
-            clear();
-            return false;
-        }
         if (prismPlaying_)
             return renderPrism(plan, channels, channelCount, startSample, count, sampleRate);
         if (familyPlaying_)
@@ -334,9 +384,10 @@ public:
             drumTune = shaping.semitones;
             drumFade = shaping.decaySeconds > 0.0 ? std::exp(-1.0 / (shaping.decaySeconds * rate)) : 1.0;
         }
-        // The expression and the glide: the pitch as a ratio (again every 16
-        // samples while it slides), the gain ramped over the block.
-        auto pitchRatio = std::pow(2.0, (expressionPitch_ + glideOffset_ + drumTune) / 12.0);
+        // The expression, the wheel and the glide: the pitch as a ratio (again
+        // every 16 samples while it slides), the gain ramped over the block.
+        const auto bend = expressionPitch_ + wheel() + drumTune;
+        auto pitchRatio = std::pow(2.0, (bend + glideOffset_) / 12.0);
         auto frequency = noteFrequency_ * pitchRatio;
         source_.setPitchRatio(pitchRatio);
         const auto gainStep = (expressionGain_ - currentGain_) / std::max(1, count);
@@ -365,7 +416,7 @@ public:
                 if ((glideStep_ > 0.0 && glideOffset_ < 0.0) || (glideStep_ < 0.0 && glideOffset_ > 0.0) || glideStep_ == 0.0)
                     glideOffset_ = 0.0;
                 if ((sample & 15) == 0 || glideOffset_ == 0.0) {
-                    pitchRatio = std::pow(2.0, (expressionPitch_ + glideOffset_ + drumTune) / 12.0);
+                    pitchRatio = std::pow(2.0, (bend + glideOffset_) / 12.0);
                     frequency = noteFrequency_ * pitchRatio;
                     source_.setPitchRatio(pitchRatio);
                 }
@@ -393,7 +444,7 @@ public:
                 if (envelope_ <= 0.0001) {
                     // A sampler's release zones still sounding: they play out.
                     if (!source_.samplerTailing()) {
-                        clear();
+                        silence();
                         return false;
                     }
                     source_.endSamplerNote();
@@ -419,7 +470,7 @@ public:
                 if (drumming_) {
                     drumLevel_ *= drumFade;
                     if (drumLevel_ < 1.0e-4) {
-                        clear();
+                        silence();
                         return false;
                     }
                     left *= drumLeft * drumLevel_;
@@ -450,13 +501,64 @@ public:
         // A sound model ends by itself: its frames ran out, or its release
         // did; a sampler when its samples have played.
         if (source_.finished(plan)) {
-            clear();
+            silence();
             return false;
         }
         return true;
     }
 
-private:
+    // Before another note starts on this voice: the next few milliseconds of
+    // the one it plays, rendered now and faded, for render() to add under the
+    // new one. Audio thread: the room was made in prepare().
+    void keepTail(const PolySynthGraphPlan& plan, const double sampleRate) noexcept
+    {
+        if (tail_.empty() || !isActive() || !plan.enabled) {
+            tailLeft_ = 0;
+            return;
+        }
+        std::array<float*, 2> into { tail_.data(), tail_.data() + tailFrames_ };
+        // Taken twice within that time: what was left of the first goes on.
+        for (auto* channel : into) {
+            if (tailLeft_ > 0)
+                std::copy(channel + (tailFrames_ - tailLeft_), channel + tailFrames_, channel);
+            std::fill(channel + tailLeft_, channel + tailFrames_, 0.0f);
+        }
+        tailWide_ = !prismPlaying_ && !familyPlaying_;
+        if (sounding())
+            (void) renderNote(plan, into.data(), 2, 0, tailFrames_, sampleRate);
+        const auto step = 1.0f / static_cast<float>(tailFrames_ + 1);
+        for (int frame = 0; frame < tailFrames_; ++frame) {
+            const auto x = static_cast<float>(frame + 1) * step;
+            const auto gain = 1.0f - x * x * (3.0f - 2.0f * x);
+            into[0][frame] *= gain;
+            into[1][frame] *= gain;
+        }
+        tailLeft_ = tailFrames_;
+    }
+
+    void mixTail(float* const* channels, const int channelCount, const int startSample, const int count) noexcept
+    {
+        const auto frames = std::min(count, tailLeft_);
+        const auto* left = tail_.data() + (tailFrames_ - tailLeft_);
+        const auto* right = left + tailFrames_;
+        for (int channel = 0; channel < channelCount; ++channel) {
+            auto* out = channels[channel] + startSample;
+            if (channelCount == 1 || (channel > 1 && tailWide_))
+                for (int frame = 0; frame < frames; ++frame)
+                    out[frame] += 0.5f * (left[frame] + right[frame]);
+            else if (channel <= 1)
+                for (int frame = 0; frame < frames; ++frame)
+                    out[frame] += channel == 0 ? left[frame] : right[frame];
+        }
+        tailLeft_ -= frames;
+    }
+
+    // Where the wheel bends a voice that does not read it by itself.
+    [[nodiscard]] double wheel() const noexcept
+    {
+        return prismContext_ != nullptr ? static_cast<double>(prismContext_->pitchBend) * wheelSemitones : 0.0;
+    }
+
     // tail: the envelope closed, a sampler's release zones still playing.
     enum class Stage { idle, attack, decay, sustain, release, tail };
 
@@ -467,34 +569,59 @@ private:
         const auto& context = prismContext_ != nullptr ? *prismContext_ : defaultContext;
         prism_.setExpression(expressionPitch_, expressionGain_);
         if (plan.prismTables == nullptr || plan.waveform != PolyOscillatorWaveform::prism) {
-            clear();
+            silence();
             return false;
         }
-        auto alive = true;
-        if (channelCount >= 2) {
-            alive = prism_.render(plan.prismValues, *plan.prismTables, context, channels[0] + startSample,
-                                  channels[1] + startSample, count, std::max(1.0, sampleRate));
-        } else if (channelCount == 1) {
-            // One channel: the two summed, a block at a time.
-            float left[256];
-            float right[256];
-            for (int done = 0; done < count && alive; done += 256) {
-                const auto length = std::min(256, count - done);
-                std::fill(left, left + length, 0.0f);
-                std::fill(right, right + length, 0.0f);
-                alive = prism_.render(plan.prismValues, *plan.prismTables, context, left, right, length,
-                                      std::max(1.0, sampleRate));
-                for (int i = 0; i < length; ++i)
-                    channels[0][startSample + done + i] += 0.5f * (left[i] + right[i]);
-            }
-        }
-        if (!alive)
+        const auto alive = renderEngine(channels, channelCount, startSample, count, [&](float* left, float* right, const int length) {
+            return prism_.render(plan.prismValues, *plan.prismTables, context, left, right, length, std::max(1.0, sampleRate));
+        });
+        if (!alive) {
+            prism_.kill();
             prismPlaying_ = false;
+        }
         return alive;
     }
 
-    // A synth of the family: into the track's two channels, or a block at a
-    // time summed into one.
+    // An engine with two channels of its own, into the track's two; through a
+    // block aside when they are summed into one, or while it is being cut.
+    template <typename Engine>
+    bool renderEngine(float* const* channels, const int channelCount, const int startSample, const int count,
+                      Engine&& engine) noexcept
+    {
+        if (channelCount < 1)
+            return true;
+        if (channelCount >= 2 && cutStep_ <= 0.0)
+            return engine(channels[0] + startSample, channels[1] + startSample, count);
+        float left[256];
+        float right[256];
+        auto alive = true;
+        for (int done = 0; done < count && alive; done += 256) {
+            const auto length = std::min(256, count - done);
+            std::fill(left, left + length, 0.0f);
+            std::fill(right, right + length, 0.0f);
+            alive = engine(left, right, length);
+            if (cutStep_ > 0.0) {
+                for (int i = 0; i < length; ++i) {
+                    cutGain_ = std::max(0.0, cutGain_ - cutStep_);
+                    left[i] *= static_cast<float>(cutGain_);
+                    right[i] *= static_cast<float>(cutGain_);
+                }
+                alive = alive && cutGain_ > 0.0;
+            }
+            for (int i = 0; i < length; ++i) {
+                const auto at = startSample + done + i;
+                if (channelCount == 1) {
+                    channels[0][at] += 0.5f * (left[i] + right[i]);
+                } else {
+                    channels[0][at] += left[i];
+                    channels[1][at] += right[i];
+                }
+            }
+        }
+        return alive;
+    }
+
+    // A synth of the family.
     bool renderFamily(const PolySynthGraphPlan& plan, float* const* channels, const int channelCount, const int startSample,
                       const int count, const double sampleRate) noexcept
     {
@@ -502,27 +629,16 @@ private:
         const auto& context = prismContext_ != nullptr ? *prismContext_ : defaultContext;
         family_.setExpression(expressionPitch_, expressionGain_);
         if (plan.waveform != PolyOscillatorWaveform::family || plan.synthModel == synth::Model::none) {
-            clear();
+            silence();
             return false;
         }
-        auto alive = true;
-        if (channelCount >= 2) {
-            alive = family_.render(plan.synthValues, context, channels[0] + startSample, channels[1] + startSample, count,
-                                   std::max(1.0, sampleRate));
-        } else if (channelCount == 1) {
-            float left[256];
-            float right[256];
-            for (int done = 0; done < count && alive; done += 256) {
-                const auto length = std::min(256, count - done);
-                std::fill(left, left + length, 0.0f);
-                std::fill(right, right + length, 0.0f);
-                alive = family_.render(plan.synthValues, context, left, right, length, std::max(1.0, sampleRate));
-                for (int i = 0; i < length; ++i)
-                    channels[0][startSample + done + i] += 0.5f * (left[i] + right[i]);
-            }
-        }
-        if (!alive)
+        const auto alive = renderEngine(channels, channelCount, startSample, count, [&](float* left, float* right, const int length) {
+            return family_.render(plan.synthValues, context, left, right, length, std::max(1.0, sampleRate));
+        });
+        if (!alive) {
+            family_.kill();
             familyPlaying_ = false;
+        }
         return alive;
     }
 
@@ -532,9 +648,11 @@ private:
                     const int count, const double sampleRate) noexcept
     {
         if (plan.waveform != PolyOscillatorWaveform::kick) {
-            clear();
+            silence();
             return false;
         }
+        const auto semitones = expressionPitch_ + wheel();
+        kick_.setPitchRatio(semitones == 0.0 ? 1.0 : std::pow(2.0, semitones / 12.0));
         const auto rate = std::max(1.0, sampleRate);
         const auto gainStep = (expressionGain_ - currentGain_) / std::max(1, count);
         const auto level = static_cast<double>(plan.oscillatorLevel);
@@ -565,9 +683,21 @@ private:
                 alive = false;
         }
         if (!alive)
-            clear();
+            silence();
         return alive;
     }
+
+    // The note this voice was taken from, fading: its left then its right,
+    // and how much of it is still to play.
+    std::vector<float> tail_;
+    int tailFrames_ {};
+    int tailLeft_ {};
+    // Whether it also sounded past the first two channels.
+    bool tailWide_ {};
+    double rate_ { 48'000.0 };
+    // Prisme or a synth of the family being cut: its level going down.
+    double cutGain_ { 1.0 };
+    double cutStep_ {};
 
     prism::Voice prism_;
     const prism::Context* prismContext_ {};

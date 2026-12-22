@@ -68,7 +68,7 @@ Connect typed audio, MIDI and control ports, expose parameters and prepare prese
 - **Controllers:** learn MIDI/OSC mappings, gamepad or computer-keyboard controls, ranges, curves and bidirectional feedback.
 - **Project interchange:** readers for Ableton Live, Bitwig, Studio One, REAPER, FL Studio, Ardour, LMMS, Zrythm, DAWproject and AAF; fidelity varies. Read the import report and compare against a reference render.
 - **Sound library:** local folders and downloadable banks, categories, favourites and tempo/key filters; optional description search uses a separately downloaded model.
-- **AI assistant and automation:** **Help → AI assistant**, `cydawctl` and local MCP share 50 tools for Studio, graphs, Cinema, DJ Mix, Foundry and Plugin Workshop. Enable local MCP and copy its address to connect with the default **Free** profile. [Assistant and MCP guide](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/mcp).
+- **AI assistant and automation:** **Help → AI assistant**, `cydawctl` and local MCP share 50 tools for Studio, graphs, Cinema, DJ Mix, Foundry and Plugin Workshop. Enable local MCP, then copy its address and its token to connect; the **Free** profile needs the address alone. [Assistant and MCP guide](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/mcp).
 - **English and French:** application UI and illustrated documentation, with HTML navigation, search, images and diagrams.
 
 ## Sound banks and documentation

@@ -125,6 +125,12 @@ public:
     Voice& operator=(Voice&&) noexcept;
 
     void prepare(double sampleRate);
+    // One model only, for whoever plays no other (an exported instrument):
+    // the engines of all hold some 250 KiB a voice. Another one is silent
+    // until prepareModel() makes it ready, on the control thread, whatever
+    // the audio thread plays meanwhile.
+    void prepare(double sampleRate, Model only);
+    void prepareModel(Model model);
     // A note. glideFrom: the note it slides from (below 0: none).
     void start(Model model, const Values& values, int note, float velocity, double glideFrom, double sampleRate) noexcept;
     // Legato: the same voice slides to another note without starting again.

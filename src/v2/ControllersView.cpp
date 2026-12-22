@@ -616,7 +616,7 @@ bool Controllers::Impl::rawCombo(const char* id, std::string& value, const bool 
                         break;
                 }
                 newOscPort = port + 1;
-                value = addOsc(ui::Ls("Tablette OSC", "OSC tablet"), port, "127.0.0.1", 0).id;
+                value = addOsc(ui::Ls("Tablette OSC", "OSC tablet"), port, "127.0.0.1", 0, true).id;
                 picked = true;
             }
             ui::tooltip(L("Écoute un port UDP, sur cette machine et le réseau local", "Listens on a UDP port, on this machine and the local network"));
@@ -633,6 +633,12 @@ void Controllers::Impl::drawOscSettings(RawDevice& device)
     auto port = device.listenPort;
     ImGui::SetNextItemWidth(dp(80.0f));
     edited |= ImGui::InputInt(L("Écoute (port UDP)", "Listen (UDP port)"), &port, 0);
+    ImGui::SameLine(0.0f, dp(14.0f));
+    auto network = device.network;
+    if (ImGui::Checkbox(L("Réseau", "Network"), &network))
+        device.network = network, edited = true;
+    ui::tooltip(L("Cochée : une tablette ou un téléphone du réseau local peut piloter CyDAW. Décochée : seulement les programmes de cet ordinateur.",
+                  "On: a tablet or phone of the local network can control CyDAW. Off: only the programs of this computer."));
     ImGui::SameLine(0.0f, dp(14.0f));
     std::string hostName = device.sendHost.toStdString();
     if (inputText("##sendHost", hostName, dp(120.0f)))
@@ -1282,7 +1288,7 @@ void Controllers::Impl::drawRaw()
             ImGui::InputInt("##port", &newOscPort, 0);
             ImGui::SameLine();
             if (ImGui::Button(L("+ Point OSC", "+ OSC endpoint"))) {
-                selectedRaw = addOsc(newOscName, std::clamp(newOscPort, 1, 65'535), "127.0.0.1", 0).id;
+                selectedRaw = addOsc(newOscName, std::clamp(newOscPort, 1, 65'535), "127.0.0.1", 0, true).id;
                 ++newOscPort;
             }
             ui::tooltip(L("Écoute ce port UDP, sur cette machine et le réseau local", "Listens on this UDP port, on this machine and the local network"));

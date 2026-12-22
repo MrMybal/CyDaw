@@ -7,7 +7,7 @@ order: 3
 kind: guide
 previous: workspace
 next: midi
-sourceRevision: 5dadfcc015d8f81b
+sourceRevision: 6c1459e18735f554
 ---
 
 ## Vue d’ensemble {#overview}
@@ -25,7 +25,7 @@ Arrangement construit un morceau sur une timeline musicale commune. Les pistes a
 ## Ajouter pistes et clips {#clips}
 Utiliser le plus/menu Piste ou glisser les fichiers du Navigateur/explorateur. Un son déposé sur une piste audio devient un clip à cet instant. Utilisé sur une piste MIDI, il devient plutôt une source de sampler. Double-cliquer une piste MIDI vide crée un clip ; double-cliquer un clip ouvre l'Éditeur.
 
-Glisser un clip le déplace dans le temps ou sur une piste compatible. Ses bords le rognent. Scinder au curseur, dupliquer avec Ctrl+D et retirer avec Suppr. Ajouter des fondus aux raccords audio. Reverse inverse le temps ; la polarité change le signe de l'onde, une autre opération.
+Glisser un clip le déplace dans le temps ou sur une piste compatible. Ses bords le rognent. Scinder au curseur avec S (clips audio et MIDI), copier, couper et coller avec Ctrl+C, X et V, dupliquer avec Ctrl+D et retirer avec Suppr. Ctrl+Z reprend les gestes du Studio dans l'ordre où ils ont été faits, y compris une piste supprimée. Ajouter des fondus aux raccords audio. Reverse inverse le temps ; la polarité change le signe de l'onde, une autre opération.
 
 ## Enregistrer {#recording}
 

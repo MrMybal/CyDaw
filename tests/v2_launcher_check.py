@@ -20,10 +20,8 @@ Exit code 0 when all hold.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -33,21 +31,14 @@ import time
 import wave
 from pathlib import Path
 
+from control_port import exchange, free_port
+
 failures: list[str] = []
 port = 47827
 
 
 def request(command: dict) -> dict:
-    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as connection:
-        connection.settimeout(60)
-        connection.sendall((json.dumps(command) + "\n").encode("utf-8"))
-        data = b""
-        while not data.endswith(b"\n"):
-            chunk = connection.recv(1 << 20)
-            if not chunk:
-                break
-            data += chunk
-    return json.loads(data.decode("utf-8"))
+    return exchange(port, command, 60)
 
 
 def need(command: dict, what: str) -> dict:
@@ -84,6 +75,18 @@ def peak(name: str, seconds: float) -> float:
 
 def scenes(result: dict) -> dict:
     return {entry["track"]: entry["scene"] for entry in result.get("tracks", [])}
+
+
+def scene_launched(scene: int, what: str) -> dict:
+    """What plays once the scene is in: an order is said to be waiting (pending)
+    until the audio reaches it, a block later."""
+    result = need({"cmd": "launch_scene", "scene": scene}, what)
+    end = time.time() + 3.0
+    while any(entry["pending"] >= 0 for entry in result["tracks"]) and time.time() < end:
+        time.sleep(0.02)
+        result = need({"cmd": "launch_scene", "query": True}, what)
+    time.sleep(0.1)
+    return need({"cmd": "launch_scene", "query": True}, what)
 
 
 def scenario(scratch: Path) -> None:
@@ -125,7 +128,7 @@ def scenario(scratch: Path) -> None:
 
     # A's chord held while B is picked: it goes on sounding.
     silent()
-    launched = need({"cmd": "launch_scene", "scene": 0}, "scene 1")
+    launched = scene_launched(0, "scene 1")
     check(scenes(launched).get("A") == 0 and scenes(launched).get("B") == 0, f"scene 1 plays both clips ({scenes(launched)})")
     time.sleep(0.4)
     before = peak("A", 0.3)
@@ -138,14 +141,14 @@ def scenario(scratch: Path) -> None:
           f"A's held chord goes on when another track is picked ({before:.1f} dB before, {after:.1f} dB after)")
 
     # Scene 2: A plays its clip there, B's slot is empty: B stops.
-    launched = need({"cmd": "launch_scene", "scene": 1}, "scene 2")
+    launched = scene_launched(1, "scene 2")
     check(scenes(launched).get("A") == 1 and scenes(launched).get("B") == -1,
           f"an empty slot stops its track when its scene launches ({scenes(launched)})")
     # Its stop taken off: B goes on through scene 2.
     stop = need({"cmd": "slot_stop", "track": "B", "scene": 1, "stops": False}, "stop off")
     check(stop.get("stops") is False and stop.get("hasClip") is False, "an empty slot's stop is taken off")
-    need({"cmd": "launch_scene", "scene": 0}, "scene 1 again")
-    launched = need({"cmd": "launch_scene", "scene": 1}, "scene 2 again")
+    scene_launched(0, "scene 1 again")
+    launched = scene_launched(1, "scene 2 again")
     check(scenes(launched).get("A") == 1 and scenes(launched).get("B") == 0,
           f"without its stop, the track goes on through that scene ({scenes(launched)})")
     need({"cmd": "stop_launcher"}, "stop all")
@@ -280,7 +283,7 @@ def main() -> int:
     parser.add_argument("--exe", required=True)
     parser.add_argument("--port", type=int, default=47827)
     arguments = parser.parse_args()
-    port = arguments.port
+    port = free_port(arguments.port)
     environment = dict(os.environ, CYDAW_NO_RECOVERY="1")
     process = subprocess.Popen([str(Path(arguments.exe).resolve()), f"--control-port={port}", "--silent",
                                 "--window-size=1500x900"], env=environment, stdin=subprocess.DEVNULL,

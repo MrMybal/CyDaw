@@ -4,6 +4,7 @@
 #include <cydaw/engine/Modulators.h>
 #include <cydaw/engine/NativeDspCompiler.h>
 #include <cydaw/engine/NativeDspParameters.h>
+#include <cydaw/engine/SessionClock.h>
 
 #include <algorithm>
 #include <cmath>
@@ -12,6 +13,7 @@
 #include <queue>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace cydaw::native
 {
@@ -155,12 +157,24 @@ struct NativeDspRuntime::RuntimeState
         cydaw::engine::AudioProcessor *processor{};
         mutable cydaw::engine::NativeDspNode scratch;
         mutable bool touched{};
+        // What updateNodeParametersRealtime() last set, and the revision of
+        // liveParameters it was set over: newer than those, until others are
+        // published.
+        mutable cydaw::engine::NativeDspNodeParameters automated{};
+        mutable std::uint64_t automatedOver{};
     };
     std::vector<LiveNode> liveNodes;
     std::unordered_map<std::uint64_t, std::size_t> liveIndices;
     // Each live node's parameters as updateParameters() last set them, in
     // liveNodes' order.
     mutable cydaw::realtime::RtPublisher<std::vector<cydaw::engine::NativeDspNodeParameters>> liveParameters;
+    // Counts what is published there, from 1.
+    mutable std::atomic<std::uint64_t> liveRevision{1};
+    // The live nodes whose processors come from the graph before: a cable or
+    // a lane of it may have written to them until its last block, so the
+    // audio thread gives them their values at this one's first.
+    std::vector<std::size_t> kept;
+    mutable bool keptAreSet{};
 
     std::unique_ptr<cydaw::engine::AudioRenderPlan> plan;
     // Scratch buffers owned by the audio thread. They are mutable because the
@@ -283,16 +297,31 @@ void NativeDspRuntime::applyBypasses(cydaw::engine::AudioRenderPlan &plan, const
     plan.setBypasses(bypassed);
 }
 
-Result NativeDspRuntime::setGraph(const cydaw::engine::NativeDspGraph &graph)
+Result NativeDspRuntime::setGraph(const cydaw::engine::NativeDspGraph &graph, const bool fromSilence)
 {
     std::string error;
-    auto compiled = compile(graph, error);
+    std::shared_ptr<const RuntimeState> before;
+    cydaw::engine::NativeDspGraph beforeGraph;
+    if (!fromSilence)
+    {
+        const std::lock_guard lock(configurationLock_);
+        before = runtime_.current();
+        beforeGraph = graph_;
+    }
+    auto compiled = compile(graph, error, before.get(), beforeGraph);
     if (compiled == nullptr)
         return Result::fail(!error.empty() ? error : "Cannot compile the bus graph");
     {
         const std::lock_guard lock(configurationLock_);
         graph_ = graph;
+        const auto *const published = compiled.get();
         runtime_.store(std::move(compiled));
+        // Here too, for what is asked while nothing plays (a latency).
+        const auto current = runtime_.current();
+        if (current.get() == published)
+            for (const auto index : current->kept)
+                (void)cydaw::engine::updateNativeDspProcessorParameters(*current->liveNodes[index].processor,
+                                                                        current->audioDefinitions.at(current->liveNodes[index].id), false);
     }
     return Result::ok();
 }
@@ -338,6 +367,7 @@ Result NativeDspRuntime::updateParameters(const cydaw::engine::NativeDspGraph &g
             table->push_back(node != graph.nodes.end() ? node->parameters : live.scratch.parameters);
         }
         current->liveParameters.store(std::move(table));
+        current->liveRevision.fetch_add(1, std::memory_order_release);
     }
     if (current->plan != nullptr)
         applyBypasses(*current->plan, graph);
@@ -367,10 +397,14 @@ bool NativeDspRuntime::updateNodeParametersRealtime(const cydaw::engine::NativeD
     {
         // Called on the audio thread: keep its baseline beside the cable
         // scratch, so a modulation cannot undo another automated parameter.
+        // It holds for the blocks after this one, set again or not.
         if (const auto live = current->liveIndices.find(node.id); live != current->liveIndices.end())
         {
-            current->liveNodes[live->second].scratch.parameters = node.parameters;
-            current->liveNodes[live->second].touched = true;
+            const auto &kept = current->liveNodes[live->second];
+            kept.automated = node.parameters;
+            kept.automatedOver = current->liveRevision.load(std::memory_order_acquire);
+            kept.scratch.parameters = node.parameters;
+            kept.touched = true;
         }
         // Never the Replacer's instrument here: setting it takes a lock and
         // may free a plan (the audio thread calls this); its own path sets it.
@@ -410,14 +444,53 @@ int NativeDspRuntime::latencySamples() const noexcept
     }
 }
 
+bool NativeDspRuntime::quietInside() const noexcept
+{
+    const auto runtime = runtime_.read();
+    return runtime == nullptr || runtime->plan == nullptr || runtime->plan->loudestInside() < 1.0e-6f;
+}
+
+int NativeDspRuntime::latencySamplesRealtime() const noexcept
+{
+    const auto runtime = runtime_.read();
+    return runtime != nullptr && runtime->plan != nullptr ? static_cast<int>(runtime->plan->latencySamples()) : 0;
+}
+
+bool NativeDspRuntime::mayDelay(const std::uint64_t nodeId) const
+{
+    const auto runtime = runtime_.current();
+    if (runtime == nullptr)
+        return false;
+    const auto found = runtime->processors.find(nodeId);
+    return found != runtime->processors.end() && found->second != nullptr && found->second->maximumLatencySamples() > 0;
+}
+
+int NativeDspRuntime::latencyWith(const std::span<const cydaw::engine::NativeDspNode> nodes) const
+{
+    const auto runtime = runtime_.current();
+    if (runtime == nullptr || runtime->plan == nullptr)
+        return 0;
+    for (const auto &node : nodes)
+        if (const auto found = runtime->processors.find(node.id);
+            found != runtime->processors.end() && found->second != nullptr && found->second->maximumLatencySamples() > 0)
+            (void)cydaw::engine::updateNativeDspProcessorParameters(*found->second, node, false);
+    return static_cast<int>(runtime->plan->latencySamples());
+}
+
+void NativeDspRuntime::configure(const double sampleRate, const int maximumBlockSize, const int channelCount)
+{
+    const std::lock_guard lock(configurationLock_);
+    sampleRate_ = std::max(1.0, sampleRate);
+    maximumBlockSize_ = std::max(1, maximumBlockSize);
+    channelCount_ = std::clamp(channelCount, 1, 8);
+}
+
 void NativeDspRuntime::prepare(const double sampleRate, const int maximumBlockSize, const int channelCount)
 {
+    configure(sampleRate, maximumBlockSize, channelCount);
     cydaw::engine::NativeDspGraph graph;
     {
         const std::lock_guard lock(configurationLock_);
-        sampleRate_ = std::max(1.0, sampleRate);
-        maximumBlockSize_ = std::max(1, maximumBlockSize);
-        channelCount_ = std::clamp(channelCount, 1, 8);
         graph = graph_;
     }
     std::string error;
@@ -425,8 +498,9 @@ void NativeDspRuntime::prepare(const double sampleRate, const int maximumBlockSi
         runtime_.store(std::move(compiled));
 }
 
-std::shared_ptr<NativeDspRuntime::RuntimeState> NativeDspRuntime::compile(const cydaw::engine::NativeDspGraph &graph,
-                                                                          std::string &error) const
+std::shared_ptr<NativeDspRuntime::RuntimeState> NativeDspRuntime::compile(
+    const cydaw::engine::NativeDspGraph &graph, std::string &error, const RuntimeState *const before,
+    const cydaw::engine::NativeDspGraph &beforeGraph) const
 {
     using namespace cydaw::engine;
     if (graph.nodes.empty() || graph.outputNodeId == 0)
@@ -445,17 +519,47 @@ std::shared_ptr<NativeDspRuntime::RuntimeState> NativeDspRuntime::compile(const 
         channelCount = channelCount_;
     }
     auto runtime = std::make_shared<RuntimeState>();
+    const ProcessSpec spec{sampleRate, static_cast<std::uint32_t>(maximumBlockSize), static_cast<std::uint32_t>(channelCount)};
+    // The cards that go on: their processors are shared with the plan that
+    // plays, and left alone until this one does. The publisher's one reader
+    // finishes the old plan's block before it can see the new plan, and never
+    // comes back to the old: a processor is run by one of them at a time.
+    std::unordered_set<std::uint64_t> kept;
+    const auto stable = std::min(graph.firstGeneratedId, beforeGraph.firstGeneratedId);
+    const auto keeper = [&](const NativeDspNode &node) -> std::shared_ptr<AudioProcessor> {
+        if (before == nullptr || before->plan == nullptr || !(before->plan->spec() == spec) || node.id >= stable)
+            return {};
+        const auto was = before->audioDefinitions.find(node.id);
+        if (was == before->audioDefinitions.end() || !canKeepNativeDspProcessor(was->second, node))
+            return {};
+        auto processor = before->plan->processor(node.id);
+        if (processor != nullptr)
+            kept.insert(node.id);
+        return processor;
+    };
     auto compiled = compileNativeDspGraph(
-        graph, {sampleRate, static_cast<std::uint32_t>(maximumBlockSize), static_cast<std::uint32_t>(channelCount)},
+        graph, spec,
         [&runtime](const NativeDspNode &node, AudioProcessor *processor) {
             runtime->processors.emplace(node.id, processor);
-        });
+        },
+        keeper);
     if (!compiled)
     {
         error = std::string(compiled.message);
         return {};
     }
     runtime->plan = std::move(compiled.plan);
+    // A card switched off is so from the first block, not faded out of what it
+    // would sound like; one that goes on is faded from where it was.
+    {
+        auto from = graph;
+        std::erase_if(from.bypasses, [&kept](const auto &bypass) { return kept.contains(bypass.node); });
+        for (const auto &bypass : beforeGraph.bypasses)
+            if (kept.contains(bypass.node))
+                from.bypasses.push_back(bypass);
+        applyBypasses(*runtime->plan, from);
+        runtime->plan->settleBypasses();
+    }
     applyBypasses(*runtime->plan, graph);
     runtime->sampleRate = sampleRate;
     runtime->modulations = graph.modulations;
@@ -473,6 +577,8 @@ std::shared_ptr<NativeDspRuntime::RuntimeState> NativeDspRuntime::compile(const 
             if (isControlOnly(node.kind) || processor == runtime->processors.end() || processor->second == nullptr)
                 continue;
             runtime->liveIndices.emplace(node.id, runtime->liveNodes.size());
+            if (kept.contains(node.id))
+                runtime->kept.push_back(runtime->liveNodes.size());
             runtime->liveNodes.push_back({node.id, processor->second, node, false});
             table->push_back(node.parameters);
         }
@@ -620,7 +726,7 @@ void NativeDspRuntime::evaluateControls(const RuntimeState &runtime, const int n
     const auto seconds = static_cast<double>(numSamples) / std::max(1.0, runtime.sampleRate);
     const auto tempo = std::max(1.0, sessionTempo());
     const auto locked = sessionPlaying() && std::isfinite(timelineSeconds);
-    const auto beats = locked ? std::max(0.0, timelineSeconds) * tempo / 60.0 : 0.0;
+    const auto beats = locked ? cydaw::engine::SessionClock::beatAt(timelineSeconds, tempo) : 0.0;
     const auto &notes = notes_;
     const auto random = [](ControlNode &control) {
         auto &seed = control.seed;
@@ -1020,19 +1126,27 @@ void NativeDspRuntime::applyParameters(const RuntimeState &runtime, const double
 {
     const auto lanes = automation_.read();
     const auto automated = lanes != nullptr && std::isfinite(timelineSeconds);
-    if (runtime.parameterBindings.empty() && !automated)
+    const auto setKept = !runtime.keptAreSet && !runtime.kept.empty();
+    if (runtime.parameterBindings.empty() && !automated && !setKept)
         return;
     const auto live = runtime.liveParameters.read();
-    const auto parametersOf = [&runtime, &live](const std::size_t index) -> cydaw::engine::NativeDspNodeParameters & {
+    const auto revision = runtime.liveRevision.load(std::memory_order_acquire);
+    const auto parametersOf = [&runtime, &live, revision](const std::size_t index) -> cydaw::engine::NativeDspNodeParameters & {
         const auto &node = runtime.liveNodes[index];
         if (!node.touched)
         {
-            if (live != nullptr && index < live->size())
+            if (node.automatedOver == revision)
+                node.scratch.parameters = node.automated;
+            else if (live != nullptr && index < live->size())
                 node.scratch.parameters = (*live)[index];
             node.touched = true;
         }
         return node.scratch.parameters;
     };
+    if (setKept)
+        for (const auto index : runtime.kept)
+            (void)parametersOf(index);
+    runtime.keptAreSet = true;
     if (automated)
         for (const auto &lane : *lanes)
         {
@@ -1043,7 +1157,7 @@ void NativeDspRuntime::applyParameters(const RuntimeState &runtime, const double
             auto seconds = timelineSeconds;
             if (lane.clipStartSeconds >= 0.0)
             {
-                seconds -= lane.clipStartSeconds;
+                seconds += clipClockOffset_ - lane.clipStartSeconds;
                 if (seconds < 0.0)
                     continue;
                 if (lane.clipLengthSeconds > 0.0)
@@ -1118,13 +1232,15 @@ bool NativeDspRuntime::process(PlanarBuffer &buffer, const int startSample, cons
         std::copy_n(buffer.getReadPointer(static_cast<int>(channel), startSample), frames, input.channel(channel));
     cydaw::engine::ProcessContext context;
     context.transport.beatsPerMinute = sessionTempo();
+    context.transport.timeSignatureNumerator = cydaw::engine::SessionClock::numerator();
+    context.transport.timeSignatureDenominator = cydaw::engine::SessionClock::denominator();
     // Where the block is in the bars, when the transport plays (a delay or
     // a repeat that follows the beat).
     if (sessionPlaying() && std::isfinite(timelineSeconds))
     {
         context.transport.state = cydaw::engine::PlaybackState::playing;
         context.transport.quarterNotePosition =
-            std::max(0.0, timelineSeconds) * context.transport.beatsPerMinute / 60.0;
+            cydaw::engine::SessionClock::beatAt(timelineSeconds, context.transport.beatsPerMinute);
         context.transport.samplePosition = static_cast<std::int64_t>(std::max(0.0, timelineSeconds) * sampleRate_);
     }
     // The extra inputs a track is routed into, copied as the main one is.

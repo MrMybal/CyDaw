@@ -6,6 +6,7 @@
 #include <cydaw/base/Text.h>
 #include "ProjectImport.h"
 #include "ProjectImportShared.h"
+#include <cydaw/base/PathTrust.h>
 
 #include <map>
 
@@ -165,13 +166,13 @@ private:
             return {};
         if (const auto found = resolveProjectAudioFile(folder_, path); found != cydaw::base::File())
             return found;
-        if (!cydaw::base::File::isAbsolutePath(path))
+        if (!cydaw::base::File::isAbsolutePath(path) && !cydaw::base::path_trust::isNetworkPath(path))
             for (const auto& root : { cydaw::base::File::getSpecialLocation(cydaw::base::File::globalApplicationsDirectory).getChildFile("LMMS/data/samples"),
                                       cydaw::base::File::getSpecialLocation(cydaw::base::File::userDocumentsDirectory).getChildFile("lmms/samples"),
                                       cydaw::base::File("/usr/share/lmms/samples") })
                 if (const auto candidate = root.getChildFile(path); candidate.existsAsFile())
                     return candidate;
-        out_.missingFiles.addIfNotAlreadyThere(written);
+        reportMissing(out_, folder_, path);
         return {};
     }
 

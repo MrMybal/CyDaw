@@ -19,6 +19,7 @@
 #include "IsolatedPluginHost.h"
 #include "VirtualAudioBus.h"
 
+#include <cydaw/audio/Transport.h>
 #include <cydaw/engine/AutomationCurve.h>
 #include <cydaw/engine/AudioBuffer.h>
 #include <cydaw/engine/AudioAnalysis.h>
@@ -26,6 +27,7 @@
 #include <cydaw/engine/PolySynthGraph.h>
 #include <cydaw/engine/TempoMap.h>
 #include <cydaw/engine/VoiceLive.h>
+#include <cydaw/realtime/RenderCrew.h>
 #include <cydaw/realtime/RtPublisher.h>
 #include <cydaw/realtime/SpscRing.h>
 
@@ -163,12 +165,18 @@ public:
     static constexpr std::size_t maximumPluginCount = 8;
 
     explicit GainPanAudioSource(cydaw::audio::AudioSource& input) noexcept;
-    GainPanAudioSource(cydaw::audio::AudioSource& input,
-                       const std::atomic<double>& timelinePosition) noexcept;
+    // With where the block `input` has just rendered lies on the timeline.
+    GainPanAudioSource(cydaw::audio::AudioSource& input, const cydaw::audio::BlockTimeline& timeline) noexcept;
     explicit GainPanAudioSource(cydaw::audio::AudioTransportSource& input) noexcept;
     ~GainPanAudioSource() override;
 
-    void setExternalTimeline(const std::atomic<double>* clock) noexcept { modeTimeline_ = clock; }
+    // The song, for the plug-ins (a launched clip has a time of its own).
+    void setGate(const cydaw::audio::TransportGate* gate) noexcept { gate_ = gate; }
+    // A mode's session in place of the track's transport.
+    void setExternalTimeline(const cydaw::audio::BlockTimeline* timeline) noexcept { external_ = timeline; }
+    // How late what enters its devices is (what is routed into it, its
+    // instrument): its lanes are read that far behind the transport.
+    void setSourceLatency(int samples) noexcept { sourceLatency_.store(std::max(0, samples), std::memory_order_relaxed); }
     void setExternalInput(cydaw::audio::AudioSource* source) noexcept { externalInput_.store(source); }
     void setGain(float linearGain) noexcept;
     void setPan(float pan) noexcept;
@@ -188,7 +196,11 @@ public:
     // mono track's is applied where the mixer spreads it.
     void setChannelCount(int channels) noexcept;
     [[nodiscard]] int channelCount() const noexcept { return graphChannelCount_; }
-    void setAutomation(std::shared_ptr<const std::vector<GainAutomationPoint>> automation);
+    // Its volume lane, in one of several slots: what a launched clip brings
+    // is ready before it plays, and heard with its first note.
+    static constexpr std::size_t automationSlots = 3;
+    void setAutomation(std::shared_ptr<const std::vector<GainAutomationPoint>> automation, std::size_t slot = 0);
+    void selectAutomation(std::size_t slot) noexcept { automationSlot_.store(slot, std::memory_order_relaxed); }
     // A pan lane (values -1..1 in the points' valueDb), on the same clock as
     // the volume's; empty: the pan knob.
     void setPanAutomation(std::shared_ptr<const std::vector<GainAutomationPoint>> lane);
@@ -244,6 +256,10 @@ public:
     {
         nativeGraph_.setAutomation(std::move(lanes));
     }
+    [[nodiscard]] bool nativeResting() const noexcept
+    {
+        return nativeGraphSet_.load(std::memory_order_acquire) && nativeGraph_.resting();
+    }
     [[nodiscard]] bool readNodeTap(std::uint64_t nodeId, bool input,
                                    cydaw::engine::AudioAnalysisFrame& frame) const noexcept
     {
@@ -254,13 +270,21 @@ public:
                                          int maximumBlockSize,
                                          int channelCount,
                                          std::size_t* pluginIndex = nullptr);
-    cydaw::base::Result reloadPlugin(std::size_t pluginIndex, double sampleRate, int blockSize, int channels);
+    // A slot whose plug-in is not started (IsolatedPluginHost::setOffline).
+    [[nodiscard]] cydaw::base::Result addPluginHost(std::unique_ptr<IsolatedPluginHost> host, std::size_t* pluginIndex = nullptr);
+    // Started again, from `from` when it is named (the plug-in found
+    // elsewhere), with its state unless it is to start afresh. A plug-in
+    // that refuses its state is not put in the slot: the state is kept.
+    cydaw::base::Result reloadPlugin(std::size_t pluginIndex, double sampleRate, int blockSize, int channels,
+                                     const cydaw::base::File& from = {}, bool keepState = true);
     // whileHeld: run while no block plays the plug-ins (their automation
     // lanes renumbered with them).
     void removePlugin(std::size_t pluginIndex, const std::function<void()>& whileHeld = {});
     void clearPlugins();
     [[nodiscard]] bool movePlugin(std::size_t pluginIndex, int direction, const std::function<void()>& whileHeld = {});
     void pollPluginHealth();
+    // Their settings found changed since the last call (IsolatedPluginHost).
+    [[nodiscard]] bool takePluginEdits();
     // The device's rate or block size changed: the workers started with
     // others start again (their state kept). Whether one did.
     bool followDevice(double sampleRate, int blockSize, int channels);
@@ -311,12 +335,12 @@ public:
     // Updated only with the device callback stopped or its lock held.
     void setBounceTap(MasterOutputAudioSource* tap, bool preFader) noexcept
     {
-        bounceTap_ = tap;
+        bounceTap_.store(tap, std::memory_order_release);
         bouncePreFader_ = preFader;
     }
 
 private:
-    MasterOutputAudioSource* bounceTap_ {};
+    std::atomic<MasterOutputAudioSource*> bounceTap_ {};
     bool bouncePreFader_ {};
     std::array<const cydaw::audio::SampleBuffer<float>*, maximumBuses> routedInputs_ {};
     int routedSamples_ {};
@@ -326,22 +350,33 @@ private:
     bool preFaderValid_ {};
     AudioDelayLine inputDelay_;
     [[nodiscard]] bool processNativeDspGraph(
-        const cydaw::audio::AudioSourceChannelInfo& bufferToFill) noexcept;
+        const cydaw::audio::AudioSourceChannelInfo& bufferToFill, const cydaw::audio::BlockTimeline& timeline) noexcept;
+    void processPlugins(const cydaw::audio::AudioSourceChannelInfo& bufferToFill, bool timed, int& late) noexcept;
+    // Its gain, its balance and their lanes (`timeline`: where the block lies
+    // there, null when it has none).
+    void applyLevels(const cydaw::audio::AudioSourceChannelInfo& bufferToFill, const cydaw::audio::BlockTimeline* timeline) noexcept;
     void publishAnalysisFrame(
         const cydaw::audio::AudioSourceChannelInfo& bufferToFill) noexcept;
 
     std::atomic<cydaw::audio::AudioSource*> externalInput_ {};
     cydaw::audio::AudioSource& input_;
-    cydaw::audio::AudioTransportSource* transport_ {};
-    const std::atomic<double>* timelinePosition_ {};
-    const std::atomic<double>* modeTimeline_ {};
+    const cydaw::audio::BlockTimeline* timeline_ {};
+    const cydaw::audio::BlockTimeline* external_ {};
+    const cydaw::audio::TransportGate* gate_ {};
+    cydaw::audio::TimelineTrail trail_;
+    std::atomic<int> sourceLatency_ {};
+    // Each channel's level as the last block left it, and the volume lane's.
+    std::array<float, LatencyCompensatingAudioSource::maximumChannelCount> levels_ {};
+    bool levelsSet_ {};
+    std::vector<float> laneGains_ = std::vector<float>(512);
     std::atomic<float> gain_ { 1.0f };
     std::atomic<float> pan_ {};
     std::atomic<float> soundInLevel_ {};
     // Automation lanes are rebuilt on the message thread and borrowed by the
     // callback: a lane edit during playback must never free the old vector
     // inside the block that is still reading it.
-    cydaw::realtime::RtPublisher<std::vector<GainAutomationPoint>> automation_;
+    std::array<cydaw::realtime::RtPublisher<std::vector<GainAutomationPoint>>, automationSlots> automation_;
+    std::atomic<std::size_t> automationSlot_ {};
     cydaw::realtime::RtPublisher<std::vector<GainAutomationPoint>> panAutomation_;
     std::atomic<float> automatedPan_ {};
     std::atomic<bool> panAutomated_ {};
@@ -363,6 +398,7 @@ private:
     std::array<std::unique_ptr<IsolatedPluginHost>, maximumPluginCount> pluginHosts_;
     // The device format each slot's worker was last started again for.
     std::array<std::pair<double, int>, maximumPluginCount> followTried_ {};
+    std::uint64_t pluginEditsSeen_ {};
     // The loudest each plug-in gave out since asked (two channels), for the
     // device panel's meters.
     std::array<std::atomic<float>, maximumPluginCount * 2> pluginPeaks_ {};
@@ -371,6 +407,7 @@ private:
     std::atomic<int> pluginCallbacksInFlight_ {};
     cydaw::realtime::SpscRing<cydaw::engine::AudioAnalysisFrame, 8> analysisFrames_;
     cydaw::engine::AnalysisWaveformRing analysisRing_;
+    cydaw::engine::LevelGatherer gathered_;
     std::uint64_t analysisSequence_ {};
     double sampleRate_ { 48'000.0 };
 };
@@ -398,6 +435,9 @@ public:
         int channels { 2 };                // the destination's format
         int hardware { -1 };               // a slot of the plan's hardware outputs
         std::uint32_t instrumentBus {};    // 0: track output, otherwise a plugin output port
+        // The level it was heard at, where the next one starts from; kept
+        // from a plan to the next. The audio thread's.
+        std::shared_ptr<float> heard;
     };
     struct Entry {
         cydaw::audio::AudioSource* source {};
@@ -406,6 +446,9 @@ public:
         std::vector<Output> outputs;       // empty: the master
         int channels { 2 };                // its own format
         int captureLatency {};
+        // How many tracks its sound goes through before it at most: those of
+        // one level do not wait for each other.
+        int level {};
     };
     // An output bus tracks go to directly: its channels, and whether they
     // join before its effects or after them.
@@ -437,9 +480,19 @@ public:
     [[nodiscard]] const cydaw::audio::SampleBuffer<float>* directOutput(std::uint64_t busId, int numSamples,
                                                                bool beforeEffects) noexcept override;
     void finishDirectOutputs() noexcept override { directSamples_ = 0; }
+    // How many threads render beside the callback's (0: it does it all).
+    // They help only with what costs more than waking them; what is heard is
+    // the same to the sample.
+    void setHelpers(int count);
+    [[nodiscard]] int helpers() const noexcept { return helpers_.load(std::memory_order_relaxed); }
+    // Of the last block's tracks, how many were rendered beside each other.
+    [[nodiscard]] int renderedTogether() const noexcept { return together_.load(std::memory_order_relaxed); }
 
 private:
     [[nodiscard]] int indexOf(const cydaw::audio::AudioSource* source) const noexcept;
+    // A track's own sound, into its buffer: on any of the threads.
+    void renderInput(int index, RoutedInputReceiver* receiver, int channels, int frames) noexcept;
+    struct Batch;
 
     cydaw::base::CriticalSection lock_;
     OfflineTap offlineTap_;
@@ -463,6 +516,17 @@ private:
     double sampleRate_ { 48'000.0 };
     int blockSize_ { 512 };
     bool prepared_ {};
+    // One track of the level being rendered.
+    struct Turn {
+        int input {};
+        const Entry* entry {};
+    };
+    std::vector<Turn> turns_;    // in the plan's order
+    std::vector<int> longest_;   // the same, the longest first
+    std::vector<float> cost_;    // what each input took lately, in microseconds
+    cydaw::realtime::RenderCrew crew_;
+    std::atomic<int> helpers_ {};
+    std::atomic<int> together_ {};
 };
 
 class InputRecorder final : public cydaw::audio::DeviceCallback {
@@ -470,25 +534,24 @@ public:
     InputRecorder();
     ~InputRecorder() override;
 
-    [[nodiscard]] cydaw::base::Result start(const cydaw::base::File& destination,
-                                     double startDelaySeconds = 0.0);
-    void scheduleStop(double delaySeconds);
+    // The take begins with the first block the song plays. What comes in is
+    // `latencySamples` behind what is heard being played along with: so many
+    // frames are left out, and its first one belongs to takeStart().
+    [[nodiscard]] cydaw::base::Result start(const cydaw::base::File& destination, int latencySamples = 0);
     void stop();
     [[nodiscard]] bool isRecording() const noexcept;
-    [[nodiscard]] bool hasSession() const noexcept;
-    [[nodiscard]] bool hasStarted() const noexcept;
-    [[nodiscard]] bool stopPending() const noexcept;
-    [[nodiscard]] bool recordingComplete() const noexcept;
+    // Where the last take begins on the song, in seconds, once it has.
+    [[nodiscard]] std::optional<double> takeStart() const noexcept;
     [[nodiscard]] int droppedBlockCount() const noexcept;
+    // Where the block just rendered lies (called after the mix).
+    void setTimeline(const cydaw::audio::BlockTimeline* timeline) noexcept { timeline_ = timeline; }
     void setInputBus(
         std::optional<VirtualAudioBus> bus,
         cydaw::engine::NativeDspGraph graph = makePassthroughAudioGraph());
     // Where the input buses are taken as they are heard (the router runs
-    // them in the callback before this one), and which side of their effects.
+    // them earlier in the same callback), and which side of their effects.
     void setRouter(const VirtualBusRouter* router) noexcept { router_ = router; }
     void setAfterEffects(bool afterEffects) noexcept { afterEffects_.store(afterEffects, std::memory_order_release); }
-    [[nodiscard]] static cydaw::base::Result selfTestScheduledRecording(
-        const cydaw::base::File& destination);
 
     void audioDeviceIOCallbackWithContext(const float* const* inputChannelData,
                                           int numInputChannels,
@@ -507,11 +570,11 @@ private:
     std::atomic<int> inputChannelCount_ {};
     std::atomic<int> recordingChannelCount_ {};
     std::atomic<int> droppedBlocks_ {};
-    std::atomic<std::int64_t> samplesUntilStart_ {};
-    std::atomic<std::int64_t> samplesUntilStop_ { -1 };
-    std::atomic<bool> started_ {};
-    std::atomic<bool> stopPending_ {};
-    std::atomic<bool> recordingComplete_ {};
+    const cydaw::audio::BlockTimeline* timeline_ {};
+    std::atomic<double> takeStart_ {};
+    std::atomic<bool> begun_ {};
+    std::atomic<int> latency_ {};
+    int leftOut_ {}; // the audio thread's: frames still to leave out
     cydaw::realtime::RtPublisher<VirtualAudioBus> inputBus_;
     const VirtualBusRouter* router_ {};
     std::atomic<bool> afterEffects_ { true };
@@ -592,11 +655,13 @@ private:
 
 class MasterOutputAudioSource final : public cydaw::audio::AudioSource {
 public:
-    explicit MasterOutputAudioSource(cydaw::audio::AudioSource& input);
+    MasterOutputAudioSource(cydaw::audio::AudioSource& input, cydaw::audio::TransportGate& gate);
     ~MasterOutputAudioSource() override;
 
     // What the mix is late by (its tracks' compensation, the master's own
     // devices) is skipped, so the file starts with the song's first sample.
+    // It begins with the first block that has taken what is asked of the
+    // transport in the same TransportGate::Together.
     [[nodiscard]] cydaw::base::Result startCapture(const cydaw::base::File& destination,
                                              double durationSeconds, int skipSamples = 0);
     // Control only, after capture publication is detached; includes final I/O status.
@@ -619,14 +684,35 @@ public:
     cydaw::base::Result updateChainParameters(const cydaw::engine::NativeDspGraph& graph);
     [[nodiscard]] NativeDspRuntime& chain() noexcept { return chain_; }
     [[nodiscard]] const NativeDspRuntime& chain() const noexcept { return chain_; }
-    // The master's own clock (seconds, as the timeline counts them), which
-    // runs while the transport plays: what its launcher clip's automation
-    // follows.
-    void setClock(double seconds) noexcept { clock_.store(seconds, std::memory_order_relaxed); }
-    void setClockRunning(bool running) noexcept { clockRunning_.store(running, std::memory_order_release); }
+    // ---- The session's transport: every track follows it ----
+    void play(bool on) noexcept { control_.play(on); }
+    void seek(double seconds) noexcept { control_.seek(seconds); }
+    [[nodiscard]] bool plays() const noexcept { return control_.plays(); }
+    // Where the song is and what the session's clock says, together: the
+    // clock is set where the song is sent, then goes on over the loop's
+    // returns. It counts frames at `rate`.
+    struct Place {
+        double song {};
+        std::int64_t clock {};
+        double rate { 48'000.0 };
+    };
+    [[nodiscard]] Place place() const noexcept;
+    // Where the song is as something is heard, played or let go: at that
+    // moment of the steady clock, `lateSeconds` before. Any thread.
+    [[nodiscard]] double songAt(std::uint64_t nanoseconds, double lateSeconds) const noexcept;
+    // The block being rendered, or rendered last. The audio thread's.
+    [[nodiscard]] const cydaw::audio::BlockTimeline& block() const noexcept { return block_; }
+    // The clock in seconds: what the master's launcher clip follows.
+    [[nodiscard]] double clock() const noexcept
+    {
+        const auto now = place();
+        return static_cast<double>(now.clock) / now.rate;
+    }
+    // A mode's session in place of the transport.
+    void setExternalTimeline(const cydaw::audio::BlockTimeline* timeline) noexcept { external_ = timeline; }
+    // How late the tracks' mix is: the master's lanes are read that far behind.
+    void setMixLatency(int samples) noexcept { mixLatency_.store(std::max(0, samples), std::memory_order_relaxed); }
     void setTempoMap(const std::shared_ptr<const cydaw::engine::TempoMap>& tempo) { tempo_.store(tempo); }
-    [[nodiscard]] double clock() const noexcept { return clock_.load(std::memory_order_relaxed); }
-    [[nodiscard]] bool clockRunning() const noexcept { return clockRunning_.load(std::memory_order_acquire); }
     // How late the master's devices make the mix (look-aheads).
     [[nodiscard]] int chainLatencySamples() const noexcept
     {
@@ -640,15 +726,38 @@ public:
 private:
     void publishAnalysisFrame(
         const cydaw::audio::AudioSourceChannelInfo& bufferToFill) noexcept;
+    // Where the block lies on the song: orders taken, the loop followed.
+    [[nodiscard]] cydaw::audio::BlockTimeline nextBlock(int frames, double rate) noexcept;
+    void blockDone(int frames, double rate) noexcept;
+    // Its devices and its fader.
+    void processMaster(const cydaw::audio::AudioSourceChannelInfo& bufferToFill, double rate) noexcept;
 
     cydaw::audio::AudioSource& input_;
+    cydaw::audio::TransportGate& gate_;
+    cydaw::audio::TransportControl control_;
+    const cydaw::audio::BlockTimeline* external_ {};
+    std::atomic<int> mixLatency_ {};
+    // The audio thread's.
+    std::int64_t song_ {};
+    std::int64_t clockFrame_ {};
+    double frameRate_ { 48'000.0 };
+    bool running_ {};
+    cydaw::audio::BlockTimeline block_;
+    float level_ { 1.0f };
+    bool levelSet_ {};
+    std::vector<float> laneGains_ = std::vector<float>(512);
+    // The place as published (odd version: being written).
+    std::atomic<std::uint64_t> placeVersion_ {};
+    std::atomic<double> publishedSong_ {};
+    std::atomic<std::int64_t> publishedClock_ {};
+    std::atomic<std::uint64_t> publishedNanoseconds_ {}; // when that is
+    std::atomic<bool> publishedRunning_ {};
     std::unique_ptr<cydaw::audio::AudioFormatWriter::ThreadedWriter> threadedWriter_;
     std::atomic<cydaw::audio::AudioFormatWriter::ThreadedWriter*> activeWriter_ {};
     std::atomic<int> callbacksInFlight_ {};
     std::atomic<double> sampleRate_ {};
-    std::atomic<double> clock_ {};
-    std::atomic<bool> clockRunning_ {};
     cydaw::realtime::RtPublisher<cydaw::engine::TempoMap> tempo_;
+    std::atomic<std::uint64_t> captureSerial_ {};
     std::atomic<std::int64_t> targetSamples_ {};
     std::atomic<std::int64_t> capturedSamples_ {};
     std::atomic<std::int64_t> skipSamples_ {};
@@ -818,6 +927,35 @@ public:
         // the arrangement. A launcher clip is played only when launched; the
         // arrangement neither plays nor shows it.
         int launcherScene { -1 };
+
+        // How long its loop is in the arrangement (beats), where the clip
+        // goes on past the loop's end; 0: it plays through once.
+        [[nodiscard]] double turnBeats() const noexcept
+        {
+            const auto from = std::clamp(loopStartBeats, 0.0, lengthBeats);
+            return looping && loopEndBeats - from > 0.03125 - 1.0e-9 && loopEndBeats < lengthBeats - 1.0e-6 ? loopEndBeats - from : 0.0;
+        }
+        // What the arrangement plays of it: visit(note, start, end), in the
+        // clip's beats. Its notes, cut at its end; looping, those before its
+        // loop's end, then the loop again and again until the clip's.
+        template <class Visit>
+        void eachHeard(Visit&& visit) const
+        {
+            const auto turn = turnBeats();
+            const auto once = turn > 0.0 ? loopEndBeats : lengthBeats;
+            const auto from = std::clamp(loopStartBeats, 0.0, lengthBeats);
+            for (const auto& note : notes) {
+                const auto start = std::max(0.0, note.startBeats);
+                const auto end = std::min(once, note.startBeats + note.durationBeats);
+                if (end <= start + 1.0e-6)
+                    continue;
+                visit(note, start, end);
+                if (turn <= 0.0 || start < from)
+                    continue;
+                for (auto pass = 1; start + turn * pass < lengthBeats - 1.0e-6; ++pass)
+                    visit(note, start + turn * pass, std::min(lengthBeats, end + turn * pass));
+            }
+        }
     };
 
     struct MidiTrackInfo {
@@ -1047,6 +1185,10 @@ public:
             std::uint64_t missedBlocks {};
             int latencySamples {};
             IsolatedPluginHost::SleepSnapshot sleep;
+            // Why it does not run (missing, not allowed...), in words too.
+            IsolatedPluginHost::Offline offline {};
+            cydaw::base::Text status;
+            bool stateMayBeStale {};
         };
 
         cydaw::base::File file;
@@ -1076,6 +1218,19 @@ public:
         bool createdTrack {};
     };
 
+    // What is known of a sound file without keeping it open. A file written
+    // again is another one.
+    struct SourceFacts {
+        cydaw::base::File file;
+        std::int64_t frames {};
+        double rate {};
+        int channels { 2 };
+        std::int64_t modified {};
+        std::int64_t size {};
+        [[nodiscard]] double seconds() const noexcept { return static_cast<double>(frames) / rate; }
+        [[nodiscard]] bool operator==(const SourceFacts&) const = default;
+    };
+
     AudioTrackController();
     ~AudioTrackController();
 
@@ -1087,17 +1242,22 @@ public:
         double initialClipStartSeconds = 0.0);
     // A secondary mixing session, driven by the Foundry/DJ audio callback.
     // No sound card is opened. External sources outlive the track.
-    void prepareModeMix(double rate, int block) { modeRate_ = rate; masterOutput_.prepareToPlay(block, rate); }
+    void prepareModeMix(double rate, int block)
+    {
+        modeRate_ = std::max(1.0, rate);
+        masterOutput_.setExternalTimeline(&modeBlock_);
+        masterOutput_.prepareToPlay(block, rate);
+    }
     void renderModeMix(const cydaw::audio::AudioSourceChannelInfo& output) { masterOutput_.getNextAudioBlock(output); }
     void setModeTrackSource(std::size_t index, cydaw::audio::AudioSource* source);
     void setModeGainAutomation(bool midi, std::uint64_t id, std::vector<GainAutomationPoint> points);
-    void setModeTimeline(double seconds, int samples, bool midiPlaying = true) noexcept {
-        modeMidiPlaying_.store(midiPlaying,std::memory_order_relaxed);
-        modePosition_.store(seconds, std::memory_order_relaxed);
-        modeEndPosition_.store(seconds + samples / std::max(1.0, modeRate_), std::memory_order_relaxed);
+    // Where the block about to be rendered lies on the mode's timeline: from
+    // the thread that renders it.
+    void setModeTimeline(double seconds, bool midiPlaying = true) noexcept
+    {
+        modeBlock_ = { seconds, 1.0 / modeRate_ };
+        modeMidiPlaying_.store(midiPlaying, std::memory_order_relaxed);
         modeTimelineEnabled_.store(true, std::memory_order_release);
-        masterOutput_.setClock(seconds);
-        masterOutput_.setClockRunning(true);
     }
     [[nodiscard]] cydaw::base::Result addEmptyAudioTrack(
         std::size_t* newTrackIndex = nullptr);
@@ -1173,6 +1333,9 @@ public:
         bool armed {};
     };
     [[nodiscard]] std::vector<MidiTrackSummary> midiTrackSummaries() const;
+    [[nodiscard]] std::size_t midiTrackCount() const noexcept { return midiTracks_.size(); }
+    // 0: no such track.
+    [[nodiscard]] std::uint64_t midiTrackIdAt(std::size_t index) const noexcept;
     [[nodiscard]] const std::vector<MidiClip>* midiClipsView(std::uint64_t trackId) const;
     [[nodiscard]] std::vector<TrackInfo::PluginInfo> trackPlugins(
         std::size_t index) const;
@@ -1293,7 +1456,27 @@ public:
         std::uint32_t colour = 0xffff9b2f,
         cydaw::base::File sourceFile = {},
         double fadeInSeconds = 0.0,
-        double fadeOutSeconds = 0.0);
+        double fadeOutSeconds = 0.0,
+        bool keepMissingSource = false);
+    // A container without a sound: automation, or a place for sounds to come
+    // (addAudioClip without a file plays the track's first one). 0: failed.
+    [[nodiscard]] std::uint64_t addEmptyAudioClip(
+        std::size_t index, double startSeconds, double durationSeconds,
+        cydaw::base::Text name = {}, std::uint32_t colour = 0xffff9b2f);
+    // The files clips play that are missing or cannot be read. Their clips,
+    // takes and versions keep their place and their path, silent, until the
+    // file is back or found elsewhere (relinkAudio).
+    [[nodiscard]] std::vector<cydaw::base::File> missingAudioFiles() const;
+    // A clip's name and colour (empty or 0: as they are), one arrangement step.
+    [[nodiscard]] bool setAudioClipPresentation(std::size_t index, std::uint64_t clipId, cydaw::base::Text name, std::uint32_t colour);
+    // Whether `file` is one of them, as last found (cheap: a view may ask
+    // for every clip it draws).
+    [[nodiscard]] bool isAudioMissing(const cydaw::base::File& file) const;
+    // Every use of `from` plays `to` instead, in the edit history too.
+    // Returns how many places changed; not an undo step.
+    std::size_t relinkAudio(const cydaw::base::File& from, const cydaw::base::File& to);
+    // The missing files looked for again, where they were.
+    void retryMissingAudio();
     [[nodiscard]] cydaw::base::Result addAudioClipFromFile(
         std::size_t index,
         const cydaw::base::File& sourceFile,
@@ -1523,12 +1706,6 @@ public:
         AudioEditRequest request,
         const cydaw::base::File& destination,
         const std::atomic<bool>* cancellation = nullptr);
-    [[nodiscard]] cydaw::base::Result commitTrackAudioEdit(std::size_t index,
-                                                     const cydaw::base::File& renderedFile);
-    [[nodiscard]] cydaw::base::Result commitAudioClipEdit(
-        std::size_t index,
-        std::uint64_t clipId,
-        const cydaw::base::File& renderedFile);
     // Cut, crop, insert silence, paste: the file written again without, or
     // with, the selection (renderAudioEdit hands them here).
     [[nodiscard]] static cydaw::base::Result renderAudioSplice(
@@ -1574,20 +1751,27 @@ public:
     // last one made active when asked.
     [[nodiscard]] cydaw::base::Result addAudioTakes(std::size_t index, std::uint64_t clipId, std::vector<AudioTake> takes,
                                              bool activateLast);
-    [[nodiscard]] bool undoTrackAudioEdit(std::size_t index);
-    [[nodiscard]] bool redoTrackAudioEdit(std::size_t index);
-    [[nodiscard]] bool canUndoTrackAudioEdit(std::size_t index) const noexcept;
-    [[nodiscard]] bool canRedoTrackAudioEdit(std::size_t index) const noexcept;
     [[nodiscard]] cydaw::base::Result setTrackPlugin(std::size_t index,
                                               const cydaw::base::File& pluginFile,
                                               std::size_t* pluginIndex = nullptr);
-    cydaw::base::Result reloadTrackPlugin(std::size_t track, std::size_t plugin);
+    cydaw::base::Result reloadTrackPlugin(std::size_t track, std::size_t plugin, const cydaw::base::File& from = {},
+                                          bool keepState = true);
+    // A project's plug-in that is not loaded (missing, not allowed, refusing
+    // its state): its place in the chain, its state and its automation are
+    // kept, and saved again.
+    [[nodiscard]] cydaw::base::Result addOfflineTrackPlugin(std::size_t index, const cydaw::base::File& pluginFile,
+                                                            const cydaw::base::Text& name, const cydaw::base::MemoryBlock& state,
+                                                            IsolatedPluginHost::Offline reason, const cydaw::base::Text& message,
+                                                            std::size_t* pluginIndex = nullptr);
     void clearTrackPlugin(std::size_t index, std::size_t pluginIndex);
     void clearTrackPlugins(std::size_t index);
     [[nodiscard]] bool moveTrackPlugin(std::size_t index,
                                        std::size_t pluginIndex,
                                        int direction);
     void pollPluginWorkers();
+    // Counts the times a plug-in's settings were found changed by itself (its
+    // own window): the project is then to be saved.
+    [[nodiscard]] std::uint64_t pluginStateEdits() const noexcept { return pluginStateEdits_; }
     [[nodiscard]] cydaw::base::Result getTrackPluginState(std::size_t index,
                                                    std::size_t pluginIndex,
                                                    cydaw::base::MemoryBlock& destination);
@@ -1625,7 +1809,8 @@ public:
     [[nodiscard]] bool removeMidiNote(std::uint64_t id);
     void clearMidiNotes();
     [[nodiscard]] std::vector<MidiNote> midiNotes() const;
-    [[nodiscard]] std::uint64_t addMidiTrack(cydaw::base::Text name = {});
+    // `wantedId`: the id a removed track had, free since.
+    [[nodiscard]] std::uint64_t addMidiTrack(cydaw::base::Text name = {}, std::uint64_t wantedId = 0);
     [[nodiscard]] bool moveMidiTrack(std::size_t fromIndex,
                                      std::size_t toIndex);
     [[nodiscard]] bool removeMidiTrack(std::uint64_t trackId);
@@ -1707,6 +1892,16 @@ public:
     [[nodiscard]] bool beginMidiEdit(std::uint64_t trackId,
                                      std::uint64_t clipId);
     [[nodiscard]] bool endMidiEdit();
+    // How many steps were added to the undo history since the start: an
+    // undo, a redo or a cleared history leaves them (AppUi orders the
+    // different histories by them).
+    [[nodiscard]] std::uint64_t midiEditSteps() const noexcept { return midiEditSteps_; }
+    [[nodiscard]] std::uint64_t arrangementEditSteps() const noexcept { return arrangementEditSteps_; }
+    // Every arrangement clip of the track replaced (its launcher clips are
+    // left alone), its undo history kept: clips, notes and points with an id
+    // keep it, the others get one; `ids`: the clips', in order.
+    [[nodiscard]] bool setArrangementMidiClips(std::uint64_t trackId, std::vector<MidiClip> clips,
+                                               std::vector<std::uint64_t>* ids = nullptr);
     void cancelMidiEdit();
     [[nodiscard]] bool undoMidiEdit();
     [[nodiscard]] bool redoMidiEdit();
@@ -1723,9 +1918,9 @@ public:
     [[nodiscard]] bool isMidiRecording() const noexcept;
     [[nodiscard]] int droppedMidiRecordingEvents() const noexcept;
     [[nodiscard]] std::size_t midiRecordingNoteCount() const noexcept;
-    [[nodiscard]] bool enqueueMidiRecordingMessage(
-        const cydaw::midi::Message& message,
-        double timelineSeconds) noexcept;
+    // A note the live track hears: kept, while it records, where it was
+    // played on what was heard. Any thread.
+    void recordLiveNote(const cydaw::midi::Message& message) noexcept;
     void setMidiTrackMixer(std::uint64_t trackId,
                            float gainDb,
                            float pan,
@@ -1771,6 +1966,10 @@ public:
         std::uint64_t trackId) const;
     [[nodiscard]] cydaw::base::Result setMidiTrackPlugin(std::uint64_t trackId, const cydaw::base::File&,
                                                        const cydaw::base::MemoryBlock* state = nullptr);
+    // The same for an instrument that is not loaded: silent, kept.
+    [[nodiscard]] cydaw::base::Result setMidiTrackPluginOffline(std::uint64_t trackId, const cydaw::base::File& pluginFile,
+                                                                const cydaw::base::Text& name, const cydaw::base::MemoryBlock& state,
+                                                                IsolatedPluginHost::Offline reason, const cydaw::base::Text& message);
     void clearMidiTrackPlugin(std::uint64_t trackId);
     void setMidiTrackFrozen(std::uint64_t trackId, bool frozen) noexcept;
     [[nodiscard]] IsolatedPluginHost* midiTrackPlugin(std::uint64_t trackId) const noexcept;
@@ -1863,6 +2062,8 @@ public:
     // The computer's keys: on the live track when it hears them.
     void controllerMidiMessage(const cydaw::midi::Message& message);
     void computerKeyboardNote(int note, float velocity, bool on);
+    // A key of a keyboard on the screen: always on the live track.
+    void screenKeyboardNote(int note, float velocity, bool on);
     // ---- Activity, for the lights: counters that move with each message ----
     [[nodiscard]] std::uint32_t midiInputActivity(const cydaw::base::Text& identifier) const noexcept;
     [[nodiscard]] std::uint32_t computerKeyboardActivity() const noexcept;
@@ -1893,13 +2094,13 @@ public:
     [[nodiscard]] bool startMidiClipPreview(std::uint64_t trackId,
                                             std::uint64_t clipId,
                                             int sceneIndex);
-    [[nodiscard]] bool stopMidiClipPreview(std::uint64_t trackId);
+    // `quantized`: at the next launch boundary (else now).
+    [[nodiscard]] bool stopMidiClipPreview(std::uint64_t trackId, bool quantized = false);
+    // The scene waiting for its boundary; -2: a stop waits; -1: nothing.
+    [[nodiscard]] int pendingMidiLauncherScene(std::uint64_t trackId) const noexcept;
     [[nodiscard]] bool startMidiClipEditorPreview(
         std::uint64_t trackId, std::uint64_t clipId,
         double localStartSeconds = 0.0);
-    [[nodiscard]] bool seekMidiClipEditorPreview(
-        std::uint64_t trackId, std::uint64_t clipId,
-        double localSeconds);
     [[nodiscard]] bool stopMidiClipEditorPreview(std::uint64_t trackId);
     [[nodiscard]] bool isMidiClipEditorPreviewing(
         std::uint64_t trackId, std::uint64_t clipId) const noexcept;
@@ -1916,7 +2117,12 @@ public:
     // voice of theirs plays.
     [[nodiscard]] bool midiTrackVoiceLive(std::uint64_t trackId, cydaw::engine::VoiceLive& out) const noexcept;
     void setTempo(double beatsPerMinute);
+    // The tempo the project begins with.
     [[nodiscard]] double tempo() const noexcept;
+    // The one in force where the song is (stopped: the first).
+    [[nodiscard]] double tempoNow() const noexcept;
+    // The launched clips are played at it: to call regularly.
+    void followTempo();
     using TempoPoint = cydaw::engine::TempoMap::Point;
     [[nodiscard]] const std::vector<TempoPoint>& tempoChanges() const noexcept { return tempoChanges_; }
     [[nodiscard]] const cydaw::engine::TempoMap& tempoMap() const noexcept { return *tempoMap_; }
@@ -1990,7 +2196,8 @@ public:
                                        double durationSeconds,
                                        bool looping = true,
                                        std::uint32_t colour = 0xff4fd3ae,
-                                       const cydaw::base::File& sourceFile = {});
+                                       const cydaw::base::File& sourceFile = {},
+                                       bool keepMissingSource = false);
     [[nodiscard]] bool createEmptyLauncherClip(
         std::size_t trackIndex, int sceneIndex, cydaw::base::Text name,
         double durationSeconds = 4.0,
@@ -2057,12 +2264,37 @@ public:
         bool copy);
     [[nodiscard]] std::vector<LauncherClip> launcherClips(std::size_t trackIndex) const;
     [[nodiscard]] bool launchClip(std::size_t trackIndex, int sceneIndex);
-    [[nodiscard]] bool startLauncherClipPreview(
-        std::size_t trackIndex, int sceneIndex,
-        double localStartSeconds = 0.0);
-    [[nodiscard]] bool seekLauncherClip(
-        std::size_t trackIndex, int sceneIndex, double localSeconds);
-    [[nodiscard]] bool launchScene(int sceneIndex);
+    // While one lives, what is launched or stopped does so on one frame: the
+    // boundary as it was when it began.
+    class Launching final {
+    public:
+        // `several`: without a quantisation they start a moment later rather
+        // than each as soon as it is ready.
+        explicit Launching(AudioTrackController& engine, const bool several = false)
+            : together_(engine.gate_), engine_(engine), first_(!engine.launchingDue_.has_value())
+        {
+            if (!first_)
+                return;
+            auto due = engine.launchDue();
+            if (several && due < 0 && engine.masterOutput_.plays())
+                due = engine.launchDueIn(0.02);
+            engine.launchingDue_ = due;
+        }
+        ~Launching()
+        {
+            if (first_)
+                engine_.launchingDue_.reset();
+        }
+        Launching(const Launching&) = delete;
+        Launching& operator=(const Launching&) = delete;
+
+    private:
+        cydaw::audio::TransportGate::Together together_;
+        AudioTrackController& engine_;
+        bool first_ {};
+    };
+    // When what is launched now would start, on the master's clock.
+    [[nodiscard]] double nextLaunchSeconds() const noexcept;
     // Clips started together, at once and from their start, the
     // arrangement off: what played when the transport stopped, on play.
     struct ClipToRestart {
@@ -2082,35 +2314,8 @@ public:
         std::size_t trackIndex) const noexcept;
     [[nodiscard]] double launcherClipPositionSeconds(
         std::size_t trackIndex) const noexcept;
-    [[nodiscard]] bool launcherUsesDoubleDeckReadAhead(
-        std::size_t trackIndex) const noexcept;
-    [[nodiscard]] static cydaw::base::Result selfTestDoubleDeckLauncher(
-        const cydaw::base::File& sourceFile,
-        const cydaw::base::File& alternateSourceFile = {});
-    [[nodiscard]] static cydaw::base::Result selfTestLauncherTimeline(
-        const cydaw::base::File& eventSourceFile);
-    [[nodiscard]] static cydaw::base::Result selfTestMidiLauncherClip();
-    [[nodiscard]] static cydaw::base::Result selfTestMulticlipArrangement(
-        const cydaw::base::File& sourceFile,
-        const cydaw::base::File& alternateSourceFile = {});
-    [[nodiscard]] static cydaw::base::Result selfTestAudioTakeRendering(
-        const cydaw::base::File& firstTake,
-        const cydaw::base::File& secondTake);
-    [[nodiscard]] static cydaw::base::Result selfTestStretchRendering(
-        const cydaw::base::File& sourceFile);
-    [[nodiscard]] static cydaw::base::Result selfTestPolySynthGraph();
-    // Per-note expressions: a pitch curve moves its note alone, a gain
-    // curve its level, copies keep them.
-    [[nodiscard]] static cydaw::base::Result selfTestNoteExpression();
-    // Mono and legato: one note at a time, sliding from the last.
-    [[nodiscard]] static cydaw::base::Result selfTestLegatoVoicing();
     void setLaunchQuantization(LaunchQuantization quantization) noexcept;
     [[nodiscard]] LaunchQuantization launchQuantization() const noexcept;
-    [[nodiscard]] double launcherBoundaryDelaySeconds() const noexcept;
-    [[nodiscard]] static double quantizedLaunchDelaySeconds(
-        double positionSeconds,
-        double tempoBpm,
-        LaunchQuantization quantization) noexcept;
 
     void play();
     void stop();
@@ -2118,7 +2323,7 @@ public:
     // track's arrangement plan, and each rebuild waits for the read-ahead
     // buffers to fill — five waits per track. Between these two calls the
     // rebuilds are only noted, and done once per track at the end, which
-    // returns the first failure among them.
+    // returns the first failure among them. The launcher's plans likewise.
     void beginArrangementBatch() noexcept;
     [[nodiscard]] cydaw::base::Result endArrangementBatch();
     void setPosition(double seconds);
@@ -2132,15 +2337,23 @@ public:
     [[nodiscard]] bool hasExplicitLoopRange() const noexcept;
 
     [[nodiscard]] cydaw::base::Result startRecording(
-        const cydaw::base::File& destination,
-        double startDelaySeconds = 0.0);
-    void scheduleRecordingStop(double delaySeconds);
+        const cydaw::base::File& destination);
     void stopRecording();
     [[nodiscard]] bool isRecording() const noexcept;
-    [[nodiscard]] bool hasRecordingSession() const noexcept;
-    [[nodiscard]] bool recordingStarted() const noexcept;
-    [[nodiscard]] bool recordingStopPending() const noexcept;
-    [[nodiscard]] bool recordingComplete() const noexcept;
+    // Where the last take begins on the song, in seconds, once it has.
+    [[nodiscard]] std::optional<double> takeStart() const noexcept { return recorder_.takeStart(); }
+    // How far behind the song what is recorded comes: the mix, the sound card
+    // and its input (`audio`), then what the person adds to it.
+    [[nodiscard]] int recordingLatencySamples(bool audio);
+    void setRecordingOffsetMs(double milliseconds) noexcept { recordingOffsetMs_ = cydaw::base::limit(-500.0, 500.0, milliseconds); }
+    // The tracks rendered by several threads when it is worth it.
+    void setParallelRendering(bool on);
+    [[nodiscard]] bool parallelRendering() const noexcept { return mixerSource_.helpers() > 0; }
+    [[nodiscard]] int renderHelpers() const noexcept { return mixerSource_.helpers(); }
+    // Tracks and buses whose effects rest (nothing comes in, nothing rings).
+    [[nodiscard]] int chainsResting() const noexcept;
+    [[nodiscard]] int tracksRenderedTogether() const noexcept { return mixerSource_.renderedTogether(); }
+    [[nodiscard]] double recordingOffsetMs() const noexcept { return recordingOffsetMs_; }
     [[nodiscard]] cydaw::base::Result commitRecordedTake(
         const cydaw::base::File& recordedFile,
         std::optional<std::size_t> targetTrack,
@@ -2208,7 +2421,7 @@ public:
         std::optional<TrackRoute> track; // none: the master mix
         cydaw::base::File file;
     };
-    void prepareOfflineSession();
+    void prepareOfflineSession(double rate = 48'000.0);
     [[nodiscard]] cydaw::base::Result renderOfflineWaves(const std::vector<OfflineTarget>& targets, ArrangementRender& render);
     // Every track's outputs at once: into the master, or into other tracks
     // (their sound joins the destination's own, before its devices). Fails,
@@ -2341,11 +2554,28 @@ private:
         bool active {};
     };
 
-    // Stops the transports the predicate picks, all at once: a transport's
-    // stop waits for the audio callback to see it, and eight in a row cost
-    // a change of view eighty milliseconds.
-    void stopTransportsTogether(
-        const std::function<bool(PlaybackTrack&)>& shouldStop);
+    // Whether the arrangement is what plays now.
+    [[nodiscard]] bool arrangementPlays() const noexcept;
+    // What plays from `seconds` read before it is asked to (bounded: a slow
+    // disk is waited for no longer than that).
+    void readAheadOf(double seconds, int milliseconds);
+    static void await(const std::vector<std::function<bool()>>& ready, int milliseconds);
+    // An audio track put in while the session plays: in step with it.
+    void joinSession(PlaybackTrack& track);
+    // The track off its clip, back to the arrangement: at `seconds` (not a
+    // number: where the session is). Under a TransportGate::Together.
+    void returnToArrangement(MidiPlaybackTrack& track, double seconds, bool plays);
+    void launchMidiClip(MidiPlaybackTrack& track, const MidiClip& clip, int sceneIndex, std::int64_t dueFrame);
+    // The clip a track plays in place of its arrangement, or null.
+    [[nodiscard]] const MidiClip* playedMidiClip(const MidiPlaybackTrack& track) const noexcept;
+    // Where a clip plays and loops, in seconds from its start.
+    struct MidiClipRange {
+        double start {};
+        double end {};
+        double loopStart {};
+        double loopEnd {};
+    };
+    [[nodiscard]] MidiClipRange midiClipRange(const MidiClip& clip, double bpm) const noexcept;
     int arrangementBatchDepth_ {};
     [[nodiscard]] PlaybackTrack* findTrack(std::size_t index) noexcept;
     [[nodiscard]] const PlaybackTrack* findTrack(std::size_t index) const noexcept;
@@ -2369,8 +2599,8 @@ private:
     void publishMidiTrackAutomation(MidiPlaybackTrack& track);
     void publishMidiClipAutomation(MidiPlaybackTrack& track,
                                    const MidiClip& clip);
-    void publishMidiClipPreviewSequence(MidiPlaybackTrack& track,
-                                        const MidiClip& clip);
+    // `bpm`: the tempo it is written at (0: the one it plays at).
+    void publishMidiClipPart(MidiPlaybackTrack& track, const MidiClip& clip, double bpm = 0.0);
     void publishAllMidiSequences();
     [[nodiscard]] MidiEditState captureMidiEditState(
         std::uint64_t trackId,
@@ -2389,6 +2619,11 @@ private:
     void publishTrackPluginAutomation(PlaybackTrack& track);
     [[nodiscard]] cydaw::base::Result rebuildArrangementPlan(PlaybackTrack& track);
     [[nodiscard]] cydaw::base::Result rebuildLauncherPlans(PlaybackTrack& track);
+    // A file a clip plays, opened; null when it is missing or unreadable.
+    [[nodiscard]] std::unique_ptr<cydaw::audio::AudioFormatReader> openSource(const cydaw::base::File& file);
+    // The same without opening it again: looked at once a plan (a pass), read
+    // when it changed.
+    [[nodiscard]] std::optional<SourceFacts> sourceFacts(const cydaw::base::File& file, std::uint64_t pass);
     void refreshTransportRanges() noexcept;
     [[nodiscard]] double contentLength() const noexcept;
     [[nodiscard]] double transportLength() const noexcept;
@@ -2399,19 +2634,30 @@ private:
         ArrangementSessionState& inverse);
     [[nodiscard]] bool restoreArrangementEditState(
         PlaybackTrack& track, const std::vector<AudioClip>& state);
-    [[nodiscard]] double launchDelaySeconds() const noexcept;
-    [[nodiscard]] bool scheduleLauncherClip(std::size_t trackIndex,
-                                            int sceneIndex,
-                                            double delaySeconds,
+    // The next launch boundary, a frame of the session's clock; -1: at once.
+    [[nodiscard]] std::int64_t launchDue() const noexcept;
+    [[nodiscard]] std::int64_t launchDueIn(double seconds) const noexcept
+    {
+        const auto now = masterOutput_.place();
+        return now.clock + static_cast<std::int64_t>(now.rate * seconds);
+    }
+    [[nodiscard]] bool scheduleLauncherClip(std::size_t trackIndex, int sceneIndex, std::int64_t dueFrame,
                                             double localStartSeconds = 0.0);
-    [[nodiscard]] bool scheduleLauncherStop(std::size_t trackIndex,
-                                            double delaySeconds);
 
     cydaw::integration::DeviceManager deviceManager_;
     cydaw::audio::AudioFormatManager formatManager_;
     cydaw::audio::ReadAheadScheduler readAheadThread_ { "CyDAW audio read-ahead" };
+    // What the transports share: the blocks, the song's loop, its clock.
+    cydaw::audio::TransportGate gate_;
+    std::optional<std::int64_t> launchingDue_;
+    struct KnownSource {
+        std::optional<SourceFacts> facts;
+        std::uint64_t pass {};
+    };
+    std::map<cydaw::base::Text, KnownSource> knownSources_;
+    std::uint64_t sourcePass_ {};
     TrackMixer mixerSource_;
-    MasterOutputAudioSource masterOutput_ { mixerSource_ };
+    MasterOutputAudioSource masterOutput_ { mixerSource_, gate_ };
     // Where each track's outputs go, for the solo: a bus a soloed track is
     // routed into is heard with it.
     std::vector<std::pair<const cydaw::audio::AudioSource*, std::vector<const cydaw::audio::AudioSource*>>> routingEdges_;
@@ -2451,8 +2697,22 @@ private:
         std::uint32_t instrumentBus {};
     };
     std::vector<EdgeDelay> edgeDelays_;
+    // The level each cable is heard at, kept as long as the cable: a knob
+    // moved glides from there.
+    struct EdgeLevel {
+        const cydaw::audio::AudioSource* from {};
+        const cydaw::audio::AudioSource* to {};
+        std::uint32_t bus {};
+        bool preFader {};
+        std::uint32_t instrumentBus {};
+        std::uint64_t hardware {};
+        bool afterEffects {};
+        std::shared_ptr<float> heard;
+    };
+    std::vector<EdgeLevel> edgeLevels_;
     double modeRate_{48000};
-    std::atomic<double> modePosition_{}, modeEndPosition_{};
+    // The mode's block (the rendering thread's).
+    cydaw::audio::BlockTimeline modeBlock_;
     std::atomic<bool> modeTimelineEnabled_{};
     std::atomic<bool> modeMidiPlaying_{true};
     std::atomic<float> masterGainDb_ {};
@@ -2476,6 +2736,7 @@ private:
     cydaw::audio::MixerAudioSource auditionMixer_;
     VirtualBusRouter virtualBusRouter_ { auditionMixer_ };
     cydaw::midi::MessageCollector midiCollector_;
+    std::atomic_flag liveInputTaken_ {};
     // The inputs' messages through the gate, then into the collector.
     struct GatedMidiInput final : cydaw::midi::InputCallback {
         explicit GatedMidiInput(AudioTrackController& owner) : owner_(owner) {}
@@ -2508,16 +2769,23 @@ private:
     std::uint64_t nextClipAutomationPointId_ { 2'000'000 };
     std::atomic<std::uint64_t> liveMidiTrackId_ {};
     bool armFollowsMidiInput_ { true };
+    std::uint64_t midiEditSteps_ {};
+    std::uint64_t arrangementEditSteps_ {};
     std::vector<MidiEditState> midiEditUndoStates_;
     std::vector<MidiEditState> midiEditRedoStates_;
     std::optional<MidiEditState> midiEditBatch_;
     cydaw::realtime::SpscRing<MidiRecordingEvent, 2'048>
         midiRecordingEvents_;
+    // Several inputs may play at once.
+    cydaw::base::SpinLock midiRecordingLock_;
+    std::atomic<double> midiRecordingLate_ {};
+    double recordingOffsetMs_ {};
     std::array<ActiveMidiRecordingNote, 16 * 128>
         activeMidiRecordingNotes_ {};
     std::atomic<bool> midiRecordingActive_ {};
     std::atomic<int> droppedMidiRecordingEvents_ {};
     std::uint64_t midiRecordingTrackId_ {};
+    std::uint64_t pluginStateEdits_ {};
     std::uint64_t midiRecordingClipId_ {};
     MidiRecordQuantization midiRecordQuantization_ {
         MidiRecordQuantization::sixteenthBeat

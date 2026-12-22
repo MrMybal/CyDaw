@@ -17,6 +17,7 @@
 // published to the engine after every edit; what the interface shows goes
 // through RemoteUi.
 #include "RemoteCommands.h"
+#include "MissingFiles.h"
 #include "CustomInterface.h"
 #include "InterfaceEditor.h"
 #include "Presets.h"
@@ -75,6 +76,19 @@ cydaw::base::Value ok(const cydaw::base::Value& result)
     set(reply, "ok", true);
     set(reply, "result", result);
     return reply;
+}
+
+const char* offlineWord(const app::IsolatedPluginHost::Offline reason)
+{
+    using Offline = app::IsolatedPluginHost::Offline;
+    switch (reason) {
+    case Offline::missing: return "missing";
+    case Offline::failed: return "failed";
+    case Offline::notAllowed: return "not_allowed";
+    case Offline::stateRefused: return "settings_refused";
+    case Offline::none: break;
+    }
+    return "";
 }
 
 cydaw::base::Value fail(const cydaw::base::Text& message)
@@ -252,6 +266,10 @@ private:
                 set(pluginEntry, "name", info.plugins[plugin].name);
                 set(pluginEntry, "file", info.plugins[plugin].file.getFullPathName());
                 set(pluginEntry, "running", info.plugins[plugin].running);
+                if (info.plugins[plugin].offline != app::IsolatedPluginHost::Offline::none) {
+                    set(pluginEntry, "offline", offlineWord(info.plugins[plugin].offline));
+                    set(pluginEntry, "status", info.plugins[plugin].status);
+                }
                 set(pluginEntry, "latencySamples", info.plugins[plugin].latencySamples);
                 set(pluginEntry, "missedBlocks", static_cast<std::int64_t>(info.plugins[plugin].missedBlocks));
                 const auto& sleep = info.plugins[plugin].sleep;
@@ -988,6 +1006,7 @@ private:
     cydaw::base::Value onPing() const;
     cydaw::base::Value onOpenProject();
     cydaw::base::Value onSaveProject();
+    cydaw::base::Value onMissingFiles();
     cydaw::base::Value onTemplates();
     cydaw::base::Value onTransport();
     cydaw::base::Value onSetTempo();
@@ -1004,6 +1023,7 @@ private:
     cydaw::base::Value onSnapshot();
     cydaw::base::Value onExportMix();
     cydaw::base::Value onQuit();
+    void waitForLaunch() const;
     cydaw::base::Value onImportProject();
     cydaw::base::Value onNewProject();
     cydaw::base::Value onRemoveTrack();
@@ -1056,6 +1076,24 @@ private:
     cydaw::base::Value onImportMidi();
     cydaw::base::Value onExportMidi();
     cydaw::base::Value onSetLaunchQuantization();
+    cydaw::base::Value onKeyLatency();
+    cydaw::base::Value onTempoMap();
+    cydaw::base::Value onRenderArrangement();
+    cydaw::base::Value onBounceMidi();
+    cydaw::base::Value onInstrumentChoices();
+    cydaw::base::Value onRack();
+    cydaw::base::Value onInstrumentExportCheck();
+    cydaw::base::Value onTrackModulation();
+    cydaw::base::Value onCabImpulse();
+    cydaw::base::Value onSidechain();
+    cydaw::base::Value onEffectChainCheck();
+    cydaw::base::Value onRenderSoundModel();
+    cydaw::base::Value onTrackInput();
+    cydaw::base::Value onRouting();
+    cydaw::base::Value onPluginValueList();
+    cydaw::base::Value onValueList();
+    cydaw::base::Value onUiSpots();
+    cydaw::base::Value onLayout();
     cydaw::base::Value onSamples();
 
     Studio& studio_;
@@ -1093,9 +1131,9 @@ base::Value describeRender(const app::ArrangementRender& job)
     if (state == State::failed)
         set(result, "error", job.error);
     if (state == State::completed) {
-        set(result, "format", "WAV");
+        set(result, "format", job.format.toUpperCase());
         set(result, "sampleRate", job.rate);
-        set(result, "bitsPerSample", 24);
+        set(result, "bitsPerSample", job.bits);
         set(result, "frames", job.frames);
         set(result, "durationSeconds", static_cast<double>(job.frames) / job.rate);
         base::Array<base::Value> files;
@@ -1139,26 +1177,8 @@ cydaw::base::Value Commands::run()
             job->cancel();
         return ok(describeRender(*job));
     }
-    if (command == "key_latency") {
-        namespace probe = app::key_latency;
-        if (!probe::enabled) return fail("Start the isolated diagnostic session with CYDAW_KEY_LATENCY_PROBE=1");
-        // Opt-in diagnostic: occupy the application dispatcher, never the audio thread.
-        if(const auto stall=std::clamp(int(number("stallMs",0)),0,500);stall>0)
-            cydaw::base::Thread::sleep(stall);
-        if (flag("arm", false)) probe::arm(static_cast<int>(number("virtualKey", 65)));
-        auto result = object();
-        set(result, "nowNs", static_cast<std::int64_t>(probe::now()));
-        set(result, "windowNs", static_cast<std::int64_t>(probe::windowNs.load()));
-        set(result, "queuedNs", static_cast<std::int64_t>(probe::queuedNs.load()));
-        set(result, "collectedNs", static_cast<std::int64_t>(probe::collectedNs.load()));
-        set(result, "outputNs", static_cast<std::int64_t>(probe::outputNs.load()));
-        set(result, "midiFrame", probe::offset.load());
-        set(result, "signalFrame", probe::firstSignalFrame.load());
-        set(result, "note", probe::note.load());
-        set(result, "preSignalPeak", static_cast<double>(probe::preSignalPeak.load()));
-        set(result, "armed", probe::armed.load());
-        return ok(result);
-    }
+    if (command == "key_latency")
+        return onKeyLatency();
     // While a project opens, the session is not whole: only looking at it.
     if (studio_.openingProject() && command != "snapshot" && command != "quit" && command != "ui_input")
         return fail("a project is opening; try again once it is open (status: opening)");
@@ -1166,80 +1186,24 @@ cydaw::base::Value Commands::run()
         return onOpenProject();
     if (command == "save_project" || command == "save_project_copy")
         return onSaveProject();
+    if (command == "missing_files")
+        return onMissingFiles();
+    if (command == "arrangement_edit" || command == "question") {
+        const auto answer = command == "question" ? ui_.question(request_) : ui_.arrangement(request_);
+        if (answer.isString())
+            return fail(answer.toString());
+        return answer.isVoid() ? fail("this interface answers no " + command) : ok(answer);
+    }
     if (command == "list_templates" || command == "load_template")
         return onTemplates();
     if (command == "transport")
         return onTransport();
     if (command == "set_tempo")
         return onSetTempo();
-    if (command == "tempo_map") {
-        if (const auto points = request_.getProperty("points"); points.isArray()) {
-            std::vector<Engine::TempoPoint> changes;
-            for (const auto& point : *points.getArray())
-                changes.push_back({ numberOf(point, "beat", -1), numberOf(point, "bpm", engine_.tempo()),
-                                    static_cast<int>(numberOf(point, "numerator", engine_.timeSignatureNumerator())),
-                                    static_cast<int>(numberOf(point, "denominator", engine_.timeSignatureDenominator())) });
-            engine_.setTempoChanges(std::move(changes));
-            studio_.markDirty();
-        }
-        if (has("anchorSeconds")) {
-            if (!engine_.anchorTempoBeat(number("beat", -1), number("anchorSeconds", -1)))
-                return fail("The requested grid anchor is invalid or requires an out-of-range tempo");
-            studio_.markDirty();
-        }
-        auto result = object();
-        const auto beat = has("seconds") ? engine_.beatAtTime(number("seconds", 0)) : number("beat", 0);
-        const auto measure = engine_.tempoMap().measureAt(beat);
-        set(result, "beat", beat);
-        set(result, "seconds", engine_.timeAtBeat(beat));
-        set(result, "bar", measure.number);
-        set(result, "numerator", measure.numerator);
-        set(result, "denominator", measure.denominator);
-        set(result, "bpm", engine_.tempoMap().atBeat(beat).bpm);
-        return ok(result);
-    }
-    if (command == "render_arrangement" || command == "collect_media") {
-        if (!has("path") || text("path").trim().isEmpty())
-            return fail("A destination path is required");
-        const auto path = fileFor(text("path"));
-        if (command == "collect_media") {
-            const auto result = studio_.collectSessionMedia(path);
-            return result.failed() ? fail(result.getErrorMessage()) : ok(object());
-        }
-        std::optional<TrackRef> only;
-        if (has("track")) {
-            const auto track = resolveTrack(request_.getProperty("track"));
-            if (!track || track->master || track->bus)
-                return fail("The render track was not found");
-            only = track->ref();
-        }
-        auto job = std::make_shared<app::ArrangementRender>();
-        job->destination = path;
-        job->stems = flag("stems", false);
-        job->analyze = flag("analyze", false);
-        job->exclusive = flag("async", false);
-        if (has("sourceJobId")) {
-            job->sourceJobId = text("sourceJobId").trim();
-            if (job->sourceJobId.isEmpty() || !has("ranges"))
-                return fail("To extract an existing master, supply sourceJobId and ranges");
-        }
-        if (has("ranges")) {
-            const auto* ranges = request_["ranges"].getArray();
-            if (has("from") || has("to") || !ranges || ranges->isEmpty() || ranges->size() > 64)
-                return fail("Use either from/to or ranges with 1 to 64 ordered {from,to} pairs in seconds");
-            for (const auto& span : *ranges) {
-                if (!numeric(span["from"]) || !numeric(span["to"]))
-                    return fail("Each range requires numeric from and to in seconds");
-                job->ranges.push_back({ numberOf(span, "from", 0), numberOf(span, "to", 0) });
-            }
-        } else {
-            if ((has("from") && !numeric(request_["from"])) || (has("to") && !numeric(request_["to"])))
-                return fail("from and to must be numbers in seconds");
-            job->ranges.push_back({ number("from", 0), number("to", engine_.length()) });
-        }
-        const auto result = studio_.renderArrangement(job, only, flag("async", false));
-        return result.failed() ? fail(result.getErrorMessage()) : ok(describeRender(*job));
-    }
+    if (command == "tempo_map")
+        return onTempoMap();
+    if (command == "render_arrangement" || command == "collect_media")
+        return onRenderArrangement();
     if (command == "play_midi_note") {
         const auto note = static_cast<int>(number("note", -1));
         if (note < 0 || note > 127)
@@ -1251,21 +1215,8 @@ cydaw::base::Value Commands::run()
         return onSetLoop();
     if (command == "set_master_gain")
         return onSetMasterGain();
-    if (command == "bounce_midi" || command == "return_to_midi" || command == "freeze_midi") {
-        std::optional<RemoteTrack> track;
-        if (auto error = trackOrFail(track); !error.isVoid())
-            return error;
-        if (command == "return_to_midi") {
-            if (const auto source = studio_.returnToMidi(track->ref())) {
-                ui_.selectTrack(*source);
-                return ok(status());
-            }
-            return fail("this audio track has no MIDI bounce source");
-        }
-        const auto result = command == "freeze_midi" ? studio_.freezeMidiTrack(track->ref(), number("tail", 4.0))
-            : studio_.bounceMidiTrack(track->ref(), flag("preFader", false), number("tail", 4.0));
-        return result.wasOk() ? ok(status()) : fail(result.getErrorMessage());
-    }
+    if (command == "bounce_midi" || command == "return_to_midi" || command == "freeze_midi")
+        return onBounceMidi();
     if (command == "add_midi_track")
         return onAddMidiTrack();
     if (command == "add_audio_track")
@@ -1310,631 +1261,30 @@ cydaw::base::Value Commands::run()
         return onSynth();
     if (command == "batterie")
         return onBatterie();
-    if (command == "instrument_choices") {
-        // What a pad, a layer or a Replacer can play: CyDAW's instruments
-        // (catalogue keys), the factory's ("factory:<key>", with their
-        // category, and whether their samples are still to download).
-        cydaw::base::Array<cydaw::base::Value> listed;
-        for (const auto& choice : studio_.instrumentChoices()) {
-            auto entry = object();
-            set(entry, "key", choice.key);
-            set(entry, "name", choice.name);
-            set(entry, "category", choice.category);
-            set(entry, "missing", choice.missing);
-            listed.add(entry);
-        }
-        auto result = object();
-        set(result, "instruments", listed);
-        return ok(result);
-    }
-    if (command == "rack") {
-        // {track, action: "list" | "add" | "instrument" | "mix" | "sample" | "remove" | "open" | "close", note, pad,
-        // instrument, file, name, playAs, gainDb, pan, mute, solo, choke, keyLow, keyHigh, velocityLow,
-        // velocityHigh}: an instrument container's pads (Drum Machine) or layers (Instrument Layer,
-        // Selector: by "pad", their place; "add" makes the next). An instrument is a catalogue key or
-        // "factory:<key>". Answers them all, the container's kind and the layer a selector plays.
-        std::optional<RemoteTrack> track;
-        if (auto error = trackOrFail(track); !error.isVoid())
-            return error;
-        const auto ref = track->ref();
-        if (!ref.midi)
-            return fail("a rack is an instrument track's");
-        const auto action = text("action").isNotEmpty() ? text("action") : cydaw::base::Text("list");
-        const auto note = static_cast<int>(number("note", 36.0));
-        std::optional<std::size_t> pad;
-        if (has("pad"))
-            pad = static_cast<std::size_t>(number("pad", 0.0));
-        else
-            pad = studio_.rackPadOfNote(ref, note);
-        cydaw::base::Text error;
-        if (action == "add") {
-            if (!studio_.addRackPad(ref, note, text("instrument"), error))
-                return fail(error);
-        } else if (action == "instrument") {
-            if (!pad || !studio_.setRackPadInstrument(ref, *pad, text("instrument"), error))
-                return fail(error.isNotEmpty() ? error : cydaw::base::Text("no pad there"));
-        } else if (action == "sample") {
-            if (!studio_.loadRackPadSample(ref, note, fileFor(text("file")), error))
-                return fail(error);
-        } else if (action == "remove") {
-            if (!pad || !studio_.removeRackPad(ref, *pad))
-                return fail("no pad there");
-        } else if (action == "mix") {
-            const auto* current = pad ? studio_.rackPad(ref, *pad) : nullptr;
-            if (current == nullptr)
-                return fail("no pad there");
-            auto mix = Studio::mixOf(*current);
-            if (has("newNote"))
-                mix.note = static_cast<int>(number("newNote", mix.note));
-            if (has("name"))
-                mix.name = text("name");
-            if (has("playAs"))
-                mix.playAs = static_cast<int>(number("playAs", mix.playAs));
-            if (has("gainDb"))
-                mix.gainDb = static_cast<float>(number("gainDb", mix.gainDb));
-            if (has("pan"))
-                mix.pan = static_cast<float>(number("pan", mix.pan));
-            if (has("mute"))
-                mix.muted = flag("mute", mix.muted);
-            if (has("solo"))
-                mix.solo = flag("solo", mix.solo);
-            if (has("choke"))
-                mix.choke = static_cast<int>(number("choke", mix.choke));
-            if (has("keyLow"))
-                mix.keyLow = static_cast<int>(number("keyLow", mix.keyLow));
-            if (has("keyHigh"))
-                mix.keyHigh = static_cast<int>(number("keyHigh", mix.keyHigh));
-            if (has("velocityLow"))
-                mix.velocityLow = static_cast<int>(number("velocityLow", mix.velocityLow));
-            if (has("velocityHigh"))
-                mix.velocityHigh = static_cast<int>(number("velocityHigh", mix.velocityHigh));
-            (void) studio_.setRackPadMix(ref, *pad, mix);
-        } else if (action == "open") {
-            if (!pad || studio_.rackPad(ref, *pad) == nullptr)
-                return fail("no pad there");
-            ui_.selectTrack(ref);
-            ui_.openRackPad(std::make_pair(ref.owner(), static_cast<int>(*pad)));
-        } else if (action == "close") {
-            ui_.openRackPad(std::nullopt);
-        } else if (action != "list") {
-            return fail("action is list, add, instrument, mix, sample, remove, open or close");
-        }
-        auto result = object();
-        set(result, "rack", studio_.isRack(ref));
-        set(result, "kind", cydaw::base::Text(engine::instrument_container::name(studio_.containerKind(ref))));
-        set(result, "padsKind", studio_.padsKindName(ref));
-        set(result, "selected", studio_.selectedLayer(ref));
-        cydaw::base::Array<cydaw::base::Value> pads;
-        for (std::size_t index = 0; index < studio_.rackPadCount(ref); ++index) {
-            const auto* item = studio_.rackPad(ref, index);
-            auto entry = object();
-            set(entry, "pad", static_cast<int>(index));
-            set(entry, "note", item->note);
-            set(entry, "name", item->name);
-            set(entry, "playAs", item->playAs);
-            set(entry, "gainDb", item->gainDb);
-            set(entry, "pan", item->pan);
-            set(entry, "mute", item->muted);
-            set(entry, "solo", item->solo);
-            set(entry, "choke", item->choke);
-            set(entry, "keyLow", item->keyLow);
-            set(entry, "keyHigh", item->keyHigh);
-            set(entry, "velocityLow", item->velocityLow);
-            set(entry, "velocityHigh", item->velocityHigh);
-            cydaw::base::Array<cydaw::base::Value> devices;
-            cydaw::base::Array<cydaw::base::Value> cards;
-            for (const auto& node : item->graph->graph().editorNodes())
-                if (!node.boundary) {
-                    devices.add(node.typeKey);
-                    auto card = object();
-                    set(card, "id", static_cast<std::int64_t>(node.id));
-                    set(card, "type", node.typeKey);
-                    cards.add(card);
-                }
-            set(entry, "devices", devices);
-            set(entry, "cards", cards);
-            set(entry, "peak", studio_.rackPadPeak(ref, index));
-            pads.add(cydaw::base::Value(entry));
-        }
-        set(result, "pads", pads);
-        return ok(result);
-    }
+    if (command == "instrument_choices")
+        return onInstrumentChoices();
+    if (command == "rack")
+        return onRack();
     if (command == "groove")
         return onGroove();
     if (command == "locations")
         return onLocations();
-    if (command == "instrument_export_check") {
-        // {track, note, velocity, seconds}: the instrument as an exported
-        // plug-in gets it — the state written into its project, restored as
-        // its setStateInformation restores it (the plan, then the model and
-        // the table from the graph), a note played offline by its renderer.
-        // No device, no sound, no build.
-        std::optional<RemoteTrack> track;
-        if (auto error = trackOrFail(track); !error.isVoid())
-            return error;
-        const auto* slot = studio_.graphFor(track->ref());
-        if (slot == nullptr)
-            return fail("that track has no graph");
-        const auto state = slot->graph().createVst3RuntimeState();
-        // "stateOut": the state itself, for a host to hand to the plug-in.
-        if (has("stateOut") && !fileFor(text("stateOut")).replaceWithText(cydaw::base::JSON::toString(state, true)))
-            return fail("cannot write " + text("stateOut"));
-        cydaw::base::Text error;
-        // As the plug-in's setStateInformation: the chain after the voices
-        // first (it stops there when that does not restore or compile).
-        const auto native = app::restoreNativeDspGraphState(state.getProperty("native", {}), error);
-        if (!native)
-            return fail("the exported chain does not restore: " + error);
-        {
-            app::NativeDspRuntime chain;
-            chain.prepare(48'000.0, 512, 2);
-            if (const auto compiled = chain.setGraph(*native); compiled.failed())
-                return fail("the exported chain does not compile: " + compiled.getErrorMessage());
-        }
-        auto plan = app::restorePolySynthGraphPlan(state.getProperty("polySynth", {}), error);
-        if (!plan)
-            return fail("the exported plan does not restore: " + error);
-        app::attachVoiceAssets(*plan, state.getProperty("editor", {}));
-        // A sampler's samples are decoded in the background: the plug-in
-        // waits for them as it restores, so does this.
-        const auto samplesReady = plan->sampler == nullptr
-                                  || app::SampleStore::instance().waitUntilReady(*plan->sampler, 60'000);
-        constexpr auto rate = 48'000.0;
-        constexpr auto block = 512;
-        const auto samples = static_cast<int>(cydaw::base::limit(0.05, 30.0, number("seconds", 1.0)) * rate);
-        app::GraphPolySynthRenderer renderer;
-        renderer.prepare(rate);
-        renderer.setPlan(*plan);
-        cydaw::audio::SampleBuffer<float> audio(2, samples);
-        audio.clear();
-        cydaw::audio::SampleBuffer<float> scratch(2, block);
-        // "notes": [[note, velocity, seconds, length], ...] played at their
-        // times (let go after `length` seconds when given); else the one note
-        // at the start. "controllers": [[number, value, seconds], ...].
-        struct Hit {
-            int note {};
-            float velocity {};
-            int at {};
-            int off { -1 };
-        };
-        std::vector<Hit> hits;
-        if (const auto* list = request_.getProperty("notes", {}).getArray())
-            for (const auto& item : *list)
-                if (const auto* fields = item.getArray(); fields != nullptr && fields->size() >= 3) {
-                    Hit hit { cydaw::base::limit(0, 127, static_cast<int>((*fields)[0])),
-                              static_cast<float>(cydaw::base::limit(0.0, 1.0, static_cast<double>((*fields)[1]))),
-                              static_cast<int>(cydaw::base::maximum(0.0, static_cast<double>((*fields)[2])) * rate) };
-                    if (fields->size() >= 4)
-                        hit.off = hit.at + static_cast<int>(cydaw::base::maximum(0.0, static_cast<double>((*fields)[3])) * rate);
-                    hits.push_back(hit);
-                }
-        if (hits.empty())
-            hits.push_back({ cydaw::base::limit(0, 127, static_cast<int>(number("note", 69.0))), static_cast<float>(number("velocity", 0.8)), 0 });
-        std::vector<std::array<int, 3>> moves;
-        if (const auto* list = request_.getProperty("controllers", {}).getArray())
-            for (const auto& item : *list)
-                if (const auto* fields = item.getArray(); fields != nullptr && fields->size() >= 3)
-                    moves.push_back({ cydaw::base::limit(0, 127, static_cast<int>((*fields)[0])), cydaw::base::limit(0, 127, static_cast<int>((*fields)[1])),
-                                      static_cast<int>(cydaw::base::maximum(0.0, static_cast<double>((*fields)[2])) * rate) });
-        // Faster than real time: a lane waits for frames still on the disk.
-        const cydaw::base::ScopedValueSetter<bool> mayWait(engine::samplerMayWait, true);
-        for (auto start = 0; start < samples; start += block) {
-            const auto count = std::min(block, samples - start);
-            cydaw::midi::EventBuffer midi;
-            for (const auto& [controller, value, at] : moves)
-                if (at >= start && at < start + count)
-                    midi.addEvent(cydaw::midi::Message::controllerEvent(1, controller, value), at - start);
-            for (const auto& hit : hits) {
-                if (hit.at >= start && hit.at < start + count)
-                    midi.addEvent(cydaw::midi::Message::noteOn(1, hit.note, hit.velocity), hit.at - start);
-                if (hit.off >= start && hit.off < start + count)
-                    midi.addEvent(cydaw::midi::Message::noteOff(1, hit.note), hit.off - start);
-            }
-            scratch.clear();
-            renderer.render(scratch, midi, 0, count);
-            for (auto channel = 0; channel < 2; ++channel)
-                audio.copyFrom(channel, start, scratch, channel, 0, count);
-        }
-        const auto settle = std::min(samples / 4, static_cast<int>(rate * 0.1));
-        auto result = object();
-        set(result, "waveform", static_cast<int>(plan->waveform));
-        set(result, "soundModel", plan->soundModel != nullptr);
-        if (plan->soundModel != nullptr)
-            set(result, "description", app::describeSoundModel(*plan->soundModel));
-        set(result, "wavetable", plan->wavetable != nullptr);
-        set(result, "sampler", plan->sampler != nullptr);
-        if (plan->sampler != nullptr) {
-            set(result, "samplerZones", static_cast<int>(plan->sampler->zones.size()));
-            set(result, "samplesReady", samplesReady);
-            cydaw::base::Array<cydaw::base::Value> samplerValues;
-            for (std::size_t index = 0; index < cydaw::engine::samplerSettingCount; ++index)
-                samplerValues.add(plan->samplerValues[index]);
-            set(result, "samplerValues", samplerValues);
-            set(result, "rmsRight", audio.getRMSLevel(1, settle, samples - settle));
-        }
-        set(result, "enabled", plan->enabled);
-        cydaw::base::Array<cydaw::base::Value> values;
-        for (std::size_t index = 0; index < cydaw::engine::soundModelSettingCount; ++index)
-            values.add(plan->soundModelValues[index]);
-        set(result, "soundModelValues", values);
-        set(result, "rms", audio.getRMSLevel(0, settle, samples - settle));
-        // The last half second: a held note still sounding (a loop) or not.
-        const auto tail = std::min(samples, static_cast<int>(rate * 0.5));
-        set(result, "tailRms", audio.getRMSLevel(0, samples - tail, tail));
-        set(result, "peakDb", cydaw::audio::Decibels::gainToDecibels(audio.getMagnitude(0, 0, samples), -120.0f));
-        // Its level every 50 ms (dB RMS): what happens over time.
-        cydaw::base::Array<cydaw::base::Value> windows;
-        const auto window = static_cast<int>(rate * 0.05);
-        for (auto at = 0; at + window <= samples; at += window)
-            windows.add(cydaw::audio::Decibels::gainToDecibels(audio.getRMSLevel(0, at, window), -120.0f));
-        set(result, "windowsDb", windows);
-        set(result, "stateBytes", static_cast<std::int64_t>(cydaw::base::JSON::toString(state, true).getNumBytesAsUTF8()));
-        return ok(result);
-    }
-    if (command == "track_modulation") {
-        // {track, lfo: {rate, depth, offset, shape}, assign: {key: amount | false}}:
-        // what moves the track's parameters. Its value graph (an LFO into its
-        // output by default; edit it with the graph commands and "graph":
-        // "modulation"), each parameter's assignment (a key as list_parameters
-        // gives it, or its binding; an amount -1..1 enables it, false turns it
-        // off). Answers the LFO, the output now, whether it runs, the targets.
-        std::optional<RemoteTrack> track;
-        if (auto error = trackOrFail(track); !error.isVoid())
-            return error;
-        const auto ref = track->ref();
-        if (studio_.modulationGraphFor(ref) == nullptr)
-            return fail("only an audio track has a modulation");
-        if (const auto* lfo = request_.getProperty("lfo", {}).getDynamicObject()) {
-            auto settings = studio_.modulationLfo(ref);
-            const auto read = [lfo](const char* name, const double fallback) {
-                const auto value = lfo->getProperty(name);
-                return value.isVoid() ? fallback : static_cast<double>(value);
-            };
-            settings.rate = read("rate", settings.rate);
-            settings.depth = read("depth", settings.depth);
-            settings.offset = read("offset", settings.offset);
-            settings.shape = static_cast<int>(std::lround(read("shape", settings.shape)));
-            studio_.setModulationLfo(ref, settings);
-        }
-        cydaw::base::TextList problems;
-        if (const auto* assign = request_.getProperty("assign", {}).getDynamicObject())
-            for (const auto& property : assign->getProperties()) {
-                const auto key = property.name.toString();
-                cydaw::base::Text binding;
-                for (const auto& target : studio_.modulationTargets(ref))
-                    if (target.binding == key || target.binding.endsWith("." + key.fromFirstOccurrenceOf(".", false, false))
-                        || target.binding.endsWith(key))
-                        binding = target.binding;
-                if (binding.isEmpty()) {
-                    problems.add("no parameter \"" + key + "\" to modulate");
-                    continue;
-                }
-                const auto off = property.value.isBool() && !static_cast<bool>(property.value);
-                studio_.setModulationAssignment(ref, binding, !off, off ? 0.25 : static_cast<double>(property.value));
-            }
-        auto result = object();
-        const auto lfo = studio_.modulationLfo(ref);
-        auto settings = object();
-        set(settings, "found", lfo.found);
-        set(settings, "rate", lfo.rate);
-        set(settings, "depth", lfo.depth);
-        set(settings, "offset", lfo.offset);
-        set(settings, "shape", lfo.shape);
-        set(result, "lfo", settings);
-        set(result, "output", studio_.modulationOutput(ref));
-        set(result, "active", studio_.modulationActive(ref));
-        cydaw::base::Array<cydaw::base::Value> targets;
-        for (const auto& target : studio_.modulationTargets(ref)) {
-            auto entry = object();
-            set(entry, "binding", target.binding);
-            set(entry, "label", target.label);
-            set(entry, "enabled", target.enabled);
-            set(entry, "amount", target.amount);
-            targets.add(entry);
-        }
-        set(result, "targets", targets);
-        if (!problems.isEmpty())
-            set(result, "problems", strings(problems));
-        return ok(result);
-    }
-    if (command == "cab_impulse") {
-        // {track, nodeId?, file | clear: true}: a "Baffle et micro" card's
-        // impulse response (or an Empreinte's, a place's) loaded from a sound
-        // file, or taken out. Answers
-        // what it holds: {name, channels, frames, sampleRate} or nothing.
-        std::optional<RemoteTrack> track;
-        if (auto error = trackOrFail(track); !error.isVoid())
-            return error;
-        auto* slot = studio_.graphFor(track->ref());
-        if (slot == nullptr)
-            return fail("that track has no graph");
-        auto nodeId = static_cast<std::uint64_t>(static_cast<std::int64_t>(request_.getProperty("nodeId", 0)));
-        if (nodeId == 0)
-            for (const auto& node : slot->graph().editorNodes())
-                if (node.typeKey == "cab-sim" || node.typeKey == "empreinte") {
-                    nodeId = node.id;
-                    break;
-                }
-        if (nodeId == 0)
-            return fail("no Baffle et micro or Empreinte card on that track");
-        if (has("file")) {
-            cydaw::base::Text error;
-            if (!studio_.loadCabImpulse(track->ref(), nodeId, fileFor(text("file")), error))
-                return fail(error);
-        } else if (flag("clear", false)) {
-            (void) studio_.clearCabImpulse(track->ref(), nodeId);
-        }
-        auto result = object();
-        set(result, "nodeId", static_cast<std::int64_t>(nodeId));
-        if (const auto response = slot->graph().nodeImpulse(nodeId)) {
-            set(result, "name", cydaw::base::Text(response->name));
-            set(result, "channels", static_cast<int>(response->channels.size()));
-            set(result, "frames", static_cast<std::int64_t>(response->length()));
-            set(result, "sampleRate", response->sampleRate);
-        }
-        return ok(result);
-    }
-    if (command == "sidechain") {
-        // {track, nodeId?, source | clear: true}: what the detector of a
-        // compressor or a gate listens to, another track routed into it, or
-        // its own sound. Answers {nodeId, source (name), input (node)}.
-        std::optional<RemoteTrack> track;
-        if (auto error = trackOrFail(track); !error.isVoid())
-            return error;
-        auto* slot = studio_.graphFor(track->ref());
-        if (slot == nullptr)
-            return fail("that track has no graph");
-        auto nodeId = static_cast<std::uint64_t>(static_cast<std::int64_t>(request_.getProperty("nodeId", 0)));
-        if (nodeId == 0)
-            for (const auto& node : slot->graph().editorNodes())
-                if (studio_.hasSidechain(track->ref(), node.id)) {
-                    nodeId = node.id;
-                    break;
-                }
-        if (nodeId == 0 || !studio_.hasSidechain(track->ref(), nodeId))
-            return fail("no device with a sidechain (Compresseur Pro, Porte) on that track");
-        if (has("source")) {
-            const auto source = resolveTrack(request_.getProperty("source", cydaw::base::Value()));
-            if (!source)
-                return fail("no such source track");
-            if (const auto set = studio_.setSidechainSource(track->ref(), nodeId, source->ref()); set.failed())
-                return fail(set.getErrorMessage());
-        } else if (flag("clear", false)) {
-            if (const auto set = studio_.setSidechainSource(track->ref(), nodeId, std::nullopt); set.failed())
-                return fail(set.getErrorMessage());
-        }
-        auto result = object();
-        set(result, "nodeId", static_cast<std::int64_t>(nodeId));
-        if (const auto source = studio_.sidechainSource(track->ref(), nodeId)) {
-            set(result, "source", studio_.trackName(*source));
-            for (const auto& output : studio_.trackOutputs(*source))
-                if (output.destination == studio_.routingKey(track->ref()) && output.input != 0)
-                    set(result, "input", static_cast<std::int64_t>(output.input));
-        }
-        return ok(result);
-    }
-    if (command == "effect_chain_check") {
-        // {track, hz, amplitude, seconds}: the track's effects as an exported
-        // plug-in gets them (the state written, restored, compiled), a sine
-        // through them offline. No device, no sound. Answers the levels in
-        // and out (dB RMS), the peak, and the second and third harmonics
-        // against the fundamental (dB).
-        std::optional<RemoteTrack> track;
-        if (auto error = trackOrFail(track); !error.isVoid())
-            return error;
-        auto* slot = studio_.graphFor(track->ref());
-        if (slot == nullptr)
-            return fail("that track has no graph");
-        std::optional<engine::NativeDspGraph> native;
-        // "live": the graph as the track plays it (a Replacer's instrument
-        // with it), not as an exported plug-in restores it.
-        if (flag("live", false)) {
-            native = slot->graph().nativeDspGraph();
-            studio_.attachReplacerInstruments(track->ref(), *native);
-        } else {
-            const auto state = slot->graph().createVst3RuntimeState();
-            cydaw::base::Text error;
-            native = app::restoreNativeDspGraphState(state.getProperty("native", {}), error);
-            if (!native)
-                return fail("the chain does not restore: " + error);
-            // A cabinet's response, as the plug-in puts it back; each
-            // Replacer's instrument.
-            app::attachImpulses(*native, state.getProperty("editor", {}));
-            app::attachReplacerInstruments(*native, state, true);
-        }
-        constexpr auto rate = 48'000.0;
-        constexpr auto block = 512;
-        app::NativeDspRuntime chain;
-        chain.prepare(rate, block, 2);
-        if (const auto compiled = chain.setGraph(*native); compiled.failed())
-            return fail("the chain does not compile: " + compiled.getErrorMessage());
-        const auto hz = cydaw::base::limit(20.0, 20'000.0, number("hz", 220.0));
-        const auto amplitude = cydaw::base::limit(0.0, 1.0, number("amplitude", 0.3));
-        // "clicks": a click of `amplitude` every quarter of a second instead
-        // of the sine (transients, for a Replacer).
-        const auto clicks = text("signal").trim() == "clicks";
-        const auto samples = static_cast<int>(cydaw::base::limit(0.1, 10.0, number("seconds", 1.0)) * rate);
-        std::vector<float> out;
-        out.reserve(static_cast<std::size_t>(samples));
-        cydaw::audio::SampleBuffer<float> buffer(2, block);
-        for (auto start = 0; start < samples; start += block) {
-            const auto count = std::min(block, samples - start);
-            for (auto i = 0; i < count; ++i) {
-                const auto value = clicks ? ((start + i) % static_cast<int>(rate / 4.0) < 4 ? static_cast<float>(amplitude) : 0.0f)
-                                          : static_cast<float>(
-                                                amplitude * std::sin(2.0 * cydaw::base::MathConstants<double>::pi * hz * (start + i) / rate));
-                buffer.setSample(0, i, value);
-                buffer.setSample(1, i, value);
-            }
-            (void) chain.process(buffer, 0, count);
-            out.insert(out.end(), buffer.getReadPointer(0), buffer.getReadPointer(0) + count);
-        }
-        // Past the first tenth of a second: what it settles to.
-        const auto from = static_cast<std::size_t>(rate * 0.1);
-        const auto level = [&](const double frequency) {
-            const auto omega = 2.0 * cydaw::base::MathConstants<double>::pi * frequency / rate;
-            const auto coefficient = 2.0 * std::cos(omega);
-            double previous {};
-            double before {};
-            for (auto i = from; i < out.size(); ++i) {
-                const auto now = static_cast<double>(out[i]) + coefficient * previous - before;
-                before = previous;
-                previous = now;
-            }
-            const auto power = previous * previous + before * before - coefficient * previous * before;
-            return 20.0 * std::log10(std::max(1.0e-12, 2.0 * std::sqrt(std::max(0.0, power))
-                                                            / static_cast<double>(std::max<std::size_t>(1, out.size() - from))));
-        };
-        auto energy = 0.0;
-        auto peak = 0.0f;
-        for (auto i = from; i < out.size(); ++i) {
-            energy += static_cast<double>(out[i]) * out[i];
-            peak = std::max(peak, std::abs(out[i]));
-        }
-        auto result = object();
-        set(result, "inputDb", 20.0 * std::log10(amplitude / std::sqrt(2.0) + 1.0e-12));
-        set(result, "outputDb", 10.0 * std::log10(energy / static_cast<double>(std::max<std::size_t>(1, out.size() - from)) + 1.0e-20));
-        set(result, "peakDb", cydaw::audio::Decibels::gainToDecibels(peak, -120.0f));
-        const auto fundamental = level(hz);
-        set(result, "fundamentalDb", fundamental);
-        set(result, "secondDb", level(hz * 2.0) - fundamental);
-        set(result, "thirdDb", level(hz * 3.0) - fundamental);
-        set(result, "nodes", static_cast<int>(chain.audioNodeCount()));
-        return ok(result);
-    }
-    if (command == "render_sound_model") {
-        // {model: .cysound, out: .wav, note, velocity, seconds, held, settings: {key: value}}:
-        // the voice played offline into a file, no device, no sound.
-        cydaw::base::Value json;
-        cydaw::base::Text error;
-        const auto model = app::loadSoundModelFile(fileFor(text("model")), json, error);
-        if (model == nullptr)
-            return fail(error);
-        auto values = cydaw::engine::defaultSoundModelValues();
-        if (const auto* settings = request_.getProperty("settings", {}).getDynamicObject())
-            for (const auto& property : settings->getProperties()) {
-                const auto index = cydaw::engine::soundModelSettingIndex(property.name.toString().toStdString());
-                if (index < 0)
-                    return fail("no sound model setting \"" + property.name.toString() + "\"");
-                values[static_cast<std::size_t>(index)] = static_cast<float>(static_cast<double>(property.value));
-            }
-        constexpr auto rate = 48'000.0;
-        const auto zone = model->zones.front();
-        const auto note = number("note", static_cast<double>(zone.rootNote));
-        const auto velocity = number("velocity", static_cast<double>(zone.velocity));
-        const auto samples = static_cast<int>(cydaw::base::limit(0.01, 60.0, number("seconds", 2.0)) * rate);
-        const auto held = has("held") ? static_cast<int>(number("held", 1.0) * rate) : samples;
-        auto voice = std::make_unique<cydaw::engine::SoundModelVoice>();
-        voice->prepare(rate);
-        voice->start(*model, values, note, velocity, rate);
-        // In stereo (a model analysed from a stereo recording keeps its image).
-        cydaw::audio::SampleBuffer<float> audio(2, samples);
-        auto ended = -1;
-        for (int index = 0; index < samples; ++index) {
-            if (index == held)
-                voice->release();
-            auto left = 0.0;
-            auto right = 0.0;
-            voice->nextFrame(model.get(), values, rate, left, right);
-            audio.setSample(0, index, static_cast<float>(left));
-            audio.setSample(1, index, static_cast<float>(right));
-            if (ended < 0 && !voice->active())
-                ended = index;
-        }
-        const auto out = fileFor(text("out"));
-        out.deleteFile();
-        cydaw::integration::WaveFormat wav;
-        std::unique_ptr<cydaw::base::OutputStream> stream(out.createOutputStream().release());
-        if (stream == nullptr)
-            return fail("cannot write " + out.getFullPathName());
-        auto writer = wav.createWriterFor(
-            stream, cydaw::audio::AudioFormatWriterOptions().withSampleRate(rate).withNumChannels(2).withBitsPerSample(24));
-        if (writer == nullptr)
-            return fail("cannot write " + out.getFullPathName());
-        writer->writeFromAudioSampleBuffer(audio, 0, samples);
-        writer.reset();
-        auto result = object();
-        set(result, "out", out.getFullPathName());
-        set(result, "peakDb", cydaw::audio::Decibels::gainToDecibels(audio.getMagnitude(0, 0, samples), -120.0f));
-        set(result, "endedAt", ended >= 0 ? ended / rate : -1.0);
-        set(result, "description", app::describeSoundModel(*model));
-        return ok(result);
-    }
-    if (command == "add_track_input" || command == "remove_track_input") {
-        // {track, name}: an audio input beside its main one (a sidechain),
-        // or that input gone (by name or number) with what is routed into it.
-        std::optional<RemoteTrack> track;
-        if (auto error = trackOrFail(track); !error.isVoid())
-            return error;
-        const auto ref = track->ref();
-        if (track->master || track->bus)
-            return fail("only a track has inputs to add (not the master, not a virtual bus)");
-        if (command == "add_track_input") {
-            if (!studio_.addTrackInput(ref, text("name")))
-                return fail("no input could be added (3 at most beside the main one)");
-        } else {
-            const auto input = inputOf(ref, request_.getProperty("input", request_.getProperty("name", cydaw::base::Value())));
-            if (!input || *input == 0)
-                return fail("no such input; status lists them");
-            if (const auto removed = studio_.removeTrackInput(ref, *input); removed.failed())
-                return fail(removed.getErrorMessage());
-        }
-        auto result = object();
-        set(result, "track", studio_.trackName(ref));
-        set(result, "inputs", inputsSummary(ref));
-        return ok(result);
-    }
-    if (command == "routing") {
-        // {track, outputs: [{destination: "master" | a track's name or index,
-        //  gainDb, input: the destination's input by name or number, preFader}
-        //  or {hardware: an output bus's name or id, gainDb, preFader}]}
-        std::optional<RemoteTrack> track;
-        if (auto error = trackOrFail(track); !error.isVoid())
-            return error;
-        const auto ref = track->ref();
-        if (const auto* list = request_.getProperty("outputs", cydaw::base::Value()).getArray()) {
-            std::vector<TrackOutput> outputs;
-            for (const auto& item : *list) {
-                TrackOutput output;
-                output.gainDb = static_cast<float>(static_cast<double>(item.getProperty("gainDb", 0.0)));
-                const auto destination = item.getProperty("destination", "master");
-                if (const auto hardware = item.getProperty("hardware", cydaw::base::Value()); !hardware.isVoid()) {
-                    const auto spec = hardware.toString().trim();
-                    for (const auto& bus : engine_.virtualBuses())
-                        if (bus.direction == app::VirtualBusDirection::output
-                            && (bus.name.equalsIgnoreCase(spec.toRawUTF8()) || cydaw::base::Text(static_cast<std::int64_t>(bus.id)) == spec))
-                            output.hardware = bus.id;
-                    if (output.hardware == 0)
-                        return fail("no output bus \"" + spec + "\"; list_buses lists them");
-                    output.hardwareAfterEffects = static_cast<bool>(item.getProperty("hardwareAfterEffects", false));
-                } else if (!destination.toString().equalsIgnoreCase("master")) {
-                    const auto resolved = resolveTrack(destination);
-                    if (!resolved || resolved->bus || resolved->master)
-                        return fail("no track \"" + destination.toString() + "\" to route into");
-                    output.destination = studio_.routingKey(resolved->ref());
-                    const auto input = inputOf(resolved->ref(), item.getProperty("input", cydaw::base::Value()));
-                    if (!input)
-                        return fail("\"" + destination.toString() + "\" has no input \"" + item.getProperty("input", "").toString()
-                                    + "\"; status lists its inputs");
-                    output.input = *input;
-                }
-                output.preFader = static_cast<bool>(item.getProperty("preFader", false));
-                outputs.push_back(output);
-            }
-            if (const auto applied = studio_.setTrackOutputs(ref, std::move(outputs)); applied.failed())
-                return fail(applied.getErrorMessage());
-        }
-        auto result = object();
-        set(result, "track", studio_.trackName(ref));
-        set(result, "outputs", outputsSummary(ref));
-        cydaw::base::TextList senders;
-        for (const auto& sender : studio_.trackSenders(ref))
-            senders.add(studio_.trackName(sender));
-        set(result, "senders", strings(senders));
-        set(result, "bus", studio_.isBusTrack(ref));
-        set(result, "inputs", inputsSummary(ref));
-        return ok(result);
-    }
+    if (command == "instrument_export_check")
+        return onInstrumentExportCheck();
+    if (command == "track_modulation")
+        return onTrackModulation();
+    if (command == "cab_impulse")
+        return onCabImpulse();
+    if (command == "sidechain")
+        return onSidechain();
+    if (command == "effect_chain_check")
+        return onEffectChainCheck();
+    if (command == "render_sound_model")
+        return onRenderSoundModel();
+    if (command == "add_track_input" || command == "remove_track_input")
+        return onTrackInput();
+    if (command == "routing")
+        return onRouting();
     if (command == "set_track")
         return onSetTrack();
     if (command == "add_notes" || command == "list_notes" || command == "clear_notes" || command == "add_midi_clips")
@@ -1956,87 +1306,16 @@ cydaw::base::Value Commands::run()
         studio_.refreshTranslations();
         return ok(status());
     }
-    if (command == "value_list" && has("plugin")) {
-        // {track, plugin, open}: a plug-in card's list of values (every
-        // parameter, searched, the last touched first).
-        std::optional<RemoteTrack> track;
-        if (auto error = trackOrFail(track); !error.isVoid())
-            return error;
-        const auto ref = track->ref();
-        const auto plugin = static_cast<std::size_t>(number("plugin", 0.0));
-        if (ref.midi || ref.master || plugin >= studio_.engine().trackPlugins(ref.audioIndex).size())
-            return fail("no plug-in " + cydaw::base::Text(static_cast<int>(plugin)) + " on that audio track");
-        if (!ui_.showPluginValueList(ref, plugin, flag("open", true)))
-            return fail("this interface shows no lists of values");
-        auto result = object();
-        set(result, "open", flag("open", true));
-        return ok(result);
-    }
-    if (command == "value_list") {
-        // {track, nodeId, open}: a card's list of values in the devices' strip
-        // (with "plugin" in place of nodeId: a plug-in card's).
-        std::optional<GraphTarget> target;
-        if (auto error = targetOrFail(target); !error.isVoid())
-            return error;
-        if (!target->track)
-            return fail("a list of values belongs to a track's card");
-        const auto nodeId = static_cast<std::uint64_t>(number("nodeId", 0.0));
-        if (!ui_.showValueList(*target->track, nodeId, flag("open", true)))
-            return fail("this interface shows no lists of values");
-        // Its values as the list shows them: the touched first (the last at
-        // the top), then the others; "filter" as its search.
-        auto& graph = target->slot->graph();
-        const auto nodes = graph.editorNodes();
-        const auto node = std::find_if(nodes.begin(), nodes.end(), [nodeId](const auto& item) { return item.id == nodeId; });
-        if (node == nodes.end())
-            return fail("no card " + cydaw::base::Text(static_cast<std::int64_t>(nodeId)) + " on that track");
-        const auto filter = text("filter").trim();
-        std::vector<std::pair<std::uint64_t, const app::GraphDocument::EditorParameter*>> order;
-        for (const auto& parameter : node->parameters)
-            if ((filter.isEmpty() || parameter.label.containsIgnoreCase(filter) || parameter.binding.containsIgnoreCase(filter))
-                && !parameter.binding.endsWith(".ownerLow") && !parameter.binding.endsWith(".ownerHigh"))
-                order.emplace_back(graph.editorParameterTouch(parameter.binding), &parameter);
-        std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        cydaw::base::Array<cydaw::base::Value> values;
-        for (const auto& [touch, parameter] : order) {
-            auto entry = object();
-            set(entry, "binding", parameter->binding);
-            set(entry, "label", parameter->label);
-            set(entry, "value", parameter->value);
-            set(entry, "unit", parameter->unit);
-            set(entry, "touched", touch != 0);
-            values.add(entry);
-        }
-        auto result = object();
-        set(result, "values", values);
-        return ok(result);
-    }
+    if (command == "value_list" && has("plugin"))
+        return onPluginValueList();
+    if (command == "value_list")
+        return onValueList();
     if (command == "modulator")
         return onModulator();
     if (command == "container")
         return onContainer();
-    if (command == "ui_spots") {
-        // {record, filter}: where the knobs (knob:<binding>) and the
-        // modulators' arrows (modulator-arrow:<id>) were last drawn, in the
-        // coordinates ui_input takes; record false stops recording.
-        ui::setSpotRecording(flag("record", true));
-        const auto filter = text("filter");
-        cydaw::base::Array<cydaw::base::Value> spots;
-        for (const auto& spot : ui::recordedSpots()) {
-            if (filter.isNotEmpty() && !cydaw::base::Text(spot.key).contains(filter))
-                continue;
-            auto entry = object();
-            set(entry, "key", cydaw::base::Text(spot.key));
-            set(entry, "x", (spot.min.x + spot.max.x) * 0.5f);
-            set(entry, "y", (spot.min.y + spot.max.y) * 0.5f);
-            set(entry, "width", spot.max.x - spot.min.x);
-            set(entry, "height", spot.max.y - spot.min.y);
-            spots.add(entry);
-        }
-        auto result = object();
-        set(result, "spots", spots);
-        return ok(result);
-    }
+    if (command == "ui_spots")
+        return onUiSpots();
     if (command == "device_window") {
         // {track ("master" too), nodeId (0: the track's whole graph), open}
         std::optional<GraphTarget> target;
@@ -2048,24 +1327,8 @@ cydaw::base::Value Commands::run()
             return fail("this interface shows no device windows");
         return ok(graphSummary(*target));
     }
-    if (command == "layout") {
-        // {"action": "list" | "save" | "load" | "delete", "name"}
-        const auto action = text("action").trim().toLowerCase();
-        const auto name = text("name").trim();
-        if (action == "save" || action == "load") {
-            const auto done = action == "save" ? ui_.saveLayoutAs(name) : ui_.loadLayout(name);
-            if (done.failed())
-                return fail(done.getErrorMessage());
-        } else if (action == "delete") {
-            if (!ui_.deleteLayout(name))
-                return fail("no layout \"" + name + "\"");
-        } else if (action.isNotEmpty() && action != "list") {
-            return fail("action: list, save, load or delete");
-        }
-        auto result = object();
-        set(result, "layouts", strings(ui_.layoutNames()));
-        return ok(result);
-    }
+    if (command == "layout")
+        return onLayout();
     if (command == "ui_input") {
         if (const auto error = ui_.injectInput(request_.getProperty("events", cydaw::base::Value())); error.isNotEmpty())
             return fail(error);
@@ -2197,6 +1460,869 @@ cydaw::base::Value Commands::run()
     return fail("unknown command \"" + command + "\"");
 }
 
+cydaw::base::Value Commands::onKeyLatency()
+{
+    namespace probe = app::key_latency;
+    if (!probe::enabled) return fail("Start the isolated diagnostic session with CYDAW_KEY_LATENCY_PROBE=1");
+    // Opt-in diagnostic: occupy the application dispatcher, never the audio thread.
+    if(const auto stall=std::clamp(int(number("stallMs",0)),0,500);stall>0)
+        cydaw::base::Thread::sleep(stall);
+    if (flag("arm", false)) probe::arm(static_cast<int>(number("virtualKey", 65)));
+    auto result = object();
+    set(result, "nowNs", static_cast<std::int64_t>(probe::now()));
+    set(result, "windowNs", static_cast<std::int64_t>(probe::windowNs.load()));
+    set(result, "queuedNs", static_cast<std::int64_t>(probe::queuedNs.load()));
+    set(result, "collectedNs", static_cast<std::int64_t>(probe::collectedNs.load()));
+    set(result, "outputNs", static_cast<std::int64_t>(probe::outputNs.load()));
+    set(result, "midiFrame", probe::offset.load());
+    set(result, "signalFrame", probe::firstSignalFrame.load());
+    set(result, "note", probe::note.load());
+    set(result, "preSignalPeak", static_cast<double>(probe::preSignalPeak.load()));
+    set(result, "armed", probe::armed.load());
+    return ok(result);
+}
+
+cydaw::base::Value Commands::onTempoMap()
+{
+    if (const auto points = request_.getProperty("points"); points.isArray()) {
+        std::vector<Engine::TempoPoint> changes;
+        for (const auto& point : *points.getArray())
+            changes.push_back({ numberOf(point, "beat", -1), numberOf(point, "bpm", engine_.tempo()),
+                                static_cast<int>(numberOf(point, "numerator", engine_.timeSignatureNumerator())),
+                                static_cast<int>(numberOf(point, "denominator", engine_.timeSignatureDenominator())) });
+        engine_.setTempoChanges(std::move(changes));
+        studio_.markDirty();
+    }
+    if (has("anchorSeconds")) {
+        if (!engine_.anchorTempoBeat(number("beat", -1), number("anchorSeconds", -1)))
+            return fail("The requested grid anchor is invalid or requires an out-of-range tempo");
+        studio_.markDirty();
+    }
+    auto result = object();
+    const auto beat = has("seconds") ? engine_.beatAtTime(number("seconds", 0)) : number("beat", 0);
+    const auto measure = engine_.tempoMap().measureAt(beat);
+    set(result, "beat", beat);
+    set(result, "seconds", engine_.timeAtBeat(beat));
+    set(result, "bar", measure.number);
+    set(result, "numerator", measure.numerator);
+    set(result, "denominator", measure.denominator);
+    set(result, "bpm", engine_.tempoMap().atBeat(beat).bpm);
+    return ok(result);
+}
+
+cydaw::base::Value Commands::onRenderArrangement()
+{
+    const auto& command = command_;
+    if (!has("path") || text("path").trim().isEmpty())
+        return fail("A destination path is required");
+    const auto path = fileFor(text("path"));
+    if (command == "collect_media") {
+        const auto result = studio_.collectSessionMedia(path);
+        return result.failed() ? fail(result.getErrorMessage()) : ok(object());
+    }
+    std::optional<TrackRef> only;
+    if (has("track")) {
+        const auto track = resolveTrack(request_.getProperty("track"));
+        if (!track || track->master || track->bus)
+            return fail("The render track was not found");
+        only = track->ref();
+    }
+    auto job = std::make_shared<app::ArrangementRender>();
+    job->destination = path;
+    job->stems = flag("stems", false);
+    job->analyze = flag("analyze", false);
+    job->exclusive = flag("async", false);
+    job->rate = static_cast<int>(number("sampleRate", job->rate));
+    job->bits = static_cast<int>(number("bitsPerSample", job->bits));
+    // (A single file: its extension says it.)
+    if (job->stems && has("format"))
+        job->format = text("format").trim().toLowerCase();
+    if (has("sourceJobId")) {
+        job->sourceJobId = text("sourceJobId").trim();
+        if (job->sourceJobId.isEmpty() || !has("ranges"))
+            return fail("To extract an existing master, supply sourceJobId and ranges");
+    }
+    if (has("ranges")) {
+        const auto* ranges = request_["ranges"].getArray();
+        if (has("from") || has("to") || !ranges || ranges->isEmpty() || ranges->size() > 64)
+            return fail("Use either from/to or ranges with 1 to 64 ordered {from,to} pairs in seconds");
+        for (const auto& span : *ranges) {
+            if (!numeric(span["from"]) || !numeric(span["to"]))
+                return fail("Each range requires numeric from and to in seconds");
+            job->ranges.push_back({ numberOf(span, "from", 0), numberOf(span, "to", 0) });
+        }
+    } else {
+        if ((has("from") && !numeric(request_["from"])) || (has("to") && !numeric(request_["to"])))
+            return fail("from and to must be numbers in seconds");
+        job->ranges.push_back({ number("from", 0), number("to", engine_.length()) });
+    }
+    const auto result = studio_.renderArrangement(job, only, flag("async", false));
+    return result.failed() ? fail(result.getErrorMessage()) : ok(describeRender(*job));
+}
+
+cydaw::base::Value Commands::onBounceMidi()
+{
+    const auto& command = command_;
+    std::optional<RemoteTrack> track;
+    if (auto error = trackOrFail(track); !error.isVoid())
+        return error;
+    if (command == "return_to_midi") {
+        if (const auto source = studio_.returnToMidi(track->ref())) {
+            ui_.selectTrack(*source);
+            return ok(status());
+        }
+        return fail("this audio track has no MIDI bounce source");
+    }
+    const auto result = command == "freeze_midi" ? studio_.freezeMidiTrack(track->ref(), number("tail", 4.0), flag("background", false))
+        : studio_.bounceMidiTrack(track->ref(), flag("preFader", false), number("tail", 4.0));
+    return result.wasOk() ? ok(status()) : fail(result.getErrorMessage());
+}
+
+cydaw::base::Value Commands::onInstrumentChoices()
+{
+    // What a pad, a layer or a Replacer can play: CyDAW's instruments
+    // (catalogue keys), the factory's ("factory:<key>", with their
+    // category, and whether their samples are still to download).
+    cydaw::base::Array<cydaw::base::Value> listed;
+    for (const auto& choice : studio_.instrumentChoices()) {
+        auto entry = object();
+        set(entry, "key", choice.key);
+        set(entry, "name", choice.name);
+        set(entry, "category", choice.category);
+        set(entry, "missing", choice.missing);
+        listed.add(entry);
+    }
+    auto result = object();
+    set(result, "instruments", listed);
+    return ok(result);
+}
+
+cydaw::base::Value Commands::onRack()
+{
+    // {track, action: "list" | "add" | "instrument" | "mix" | "sample" | "remove" | "open" | "close", note, pad,
+    // instrument, file, name, playAs, gainDb, pan, mute, solo, choke, keyLow, keyHigh, velocityLow,
+    // velocityHigh}: an instrument container's pads (Drum Machine) or layers (Instrument Layer,
+    // Selector: by "pad", their place; "add" makes the next). An instrument is a catalogue key or
+    // "factory:<key>". Answers them all, the container's kind and the layer a selector plays.
+    std::optional<RemoteTrack> track;
+    if (auto error = trackOrFail(track); !error.isVoid())
+        return error;
+    const auto ref = track->ref();
+    if (!ref.midi)
+        return fail("a rack is an instrument track's");
+    const auto action = text("action").isNotEmpty() ? text("action") : cydaw::base::Text("list");
+    const auto note = static_cast<int>(number("note", 36.0));
+    std::optional<std::size_t> pad;
+    if (has("pad"))
+        pad = static_cast<std::size_t>(number("pad", 0.0));
+    else
+        pad = studio_.rackPadOfNote(ref, note);
+    cydaw::base::Text error;
+    if (action == "add") {
+        if (!studio_.addRackPad(ref, note, text("instrument"), error))
+            return fail(error);
+    } else if (action == "instrument") {
+        if (!pad || !studio_.setRackPadInstrument(ref, *pad, text("instrument"), error))
+            return fail(error.isNotEmpty() ? error : cydaw::base::Text("no pad there"));
+    } else if (action == "sample") {
+        if (!studio_.loadRackPadSample(ref, note, fileFor(text("file")), error))
+            return fail(error);
+    } else if (action == "remove") {
+        if (!pad || !studio_.removeRackPad(ref, *pad))
+            return fail("no pad there");
+    } else if (action == "mix") {
+        const auto* current = pad ? studio_.rackPad(ref, *pad) : nullptr;
+        if (current == nullptr)
+            return fail("no pad there");
+        auto mix = Studio::mixOf(*current);
+        if (has("newNote"))
+            mix.note = static_cast<int>(number("newNote", mix.note));
+        if (has("name"))
+            mix.name = text("name");
+        if (has("playAs"))
+            mix.playAs = static_cast<int>(number("playAs", mix.playAs));
+        if (has("gainDb"))
+            mix.gainDb = static_cast<float>(number("gainDb", mix.gainDb));
+        if (has("pan"))
+            mix.pan = static_cast<float>(number("pan", mix.pan));
+        if (has("mute"))
+            mix.muted = flag("mute", mix.muted);
+        if (has("solo"))
+            mix.solo = flag("solo", mix.solo);
+        if (has("choke"))
+            mix.choke = static_cast<int>(number("choke", mix.choke));
+        if (has("keyLow"))
+            mix.keyLow = static_cast<int>(number("keyLow", mix.keyLow));
+        if (has("keyHigh"))
+            mix.keyHigh = static_cast<int>(number("keyHigh", mix.keyHigh));
+        if (has("velocityLow"))
+            mix.velocityLow = static_cast<int>(number("velocityLow", mix.velocityLow));
+        if (has("velocityHigh"))
+            mix.velocityHigh = static_cast<int>(number("velocityHigh", mix.velocityHigh));
+        (void) studio_.setRackPadMix(ref, *pad, mix);
+    } else if (action == "open") {
+        if (!pad || studio_.rackPad(ref, *pad) == nullptr)
+            return fail("no pad there");
+        ui_.selectTrack(ref);
+        ui_.openRackPad(std::make_pair(ref.owner(), static_cast<int>(*pad)));
+    } else if (action == "close") {
+        ui_.openRackPad(std::nullopt);
+    } else if (action != "list") {
+        return fail("action is list, add, instrument, mix, sample, remove, open or close");
+    }
+    auto result = object();
+    set(result, "rack", studio_.isRack(ref));
+    set(result, "kind", cydaw::base::Text(engine::instrument_container::name(studio_.containerKind(ref))));
+    set(result, "padsKind", studio_.padsKindName(ref));
+    set(result, "selected", studio_.selectedLayer(ref));
+    cydaw::base::Array<cydaw::base::Value> pads;
+    for (std::size_t index = 0; index < studio_.rackPadCount(ref); ++index) {
+        const auto* item = studio_.rackPad(ref, index);
+        auto entry = object();
+        set(entry, "pad", static_cast<int>(index));
+        set(entry, "note", item->note);
+        set(entry, "name", item->name);
+        set(entry, "playAs", item->playAs);
+        set(entry, "gainDb", item->gainDb);
+        set(entry, "pan", item->pan);
+        set(entry, "mute", item->muted);
+        set(entry, "solo", item->solo);
+        set(entry, "choke", item->choke);
+        set(entry, "keyLow", item->keyLow);
+        set(entry, "keyHigh", item->keyHigh);
+        set(entry, "velocityLow", item->velocityLow);
+        set(entry, "velocityHigh", item->velocityHigh);
+        cydaw::base::Array<cydaw::base::Value> devices;
+        cydaw::base::Array<cydaw::base::Value> cards;
+        for (const auto& node : item->graph->graph().editorNodes())
+            if (!node.boundary) {
+                devices.add(node.typeKey);
+                auto card = object();
+                set(card, "id", static_cast<std::int64_t>(node.id));
+                set(card, "type", node.typeKey);
+                cards.add(card);
+            }
+        set(entry, "devices", devices);
+        set(entry, "cards", cards);
+        set(entry, "peak", studio_.rackPadPeak(ref, index));
+        pads.add(cydaw::base::Value(entry));
+    }
+    set(result, "pads", pads);
+    return ok(result);
+}
+
+cydaw::base::Value Commands::onInstrumentExportCheck()
+{
+    // {track, note, velocity, seconds}: the instrument as an exported
+    // plug-in gets it — the state written into its project, restored as
+    // its setStateInformation restores it (the plan, then the model and
+    // the table from the graph), a note played offline by its renderer.
+    // No device, no sound, no build.
+    std::optional<RemoteTrack> track;
+    if (auto error = trackOrFail(track); !error.isVoid())
+        return error;
+    const auto* slot = studio_.graphFor(track->ref());
+    if (slot == nullptr)
+        return fail("that track has no graph");
+    const auto state = slot->graph().createVst3RuntimeState();
+    // "stateOut": the state itself, for a host to hand to the plug-in.
+    if (has("stateOut") && !fileFor(text("stateOut")).replaceWithText(cydaw::base::JSON::toString(state, true)))
+        return fail("cannot write " + text("stateOut"));
+    cydaw::base::Text error;
+    // As the plug-in's setStateInformation: the chain after the voices
+    // first (it stops there when that does not restore or compile).
+    const auto native = app::restoreNativeDspGraphState(state.getProperty("native", {}), error);
+    if (!native)
+        return fail("the exported chain does not restore: " + error);
+    {
+        app::NativeDspRuntime chain;
+        chain.prepare(48'000.0, 512, 2);
+        if (const auto compiled = chain.setGraph(*native); compiled.failed())
+            return fail("the exported chain does not compile: " + compiled.getErrorMessage());
+    }
+    auto plan = app::restorePolySynthGraphPlan(state.getProperty("polySynth", {}), error);
+    if (!plan)
+        return fail("the exported plan does not restore: " + error);
+    app::attachVoiceAssets(*plan, state.getProperty("editor", {}));
+    // A sampler's samples are decoded in the background: the plug-in
+    // waits for them as it restores, so does this.
+    const auto samplesReady = plan->sampler == nullptr
+                              || app::SampleStore::instance().waitUntilReady(*plan->sampler, 60'000);
+    constexpr auto rate = 48'000.0;
+    constexpr auto block = 512;
+    const auto samples = static_cast<int>(cydaw::base::limit(0.05, 30.0, number("seconds", 1.0)) * rate);
+    app::GraphPolySynthRenderer renderer;
+    renderer.prepare(rate);
+    renderer.setPlan(*plan);
+    cydaw::audio::SampleBuffer<float> audio(2, samples);
+    audio.clear();
+    cydaw::audio::SampleBuffer<float> scratch(2, block);
+    // "notes": [[note, velocity, seconds, length], ...] played at their
+    // times (let go after `length` seconds when given); else the one note
+    // at the start. "controllers": [[number, value, seconds], ...].
+    struct Hit {
+        int note {};
+        float velocity {};
+        int at {};
+        int off { -1 };
+    };
+    std::vector<Hit> hits;
+    if (const auto* list = request_.getProperty("notes", {}).getArray())
+        for (const auto& item : *list)
+            if (const auto* fields = item.getArray(); fields != nullptr && fields->size() >= 3) {
+                Hit hit { cydaw::base::limit(0, 127, static_cast<int>((*fields)[0])),
+                          static_cast<float>(cydaw::base::limit(0.0, 1.0, static_cast<double>((*fields)[1]))),
+                          static_cast<int>(cydaw::base::maximum(0.0, static_cast<double>((*fields)[2])) * rate) };
+                if (fields->size() >= 4)
+                    hit.off = hit.at + static_cast<int>(cydaw::base::maximum(0.0, static_cast<double>((*fields)[3])) * rate);
+                hits.push_back(hit);
+            }
+    if (hits.empty())
+        hits.push_back({ cydaw::base::limit(0, 127, static_cast<int>(number("note", 69.0))), static_cast<float>(number("velocity", 0.8)), 0 });
+    std::vector<std::array<int, 3>> moves;
+    if (const auto* list = request_.getProperty("controllers", {}).getArray())
+        for (const auto& item : *list)
+            if (const auto* fields = item.getArray(); fields != nullptr && fields->size() >= 3)
+                moves.push_back({ cydaw::base::limit(0, 127, static_cast<int>((*fields)[0])), cydaw::base::limit(0, 127, static_cast<int>((*fields)[1])),
+                                  static_cast<int>(cydaw::base::maximum(0.0, static_cast<double>((*fields)[2])) * rate) });
+    // Faster than real time: a lane waits for frames still on the disk.
+    const cydaw::base::ScopedValueSetter<bool> mayWait(engine::samplerMayWait, true);
+    for (auto start = 0; start < samples; start += block) {
+        const auto count = std::min(block, samples - start);
+        cydaw::midi::EventBuffer midi;
+        for (const auto& [controller, value, at] : moves)
+            if (at >= start && at < start + count)
+                midi.addEvent(cydaw::midi::Message::controllerEvent(1, controller, value), at - start);
+        for (const auto& hit : hits) {
+            if (hit.at >= start && hit.at < start + count)
+                midi.addEvent(cydaw::midi::Message::noteOn(1, hit.note, hit.velocity), hit.at - start);
+            if (hit.off >= start && hit.off < start + count)
+                midi.addEvent(cydaw::midi::Message::noteOff(1, hit.note), hit.off - start);
+        }
+        scratch.clear();
+        renderer.render(scratch, midi, 0, count);
+        for (auto channel = 0; channel < 2; ++channel)
+            audio.copyFrom(channel, start, scratch, channel, 0, count);
+    }
+    const auto settle = std::min(samples / 4, static_cast<int>(rate * 0.1));
+    auto result = object();
+    set(result, "waveform", static_cast<int>(plan->waveform));
+    set(result, "soundModel", plan->soundModel != nullptr);
+    if (plan->soundModel != nullptr)
+        set(result, "description", app::describeSoundModel(*plan->soundModel));
+    set(result, "wavetable", plan->wavetable != nullptr);
+    set(result, "sampler", plan->sampler != nullptr);
+    if (plan->sampler != nullptr) {
+        set(result, "samplerZones", static_cast<int>(plan->sampler->zones.size()));
+        set(result, "samplesReady", samplesReady);
+        cydaw::base::Array<cydaw::base::Value> samplerValues;
+        for (std::size_t index = 0; index < cydaw::engine::samplerSettingCount; ++index)
+            samplerValues.add(plan->samplerValues[index]);
+        set(result, "samplerValues", samplerValues);
+        set(result, "rmsRight", audio.getRMSLevel(1, settle, samples - settle));
+    }
+    set(result, "enabled", plan->enabled);
+    cydaw::base::Array<cydaw::base::Value> values;
+    for (std::size_t index = 0; index < cydaw::engine::soundModelSettingCount; ++index)
+        values.add(plan->soundModelValues[index]);
+    set(result, "soundModelValues", values);
+    set(result, "rms", audio.getRMSLevel(0, settle, samples - settle));
+    // The last half second: a held note still sounding (a loop) or not.
+    const auto tail = std::min(samples, static_cast<int>(rate * 0.5));
+    set(result, "tailRms", audio.getRMSLevel(0, samples - tail, tail));
+    set(result, "peakDb", cydaw::audio::Decibels::gainToDecibels(audio.getMagnitude(0, 0, samples), -120.0f));
+    // Its level every 50 ms (dB RMS): what happens over time.
+    cydaw::base::Array<cydaw::base::Value> windows;
+    const auto window = static_cast<int>(rate * 0.05);
+    for (auto at = 0; at + window <= samples; at += window)
+        windows.add(cydaw::audio::Decibels::gainToDecibels(audio.getRMSLevel(0, at, window), -120.0f));
+    set(result, "windowsDb", windows);
+    set(result, "stateBytes", static_cast<std::int64_t>(cydaw::base::JSON::toString(state, true).getNumBytesAsUTF8()));
+    return ok(result);
+}
+
+cydaw::base::Value Commands::onTrackModulation()
+{
+    // {track, lfo: {rate, depth, offset, shape}, assign: {key: amount | false}}:
+    // what moves the track's parameters. Its value graph (an LFO into its
+    // output by default; edit it with the graph commands and "graph":
+    // "modulation"), each parameter's assignment (a key as list_parameters
+    // gives it, or its binding; an amount -1..1 enables it, false turns it
+    // off). Answers the LFO, the output now, whether it runs, the targets.
+    std::optional<RemoteTrack> track;
+    if (auto error = trackOrFail(track); !error.isVoid())
+        return error;
+    const auto ref = track->ref();
+    if (studio_.modulationGraphFor(ref) == nullptr)
+        return fail("only an audio track has a modulation");
+    if (const auto* lfo = request_.getProperty("lfo", {}).getDynamicObject()) {
+        auto settings = studio_.modulationLfo(ref);
+        const auto read = [lfo](const char* name, const double fallback) {
+            const auto value = lfo->getProperty(name);
+            return value.isVoid() ? fallback : static_cast<double>(value);
+        };
+        settings.rate = read("rate", settings.rate);
+        settings.depth = read("depth", settings.depth);
+        settings.offset = read("offset", settings.offset);
+        settings.shape = static_cast<int>(std::lround(read("shape", settings.shape)));
+        studio_.setModulationLfo(ref, settings);
+    }
+    cydaw::base::TextList problems;
+    if (const auto* assign = request_.getProperty("assign", {}).getDynamicObject())
+        for (const auto& property : assign->getProperties()) {
+            const auto key = property.name.toString();
+            cydaw::base::Text binding;
+            for (const auto& target : studio_.modulationTargets(ref))
+                if (target.binding == key || target.binding.endsWith("." + key.fromFirstOccurrenceOf(".", false, false))
+                    || target.binding.endsWith(key))
+                    binding = target.binding;
+            if (binding.isEmpty()) {
+                problems.add("no parameter \"" + key + "\" to modulate");
+                continue;
+            }
+            const auto off = property.value.isBool() && !static_cast<bool>(property.value);
+            studio_.setModulationAssignment(ref, binding, !off, off ? 0.25 : static_cast<double>(property.value));
+        }
+    auto result = object();
+    const auto lfo = studio_.modulationLfo(ref);
+    auto settings = object();
+    set(settings, "found", lfo.found);
+    set(settings, "rate", lfo.rate);
+    set(settings, "depth", lfo.depth);
+    set(settings, "offset", lfo.offset);
+    set(settings, "shape", lfo.shape);
+    set(result, "lfo", settings);
+    set(result, "output", studio_.modulationOutput(ref));
+    set(result, "active", studio_.modulationActive(ref));
+    cydaw::base::Array<cydaw::base::Value> targets;
+    for (const auto& target : studio_.modulationTargets(ref)) {
+        auto entry = object();
+        set(entry, "binding", target.binding);
+        set(entry, "label", target.label);
+        set(entry, "enabled", target.enabled);
+        set(entry, "amount", target.amount);
+        targets.add(entry);
+    }
+    set(result, "targets", targets);
+    if (!problems.isEmpty())
+        set(result, "problems", strings(problems));
+    return ok(result);
+}
+
+cydaw::base::Value Commands::onCabImpulse()
+{
+    // {track, nodeId?, file | clear: true}: a "Baffle et micro" card's
+    // impulse response (or an Empreinte's, a place's) loaded from a sound
+    // file, or taken out. Answers
+    // what it holds: {name, channels, frames, sampleRate} or nothing.
+    std::optional<RemoteTrack> track;
+    if (auto error = trackOrFail(track); !error.isVoid())
+        return error;
+    auto* slot = studio_.graphFor(track->ref());
+    if (slot == nullptr)
+        return fail("that track has no graph");
+    auto nodeId = static_cast<std::uint64_t>(static_cast<std::int64_t>(request_.getProperty("nodeId", 0)));
+    if (nodeId == 0)
+        for (const auto& node : slot->graph().editorNodes())
+            if (node.typeKey == "cab-sim" || node.typeKey == "empreinte") {
+                nodeId = node.id;
+                break;
+            }
+    if (nodeId == 0)
+        return fail("no Baffle et micro or Empreinte card on that track");
+    if (has("file")) {
+        cydaw::base::Text error;
+        if (!studio_.loadCabImpulse(track->ref(), nodeId, fileFor(text("file")), error))
+            return fail(error);
+    } else if (flag("clear", false)) {
+        (void) studio_.clearCabImpulse(track->ref(), nodeId);
+    }
+    auto result = object();
+    set(result, "nodeId", static_cast<std::int64_t>(nodeId));
+    if (const auto response = slot->graph().nodeImpulse(nodeId)) {
+        set(result, "name", cydaw::base::Text(response->name));
+        set(result, "channels", static_cast<int>(response->channels.size()));
+        set(result, "frames", static_cast<std::int64_t>(response->length()));
+        set(result, "sampleRate", response->sampleRate);
+    }
+    return ok(result);
+}
+
+cydaw::base::Value Commands::onSidechain()
+{
+    // {track, nodeId?, source | clear: true}: what the detector of a
+    // compressor or a gate listens to, another track routed into it, or
+    // its own sound. Answers {nodeId, source (name), input (node)}.
+    std::optional<RemoteTrack> track;
+    if (auto error = trackOrFail(track); !error.isVoid())
+        return error;
+    auto* slot = studio_.graphFor(track->ref());
+    if (slot == nullptr)
+        return fail("that track has no graph");
+    auto nodeId = static_cast<std::uint64_t>(static_cast<std::int64_t>(request_.getProperty("nodeId", 0)));
+    if (nodeId == 0)
+        for (const auto& node : slot->graph().editorNodes())
+            if (studio_.hasSidechain(track->ref(), node.id)) {
+                nodeId = node.id;
+                break;
+            }
+    if (nodeId == 0 || !studio_.hasSidechain(track->ref(), nodeId))
+        return fail("no device with a sidechain (Compresseur Pro, Porte) on that track");
+    if (has("source")) {
+        const auto source = resolveTrack(request_.getProperty("source", cydaw::base::Value()));
+        if (!source)
+            return fail("no such source track");
+        if (const auto set = studio_.setSidechainSource(track->ref(), nodeId, source->ref()); set.failed())
+            return fail(set.getErrorMessage());
+    } else if (flag("clear", false)) {
+        if (const auto set = studio_.setSidechainSource(track->ref(), nodeId, std::nullopt); set.failed())
+            return fail(set.getErrorMessage());
+    }
+    auto result = object();
+    set(result, "nodeId", static_cast<std::int64_t>(nodeId));
+    if (const auto source = studio_.sidechainSource(track->ref(), nodeId)) {
+        set(result, "source", studio_.trackName(*source));
+        for (const auto& output : studio_.trackOutputs(*source))
+            if (output.destination == studio_.routingKey(track->ref()) && output.input != 0)
+                set(result, "input", static_cast<std::int64_t>(output.input));
+    }
+    return ok(result);
+}
+
+cydaw::base::Value Commands::onEffectChainCheck()
+{
+    // {track, hz, amplitude, seconds}: the track's effects as an exported
+    // plug-in gets them (the state written, restored, compiled), a sine
+    // through them offline. No device, no sound. Answers the levels in
+    // and out (dB RMS), the peak, and the second and third harmonics
+    // against the fundamental (dB).
+    std::optional<RemoteTrack> track;
+    if (auto error = trackOrFail(track); !error.isVoid())
+        return error;
+    auto* slot = studio_.graphFor(track->ref());
+    if (slot == nullptr)
+        return fail("that track has no graph");
+    std::optional<engine::NativeDspGraph> native;
+    // "live": the graph as the track plays it (a Replacer's instrument
+    // with it), not as an exported plug-in restores it.
+    if (flag("live", false)) {
+        native = slot->graph().nativeDspGraph();
+        studio_.attachReplacerInstruments(track->ref(), *native);
+    } else {
+        const auto state = slot->graph().createVst3RuntimeState();
+        cydaw::base::Text error;
+        native = app::restoreNativeDspGraphState(state.getProperty("native", {}), error);
+        if (!native)
+            return fail("the chain does not restore: " + error);
+        // A cabinet's response, as the plug-in puts it back; each
+        // Replacer's instrument.
+        app::attachImpulses(*native, state.getProperty("editor", {}));
+        app::attachReplacerInstruments(*native, state, true);
+    }
+    constexpr auto rate = 48'000.0;
+    constexpr auto block = 512;
+    app::NativeDspRuntime chain;
+    chain.prepare(rate, block, 2);
+    if (const auto compiled = chain.setGraph(*native); compiled.failed())
+        return fail("the chain does not compile: " + compiled.getErrorMessage());
+    const auto hz = cydaw::base::limit(20.0, 20'000.0, number("hz", 220.0));
+    const auto amplitude = cydaw::base::limit(0.0, 1.0, number("amplitude", 0.3));
+    // "clicks": a click of `amplitude` every quarter of a second instead
+    // of the sine (transients, for a Replacer).
+    const auto clicks = text("signal").trim() == "clicks";
+    const auto samples = static_cast<int>(cydaw::base::limit(0.1, 10.0, number("seconds", 1.0)) * rate);
+    std::vector<float> out;
+    out.reserve(static_cast<std::size_t>(samples));
+    cydaw::audio::SampleBuffer<float> buffer(2, block);
+    for (auto start = 0; start < samples; start += block) {
+        const auto count = std::min(block, samples - start);
+        for (auto i = 0; i < count; ++i) {
+            const auto value = clicks ? ((start + i) % static_cast<int>(rate / 4.0) < 4 ? static_cast<float>(amplitude) : 0.0f)
+                                      : static_cast<float>(
+                                            amplitude * std::sin(2.0 * cydaw::base::MathConstants<double>::pi * hz * (start + i) / rate));
+            buffer.setSample(0, i, value);
+            buffer.setSample(1, i, value);
+        }
+        (void) chain.process(buffer, 0, count);
+        out.insert(out.end(), buffer.getReadPointer(0), buffer.getReadPointer(0) + count);
+    }
+    // Past the first tenth of a second: what it settles to.
+    const auto from = static_cast<std::size_t>(rate * 0.1);
+    const auto level = [&](const double frequency) {
+        const auto omega = 2.0 * cydaw::base::MathConstants<double>::pi * frequency / rate;
+        const auto coefficient = 2.0 * std::cos(omega);
+        double previous {};
+        double before {};
+        for (auto i = from; i < out.size(); ++i) {
+            const auto now = static_cast<double>(out[i]) + coefficient * previous - before;
+            before = previous;
+            previous = now;
+        }
+        const auto power = previous * previous + before * before - coefficient * previous * before;
+        return 20.0 * std::log10(std::max(1.0e-12, 2.0 * std::sqrt(std::max(0.0, power))
+                                                        / static_cast<double>(std::max<std::size_t>(1, out.size() - from))));
+    };
+    auto energy = 0.0;
+    auto peak = 0.0f;
+    for (auto i = from; i < out.size(); ++i) {
+        energy += static_cast<double>(out[i]) * out[i];
+        peak = std::max(peak, std::abs(out[i]));
+    }
+    auto result = object();
+    set(result, "inputDb", 20.0 * std::log10(amplitude / std::sqrt(2.0) + 1.0e-12));
+    set(result, "outputDb", 10.0 * std::log10(energy / static_cast<double>(std::max<std::size_t>(1, out.size() - from)) + 1.0e-20));
+    set(result, "peakDb", cydaw::audio::Decibels::gainToDecibels(peak, -120.0f));
+    const auto fundamental = level(hz);
+    set(result, "fundamentalDb", fundamental);
+    set(result, "secondDb", level(hz * 2.0) - fundamental);
+    set(result, "thirdDb", level(hz * 3.0) - fundamental);
+    set(result, "nodes", static_cast<int>(chain.audioNodeCount()));
+    return ok(result);
+}
+
+cydaw::base::Value Commands::onRenderSoundModel()
+{
+    // {model: .cysound, out: .wav, note, velocity, seconds, held, settings: {key: value}}:
+    // the voice played offline into a file, no device, no sound.
+    cydaw::base::Value json;
+    cydaw::base::Text error;
+    const auto model = app::loadSoundModelFile(fileFor(text("model")), json, error);
+    if (model == nullptr)
+        return fail(error);
+    auto values = cydaw::engine::defaultSoundModelValues();
+    if (const auto* settings = request_.getProperty("settings", {}).getDynamicObject())
+        for (const auto& property : settings->getProperties()) {
+            const auto index = cydaw::engine::soundModelSettingIndex(property.name.toString().toStdString());
+            if (index < 0)
+                return fail("no sound model setting \"" + property.name.toString() + "\"");
+            values[static_cast<std::size_t>(index)] = static_cast<float>(static_cast<double>(property.value));
+        }
+    constexpr auto rate = 48'000.0;
+    const auto zone = model->zones.front();
+    const auto note = number("note", static_cast<double>(zone.rootNote));
+    const auto velocity = number("velocity", static_cast<double>(zone.velocity));
+    const auto samples = static_cast<int>(cydaw::base::limit(0.01, 60.0, number("seconds", 2.0)) * rate);
+    const auto held = has("held") ? static_cast<int>(number("held", 1.0) * rate) : samples;
+    auto voice = std::make_unique<cydaw::engine::SoundModelVoice>();
+    voice->prepare(rate);
+    voice->start(*model, values, note, velocity, rate);
+    // In stereo (a model analysed from a stereo recording keeps its image).
+    cydaw::audio::SampleBuffer<float> audio(2, samples);
+    auto ended = -1;
+    for (int index = 0; index < samples; ++index) {
+        if (index == held)
+            voice->release();
+        auto left = 0.0;
+        auto right = 0.0;
+        voice->nextFrame(model.get(), values, rate, left, right);
+        audio.setSample(0, index, static_cast<float>(left));
+        audio.setSample(1, index, static_cast<float>(right));
+        if (ended < 0 && !voice->active())
+            ended = index;
+    }
+    const auto out = fileFor(text("out"));
+    out.deleteFile();
+    cydaw::integration::WaveFormat wav;
+    std::unique_ptr<cydaw::base::OutputStream> stream(out.createOutputStream().release());
+    if (stream == nullptr)
+        return fail("cannot write " + out.getFullPathName());
+    auto writer = wav.createWriterFor(
+        stream, cydaw::audio::AudioFormatWriterOptions().withSampleRate(rate).withNumChannels(2).withBitsPerSample(24));
+    if (writer == nullptr)
+        return fail("cannot write " + out.getFullPathName());
+    writer->writeFromAudioSampleBuffer(audio, 0, samples);
+    writer.reset();
+    auto result = object();
+    set(result, "out", out.getFullPathName());
+    set(result, "peakDb", cydaw::audio::Decibels::gainToDecibels(audio.getMagnitude(0, 0, samples), -120.0f));
+    set(result, "endedAt", ended >= 0 ? ended / rate : -1.0);
+    set(result, "description", app::describeSoundModel(*model));
+    return ok(result);
+}
+
+cydaw::base::Value Commands::onTrackInput()
+{
+    const auto& command = command_;
+    // {track, name}: an audio input beside its main one (a sidechain),
+    // or that input gone (by name or number) with what is routed into it.
+    std::optional<RemoteTrack> track;
+    if (auto error = trackOrFail(track); !error.isVoid())
+        return error;
+    const auto ref = track->ref();
+    if (track->master || track->bus)
+        return fail("only a track has inputs to add (not the master, not a virtual bus)");
+    if (command == "add_track_input") {
+        if (!studio_.addTrackInput(ref, text("name")))
+            return fail("no input could be added (3 at most beside the main one)");
+    } else {
+        const auto input = inputOf(ref, request_.getProperty("input", request_.getProperty("name", cydaw::base::Value())));
+        if (!input || *input == 0)
+            return fail("no such input; status lists them");
+        if (const auto removed = studio_.removeTrackInput(ref, *input); removed.failed())
+            return fail(removed.getErrorMessage());
+    }
+    auto result = object();
+    set(result, "track", studio_.trackName(ref));
+    set(result, "inputs", inputsSummary(ref));
+    return ok(result);
+}
+
+cydaw::base::Value Commands::onRouting()
+{
+    // {track, outputs: [{destination: "master" | a track's name or index,
+    //  gainDb, input: the destination's input by name or number, preFader}
+    //  or {hardware: an output bus's name or id, gainDb, preFader}]}
+    std::optional<RemoteTrack> track;
+    if (auto error = trackOrFail(track); !error.isVoid())
+        return error;
+    const auto ref = track->ref();
+    if (const auto* list = request_.getProperty("outputs", cydaw::base::Value()).getArray()) {
+        std::vector<TrackOutput> outputs;
+        for (const auto& item : *list) {
+            TrackOutput output;
+            output.gainDb = static_cast<float>(static_cast<double>(item.getProperty("gainDb", 0.0)));
+            const auto destination = item.getProperty("destination", "master");
+            if (const auto hardware = item.getProperty("hardware", cydaw::base::Value()); !hardware.isVoid()) {
+                const auto spec = hardware.toString().trim();
+                for (const auto& bus : engine_.virtualBuses())
+                    if (bus.direction == app::VirtualBusDirection::output
+                        && (bus.name.equalsIgnoreCase(spec.toRawUTF8()) || cydaw::base::Text(static_cast<std::int64_t>(bus.id)) == spec))
+                        output.hardware = bus.id;
+                if (output.hardware == 0)
+                    return fail("no output bus \"" + spec + "\"; list_buses lists them");
+                output.hardwareAfterEffects = static_cast<bool>(item.getProperty("hardwareAfterEffects", false));
+            } else if (!destination.toString().equalsIgnoreCase("master")) {
+                const auto resolved = resolveTrack(destination);
+                if (!resolved || resolved->bus || resolved->master)
+                    return fail("no track \"" + destination.toString() + "\" to route into");
+                output.destination = studio_.routingKey(resolved->ref());
+                const auto input = inputOf(resolved->ref(), item.getProperty("input", cydaw::base::Value()));
+                if (!input)
+                    return fail("\"" + destination.toString() + "\" has no input \"" + item.getProperty("input", "").toString()
+                                + "\"; status lists its inputs");
+                output.input = *input;
+            }
+            output.preFader = static_cast<bool>(item.getProperty("preFader", false));
+            outputs.push_back(output);
+        }
+        if (const auto applied = studio_.setTrackOutputs(ref, std::move(outputs)); applied.failed())
+            return fail(applied.getErrorMessage());
+    }
+    auto result = object();
+    set(result, "track", studio_.trackName(ref));
+    set(result, "outputs", outputsSummary(ref));
+    cydaw::base::TextList senders;
+    for (const auto& sender : studio_.trackSenders(ref))
+        senders.add(studio_.trackName(sender));
+    set(result, "senders", strings(senders));
+    set(result, "bus", studio_.isBusTrack(ref));
+    set(result, "inputs", inputsSummary(ref));
+    return ok(result);
+}
+
+cydaw::base::Value Commands::onPluginValueList()
+{
+    // {track, plugin, open}: a plug-in card's list of values (every
+    // parameter, searched, the last touched first).
+    std::optional<RemoteTrack> track;
+    if (auto error = trackOrFail(track); !error.isVoid())
+        return error;
+    const auto ref = track->ref();
+    const auto plugin = static_cast<std::size_t>(number("plugin", 0.0));
+    if (ref.midi || ref.master || plugin >= studio_.engine().trackPlugins(ref.audioIndex).size())
+        return fail("no plug-in " + cydaw::base::Text(static_cast<int>(plugin)) + " on that audio track");
+    if (!ui_.showPluginValueList(ref, plugin, flag("open", true)))
+        return fail("this interface shows no lists of values");
+    auto result = object();
+    set(result, "open", flag("open", true));
+    return ok(result);
+}
+
+cydaw::base::Value Commands::onValueList()
+{
+    // {track, nodeId, open}: a card's list of values in the devices' strip
+    // (with "plugin" in place of nodeId: a plug-in card's).
+    std::optional<GraphTarget> target;
+    if (auto error = targetOrFail(target); !error.isVoid())
+        return error;
+    if (!target->track)
+        return fail("a list of values belongs to a track's card");
+    const auto nodeId = static_cast<std::uint64_t>(number("nodeId", 0.0));
+    if (!ui_.showValueList(*target->track, nodeId, flag("open", true)))
+        return fail("this interface shows no lists of values");
+    // Its values as the list shows them: the touched first (the last at
+    // the top), then the others; "filter" as its search.
+    auto& graph = target->slot->graph();
+    const auto nodes = graph.editorNodes();
+    const auto node = std::find_if(nodes.begin(), nodes.end(), [nodeId](const auto& item) { return item.id == nodeId; });
+    if (node == nodes.end())
+        return fail("no card " + cydaw::base::Text(static_cast<std::int64_t>(nodeId)) + " on that track");
+    const auto filter = text("filter").trim();
+    std::vector<std::pair<std::uint64_t, const app::GraphDocument::EditorParameter*>> order;
+    for (const auto& parameter : node->parameters)
+        if ((filter.isEmpty() || parameter.label.containsIgnoreCase(filter) || parameter.binding.containsIgnoreCase(filter))
+            && !parameter.binding.endsWith(".ownerLow") && !parameter.binding.endsWith(".ownerHigh"))
+            order.emplace_back(graph.editorParameterTouch(parameter.binding), &parameter);
+    std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    cydaw::base::Array<cydaw::base::Value> values;
+    for (const auto& [touch, parameter] : order) {
+        auto entry = object();
+        set(entry, "binding", parameter->binding);
+        set(entry, "label", parameter->label);
+        set(entry, "value", parameter->value);
+        set(entry, "unit", parameter->unit);
+        set(entry, "touched", touch != 0);
+        values.add(entry);
+    }
+    auto result = object();
+    set(result, "values", values);
+    return ok(result);
+}
+
+cydaw::base::Value Commands::onUiSpots()
+{
+    // {record, filter}: where the knobs (knob:<binding>) and the
+    // modulators' arrows (modulator-arrow:<id>) were last drawn, in the
+    // coordinates ui_input takes; record false stops recording.
+    ui::setSpotRecording(flag("record", true));
+    const auto filter = text("filter");
+    cydaw::base::Array<cydaw::base::Value> spots;
+    for (const auto& spot : ui::recordedSpots()) {
+        if (filter.isNotEmpty() && !cydaw::base::Text(spot.key).contains(filter))
+            continue;
+        auto entry = object();
+        set(entry, "key", cydaw::base::Text(spot.key));
+        set(entry, "x", (spot.min.x + spot.max.x) * 0.5f);
+        set(entry, "y", (spot.min.y + spot.max.y) * 0.5f);
+        set(entry, "width", spot.max.x - spot.min.x);
+        set(entry, "height", spot.max.y - spot.min.y);
+        spots.add(entry);
+    }
+    auto result = object();
+    set(result, "spots", spots);
+    return ok(result);
+}
+
+cydaw::base::Value Commands::onLayout()
+{
+    // {"action": "list" | "save" | "load" | "delete", "name"}
+    const auto action = text("action").trim().toLowerCase();
+    const auto name = text("name").trim();
+    if (action == "save" || action == "load") {
+        const auto done = action == "save" ? ui_.saveLayoutAs(name) : ui_.loadLayout(name);
+        if (done.failed())
+            return fail(done.getErrorMessage());
+    } else if (action == "delete") {
+        if (!ui_.deleteLayout(name))
+            return fail("no layout \"" + name + "\"");
+    } else if (action.isNotEmpty() && action != "list") {
+        return fail("action: list, save, load or delete");
+    }
+    auto result = object();
+    set(result, "layouts", strings(ui_.layoutNames()));
+    return ok(result);
+}
+
 // ---- Application and project --------------------------------------------------------------
 
 cydaw::base::Value Commands::onPing() const
@@ -2211,6 +2337,8 @@ cydaw::base::Value Commands::onPing() const
 cydaw::base::Value Commands::onOpenProject()
 {
     const auto file = fileFor(text("path"));
+    // Named by whoever asks: its server is not one the open project brings.
+    cydaw::base::path_trust::allowHost(cydaw::base::path_trust::hostOf(file.path()));
     if (!file.existsAsFile() || !file.hasFileExtension("cydaw"))
         return fail("no .cydaw project at " + file.getFullPathName());
     if (studio_.isRecording())
@@ -2218,12 +2346,20 @@ cydaw::base::Value Commands::onOpenProject()
     // "background": as the person opens it, the interface drawing its bar;
     // status says how far it is ("opening").
     if (flag("background", false)) {
-        if (!ui_.openProjectInSteps(file))
+        if (flag("allowPlugins", false))
+            studio_.allowPluginsOnce();
+        if (!ui_.openProjectInSteps(file)) {
+            studio_.allowPluginsOnce(false);
             return fail("could not start opening " + file.getFullPathName());
+        }
         auto result = object();
         set(result, "opening", true);
         return ok(result);
     }
+    // Said by whoever asks, who knows where the project comes from: its
+    // plug-ins from any folder are loaded.
+    if (flag("allowPlugins", false))
+        studio_.allowPluginsOnce();
     const auto loaded = studio_.loadProject(file);
     ui_.sessionReplaced();
     if (loaded.failed())
@@ -2231,6 +2367,74 @@ cydaw::base::Value Commands::onOpenProject()
     auto result = status();
     if (!studio_.loadWarnings().isEmpty())
         set(result, "warnings", strings(studio_.loadWarnings()));
+    return ok(result);
+}
+
+// What the project names and could not bring back, and what is done about it:
+// {action: "list" | "retry" | "locate" (file, found) | "search" (folder) |
+// "stop" | "allow_server" (server) | "start" (track, plugin; found: from
+// another file; keepSettings: false for its default ones; it is allowed)}.
+cydaw::base::Value Commands::onMissingFiles()
+{
+    auto& missing = studio_.missingFiles();
+    const auto action = has("action") ? text("action") : cydaw::base::Text("list");
+    auto result = object();
+    if (action == "retry") {
+        set(result, "back", static_cast<int>(missing.retry()));
+    } else if (action == "locate") {
+        const auto back = missing.locate(fileFor(text("file")), fileFor(text("found")));
+        if (back == 0)
+            return fail("that file is not missing, or the one found does not open");
+        set(result, "back", static_cast<int>(back));
+    } else if (action == "search") {
+        if (!missing.search(fileFor(text("folder"))))
+            return fail("nothing to look for, or no such folder");
+    } else if (action == "stop") {
+        missing.stopSearch();
+    } else if (action == "allow_server") {
+        const auto server = text("server").toLowerCase().toStdString();
+        const auto refused = studio_.refusedHosts();
+        if (std::ranges::find(refused, server) == refused.end())
+            return fail("no such server is waiting");
+        missing.allowServer(server);
+    } else if (action == "start") {
+        std::optional<RemoteTrack> track;
+        if (auto error = trackOrFail(track); !error.isVoid())
+            return error;
+        const auto slot = static_cast<std::size_t>(std::max(0.0, number("plugin", 0.0)));
+        const auto plugins = missing.plugins();
+        const auto found = std::ranges::find_if(plugins, [&](const auto& plugin) { return plugin.track == track->ref() && plugin.slot == slot; });
+        if (found == plugins.end())
+            return fail("that plug-in is loaded, or there is none there");
+        if (const auto started = missing.start(*found, has("found") ? fileFor(text("found")) : cydaw::base::File {}, flag("keepSettings", true));
+            started.failed())
+            return fail(started.getErrorMessage());
+    } else if (action != "list") {
+        return fail("action is list, retry, locate, search, stop, allow_server or start");
+    }
+    cydaw::base::Array<cydaw::base::Value> sounds;
+    for (const auto& file : missing.audio())
+        sounds.add(file.getFullPathName());
+    set(result, "audio", sounds);
+    cydaw::base::Array<cydaw::base::Value> plugins;
+    for (const auto& plugin : missing.plugins()) {
+        auto entry = object();
+        set(entry, "track", studio_.trackName(plugin.track));
+        set(entry, "plugin", static_cast<int>(plugin.slot));
+        set(entry, "name", plugin.name);
+        set(entry, "file", plugin.file.getFullPathName());
+        set(entry, "reason", offlineWord(plugin.reason));
+        set(entry, "status", plugin.status);
+        plugins.add(entry);
+    }
+    set(result, "plugins", plugins);
+    cydaw::base::Array<cydaw::base::Value> servers;
+    for (const auto& server : studio_.refusedHosts())
+        servers.add(cydaw::base::Text(server));
+    set(result, "servers", servers);
+    set(result, "searching", missing.searching());
+    if (const auto found = missing.lastFound())
+        set(result, "lastFound", static_cast<int>(*found));
     return ok(result);
 }
 
@@ -2253,7 +2457,7 @@ cydaw::base::Value Commands::onSaveProject()
     auto file = has("path") ? fileFor(text("path")) : studio_.projectFile();
     if (file == cydaw::base::File {})
         return fail("the project has no file yet; give a path");
-    file = file.withFileExtension("cydaw");
+    file = file.withAddedExtension("cydaw");
     if (const auto saved = studio_.saveProject(file); saved.failed())
         return fail(saved.getErrorMessage());
     if (!file.existsAsFile())
@@ -3050,11 +3254,13 @@ cydaw::base::Value Commands::onEditNotes()
             applied = engine_.setMidiClipStartBeats(track->id, clip->id, number("startBeats", clip->startBeats));
         if (applied && (has("name") || has("colour")))
             applied = engine_.setMidiClipPresentation(track->id, clip->id, text("name"), colourFrom(text("colour")));
-        if (has("lengthBeats")) {
+        if (has("lengthBeats") || has("loopStartBeats") || has("loopEndBeats")) {
             const auto length = std::max(0.25, number("lengthBeats", clip->lengthBeats));
+            const auto loopStart = std::clamp(number("loopStartBeats", clip->loopStartBeats), 0.0, length - 0.25);
+            const auto kept = has("lengthBeats") || clip->loopEndBeats <= 0.0 ? length : clip->loopEndBeats;
             applied = engine_.setMidiClipTimelineBounds(track->id, clip->id, length,
                                                         std::min(clip->playStartBeats, length - 0.25), length,
-                                                        std::min(clip->loopStartBeats, length - 0.25), length, looping);
+                                                        loopStart, std::clamp(number("loopEndBeats", kept), loopStart, length), looping);
         } else if (has("looping")) {
             applied = engine_.setMidiClipLooping(track->id, clip->id, looping);
         }
@@ -3070,6 +3276,8 @@ cydaw::base::Value Commands::onEditNotes()
                     set(result, "scene", candidate.launcherScene);
                     set(result, "lengthBeats", candidate.lengthBeats);
                     set(result, "looping", candidate.looping);
+                    set(result, "loopStartBeats", candidate.loopStartBeats);
+                    set(result, "loopEndBeats", candidate.loopEndBeats);
                     set(result, "colour", colourText(candidate.colour));
                 }
         return ok(result);
@@ -6032,14 +6240,20 @@ cydaw::base::Value Commands::onEditAudioClip()
             Op operation;
             const char* label;
         };
-        static const Kind kinds[] = {
-            { "fade-in", Op::fadeIn, "Fondu entrant" },         { "fade-out", Op::fadeOut, "Fondu sortant" },
-            { "silence", Op::silence, "Silence" },              { "reverse", Op::reverse, "Inverser" },
-            { "gain", Op::amplify, "Gain" },                    { "normalize", Op::normalisePeak, "Normaliser" },
-            { "dc", Op::removeDcOffset, "Retirer le continu" }, { "polarity", Op::invertPolarity, "Inverser la phase" },
-            { "swap", Op::swapStereo, "Echanger les canaux" },  { "cut", Op::cut, "Couper" },
-            { "crop", Op::crop, "Rogner" },                     { "insert-silence", Op::insertSilence, "Inserer du silence" },
-            { "paste", Op::paste, "Coller" },
+        const Kind kinds[] = {
+            { "fade-in", Op::fadeIn, ui::L("Fondu entrant", "Fade in") },
+            { "fade-out", Op::fadeOut, ui::L("Fondu sortant", "Fade out") },
+            { "silence", Op::silence, ui::L("Silence", "Silence") },
+            { "reverse", Op::reverse, ui::L("Inverser", "Reverse") },
+            { "gain", Op::amplify, ui::L("Gain", "Gain") },
+            { "normalize", Op::normalisePeak, ui::L("Normaliser", "Normalize") },
+            { "dc", Op::removeDcOffset, ui::L("Retirer le continu", "Remove the DC offset") },
+            { "polarity", Op::invertPolarity, ui::L("Inverser la phase", "Invert the polarity") },
+            { "swap", Op::swapStereo, ui::L("Échanger les canaux", "Swap the channels") },
+            { "cut", Op::cut, ui::L("Couper", "Cut") },
+            { "crop", Op::crop, ui::L("Rogner", "Crop") },
+            { "insert-silence", Op::insertSilence, ui::L("Insérer du silence", "Insert silence") },
+            { "paste", Op::paste, ui::L("Coller", "Paste") },
         };
         const Kind* kind = nullptr;
         for (const auto& candidate : kinds)
@@ -6505,6 +6719,20 @@ cydaw::base::Value Commands::onAutomation()
 
 // ---- Launcher, arming, recording, history --------------------------------------------------------
 
+// The engine takes a launch at its next block: the answer says what plays
+// then. One that waits for its bar stays "pending".
+void Commands::waitForLaunch() const
+{
+    if (!engine_.isPlaying() || engine_.launchQuantization() != Engine::LaunchQuantization::none)
+        return;
+    for (auto waited = 0; waited < 50; waited += 2) {
+        const auto tracks = studio_.tracks();
+        if (std::ranges::none_of(tracks, [this](const auto& track) { return studio_.pendingScene(track) >= 0; }))
+            return;
+        cydaw::base::Thread::sleep(2);
+    }
+}
+
 cydaw::base::Value Commands::onLaunchScene()
 {
     // launch_scene {scene}: as the launcher does it (an empty slot stops its
@@ -6524,6 +6752,8 @@ cydaw::base::Value Commands::onLaunchScene()
     } else {
         studio_.stopAllClips();
     }
+    if (!has("query"))
+        waitForLaunch();
     auto result = object();
     set(result, "launched", launched);
     set(result, "playing", engine_.isPlaying());
@@ -6611,6 +6841,7 @@ cydaw::base::Value Commands::onLaunchClip()
         studio_.stopTrackClips(track->ref());
         done = true;
     }
+    waitForLaunch();
     auto result = object();
     set(result, command_ == "launch_clip" ? "launched" : "stopped", done);
     set(result, "scene", studio_.playingScene(track->ref()));
@@ -6823,7 +7054,7 @@ cydaw::base::Value Commands::onRecord()
     auto result = object();
     set(result, "midiRecording", engine_.isMidiRecording());
     set(result, "audioRecording", engine_.isRecording());
-    set(result, "recordingSession", engine_.hasRecordingSession());
+    set(result, "recordingSession", engine_.isRecording());
     return ok(result);
 }
 
@@ -6850,8 +7081,15 @@ cydaw::base::Value Commands::onUndoRedo()
     } else if (scope == "arrangement") {
         done = undo ? engine_.undoArrangementEdit() : engine_.redoArrangementEdit();
         studio_.markDirty();
+    } else if (scope == "track") {
+        // The last track removed, back (it has no redo).
+        done = undo && studio_.undoRemoveTrack();
+        if (done)
+            ui_.tracksChanged();
+    } else if (scope.isEmpty() || scope == "all") {
+        done = ui_.undoEdit(undo);
     } else {
-        return fail("scope is midi, graph or arrangement");
+        return fail("scope is all, midi, graph, arrangement or track");
     }
     auto result = object();
     set(result, "done", done);
@@ -6919,6 +7157,8 @@ cydaw::base::Value Commands::onPlugins()
         if (auto* plugin = engine_.midiTrackPlugin(id)) {
             set(result, "name", plugin->pluginName());
             set(result, "status", plugin->statusMessage());
+            if (plugin->offlineReason() != app::IsolatedPluginHost::Offline::none)
+                set(result, "offline", offlineWord(plugin->offlineReason()));
             cydaw::base::Array<cydaw::base::Value> ports;
             for (const auto& port : plugin->audioOutputs()) {
                 auto entry = object();
@@ -7123,7 +7363,11 @@ cydaw::base::Value Commands::onAudioSettings()
         if (const auto applied = studio_.setDeviceChannelCounts(inputs, outputs); applied.failed())
             return fail(applied.getErrorMessage());
     }
-    if (command_ == "set_audio_device") {
+    if (has("recordingOffsetMs"))
+        studio_.setRecordingOffsetMs(number("recordingOffsetMs", 0.0));
+    if (has("parallelRendering"))
+        studio_.setParallelRendering(flag("parallelRendering", true));
+    if (command_ == "set_audio_device" && (has("type") || has("output") || has("input") || has("sampleRate") || has("bufferSize"))) {
         if (has("type"))
             manager.setCurrentAudioDeviceType(text("type"), true);
         auto setup = manager.getAudioDeviceSetup();
@@ -7155,6 +7399,14 @@ cydaw::base::Value Commands::onAudioSettings()
     set(result, "input", setup.inputDeviceName);
     set(result, "sampleRate", setup.sampleRate);
     set(result, "bufferSize", setup.bufferSize);
+    set(result, "overloads", static_cast<std::int64_t>(manager.overloads()));
+    set(result, "parallelRendering", engine_.parallelRendering());
+    set(result, "renderThreads", engine_.renderHelpers() + 1);
+    set(result, "tracksRenderedTogether", engine_.tracksRenderedTogether());
+    set(result, "chainsResting", engine_.chainsResting());
+    set(result, "cpuUsage", manager.getCpuUsage());
+    if (const auto lost = manager.lostDevice(); lost.isNotEmpty())
+        set(result, "lostDevice", lost);
     if (auto* device = manager.getCurrentAudioDevice()) {
         cydaw::base::Array<cydaw::base::Value> rates;
         for (const auto rate : device->getAvailableSampleRates())
@@ -7167,6 +7419,8 @@ cydaw::base::Value Commands::onAudioSettings()
         set(result, "outputLatencySamples", device->getOutputLatencyInSamples());
         set(result, "inputLatencySamples", device->getInputLatencyInSamples());
         set(result, "actualBufferSize", device->getCurrentBufferSizeSamples());
+        set(result, "recordingLatencySamples", engine_.recordingLatencySamples(true));
+        set(result, "recordingOffsetMs", engine_.recordingOffsetMs());
         if (const auto description = device->streamDescription()) {
             set(result, "outputLatencyKnown", description->output.latency.valid);
             set(result, "outputPeriodKnown", description->output.periodKnown);
@@ -7668,7 +7922,11 @@ cydaw::base::Value Commands::onSamples()
 
 cydaw::base::Value handleRemoteCommand(Studio& studio, RemoteUi& ui, const cydaw::base::Value& request, bool selectInspectedGraph)
 {
-    return Commands(studio, ui, request, selectInspectedGraph).run();
+    auto answer = Commands(studio, ui, request, selectInspectedGraph).run();
+    // Its edits are a step of their own, even with other commands before the
+    // next frame.
+    ui.editsDone();
+    return answer;
 }
 
 } // namespace cydaw::v2
