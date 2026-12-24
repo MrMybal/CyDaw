@@ -223,10 +223,10 @@ public:
         : cydaw::audio::AudioFormatReader(stream, "CyAudioCore"), bridge_(*stream),
           stream_(std::make_shared<std::istream>(&bridge_)) {}
 
-    bool open() {
+    // With a path, the system's decoders too: they do not read a stream.
+    bool open(const std::filesystem::path& path = {}) {
         input->setPosition(0);
-        cyaudio::Status status;
-        status = reader_.open(stream_, chunkFrames);
+        const auto status = path.empty() ? reader_.open(stream_, chunkFrames) : reader_.open(path, chunkFrames);
         if (status != cyaudio::Status::ok) return false;
         const auto& info = *reader_.info();
         if (info.frames > static_cast<std::uint64_t>(std::numeric_limits<cydaw::base::int64>::max())) return false;
@@ -489,6 +489,18 @@ std::unique_ptr<cydaw::audio::AudioFormatWriter> FileFormat::createWriterFor(std
 }
 } // namespace cydaw::integration
 
-namespace cydaw::audio {void AudioFormatManager::registerBasicFormats(){cydaw::integration::registerCyAudioCoreReaders(*this);}
+namespace cydaw::audio {
+AudioFormatReader* AudioFormatManager::createReaderFor(const base::File& file) {
+    if (auto reader = createReaderFor(file.createInputStream())) return reader.release();
+    // Only what the formats here announce: the decoders are not started for any other file.
+    if (!file.hasFileExtension("m4a;aac;wma")
+        || !std::ranges::any_of(formats_, [&](const auto& format) { return file.hasFileExtension(format->getFileExtensions().joinIntoString(";")); }))
+        return nullptr;
+    auto stream = file.createInputStream(); // Null for a file that CyDAW must not open.
+    if (stream == nullptr) return nullptr;
+    auto reader = std::make_unique<integration::Reader>(stream.release());
+    return reader->open(file.path()) ? reader.release() : nullptr;
+}
+void AudioFormatManager::registerBasicFormats(){cydaw::integration::registerCyAudioCoreReaders(*this);}
 base::Text AudioFormatManager::getWildcardForAllFormats()const{base::TextList extensions;for(auto& f:formats_)for(auto& e:f->getFileExtensions())if(e.isNotEmpty())extensions.addIfNotAlreadyThere("*."+e);return extensions.joinIntoString(";");}}
 namespace cydaw::integration {audio::AudioFormatReader* WaveFormat::createReaderFor(base::InputStream* input,bool deleteOnFail){FileFormat reader(cyaudio::AudioFileFormat::wav);return reader.createReaderFor(input,deleteOnFail);}}

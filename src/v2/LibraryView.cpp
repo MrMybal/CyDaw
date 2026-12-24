@@ -1503,7 +1503,7 @@ void LibraryView::placeMenu(const std::optional<Kind> kind, const std::optional<
         }
         if (ImGui::MenuItem(L("Nouveau sampler depuis des sons…", "New sampler from sounds…"))) {
             chooser_ = std::make_unique<cydaw::base::FileDialog>(L("Les échantillons du sampler", "The sampler's samples"), File {},
-                                                                "*.wav;*.aif;*.aiff;*.flac;*.ogg;*.mp3");
+                                                                "*.wav;*.aif;*.aiff;*.flac;*.ogg;*.mp3;*.m4a;*.aac;*.wma");
             chooser_->launchAsync(cydaw::base::FileDialogFlags::openMode | cydaw::base::FileDialogFlags::canSelectFiles
                                       | cydaw::base::FileDialogFlags::canSelectMultipleItems,
                                   [this](const cydaw::base::FileDialog& chooser) {

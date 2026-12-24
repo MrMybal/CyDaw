@@ -396,8 +396,9 @@ void IsolatedPluginHost::refreshChangedState()
 void IsolatedPluginHost::pollWorkerHealth()
 {
     if (native_) {
-        // The SDK worker pumps its own foreign UI. Parent notices/health need
-        // not perform a synchronous RPC at the application's frame rate.
+        // The SDK worker pumps its own foreign UI and leaves its notices in
+        // shared memory: this check never waits for it, even while a menu of
+        // the plug-in holds its main thread. No need of it at every frame.
         const auto now = cydaw::base::Time::getMillisecondCounterHiRes() * .001;
         if (now < heartbeatSince_) return;
         heartbeatSince_ = now + (nativeEditor_ && nativeEditor_->isVisible() ? .02 : .1);

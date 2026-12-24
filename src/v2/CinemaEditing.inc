@@ -78,7 +78,7 @@ bool FoundryView::openCinemaVideo(const cydaw::base::File& file){
 }
 void FoundryView::chooseCinemaClipAudio(Tab& t,std::uint64_t track,std::int64_t at){
     const auto identity=t.cinemaIdentity;
-    chooser_=std::make_unique<cydaw::base::FileDialog>(ui::Ls("Importer un son dans la sous-piste", "Import sound into subtrack"),cydaw::base::File(),"*.wav;*.wave;*.aif;*.aiff;*.flac;*.ogg;*.mp3;*.wma");
+    chooser_=std::make_unique<cydaw::base::FileDialog>(ui::Ls("Importer un son dans la sous-piste", "Import sound into subtrack"),cydaw::base::File(),"*.wav;*.wave;*.aif;*.aiff;*.flac;*.ogg;*.mp3;*.m4a;*.aac;*.wma");
     chooser_->launchAsync(cydaw::base::FileDialogFlags::openMode|cydaw::base::FileDialogFlags::canSelectFiles,
         [this,identity,track,at](const cydaw::base::FileDialog& chooser){
             const auto file=chooser.getResult();if(file==cydaw::base::File())return;

@@ -306,9 +306,8 @@ public:
     formats_.emplace_back(format);
   }
   void registerBasicFormats();
-  AudioFormatReader *createReaderFor(const base::File &file) {
-    return createReaderFor(file.createInputStream()).release();
-  }
+  // Also the formats that the system decodes from a path only (M4A, AAC, WMA).
+  AudioFormatReader *createReaderFor(const base::File &file);
   std::unique_ptr<AudioFormatReader>
   createReaderFor(std::unique_ptr<base::InputStream> stream) {
     if (!stream)

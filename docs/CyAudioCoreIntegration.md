@@ -5,8 +5,8 @@ build without JUCE. CyAudioCore owns the CyDSP numerical dependency. The DAW
 uses `cyaudio` service APIs and `cydsp` processors, including internal/exported
 instruments and effects. Neither sibling repository is modified by this port.
 
-Release dependency revisions: CyAudioCore `42dfba10a04b1d597c1d3cfd3c6190e79e576f10`
-(0.2.1 and later corrections), CyDSP `0ff7a8693103724153b02c79985dc7b4b2fbd51b`
+Release dependency revisions: CyAudioCore `99b3fcfa84ddf6e4f6b57382cf8bdff9292fb4a1`
+(0.2.1 and later corrections), CyDSP `478a1715ad2cb8857eb67b3444c92640e577c6b8`
 (0.4.7 and later corrections), and
 CyUI `7a793e9281e78572818d85e9cf856d779a7792a1`. CI uses exact commits.
 See the [current update acceptance](CyAudioCore047Update.fr.md), the

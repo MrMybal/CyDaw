@@ -1,6 +1,7 @@
 #include <cydaw/midi/StandardMidiFile.h>
 #include <iostream>
 #include <stdexcept>
+#include <vector>
 using namespace cydaw;
 void require(bool okay, const char *message) {
   if (!okay)
@@ -42,6 +43,21 @@ int main() {
     require(cydaw::midi::loadStandardFile(saved, roundtrip).wasOk() &&
                 roundtrip.tracks[0].size() == midi.tracks[0].size(),
             "Core SMF roundtrip");
+    // Blocks of a kind of their own, which some programs write before and after
+    // the tracks, are passed over (CyAudioCore 99b3fcf).
+    const auto trackAt = std::size_t(14);
+    std::vector<std::uint8_t> extra(fixture, fixture + trackAt);
+    const std::uint8_t unknown[] = {'X', 'F', 'I', 'H', 0, 0, 0, 3, 1, 2, 3};
+    extra.insert(extra.end(), std::begin(unknown), std::end(unknown));
+    extra.insert(extra.end(), fixture + trackAt, std::end(fixture));
+    extra.insert(extra.end(), std::begin(unknown), std::end(unknown));
+    require(file.replaceWithData(extra.data(), extra.size()),
+            "write SMF with unknown blocks");
+    cyaudio::MidiFile passed;
+    require(cydaw::midi::loadStandardFile(file, passed).wasOk() &&
+                passed.tracks.size() == 1 &&
+                passed.tracks[0].size() == midi.tracks[0].size(),
+            "SMF with unknown blocks");
     require(file.replaceWithText("invalid"), "invalid fixture");
     require(cydaw::midi::loadStandardFile(file, roundtrip).failed() &&
                 roundtrip.division == 480 && roundtrip.tracks.size() == 1,

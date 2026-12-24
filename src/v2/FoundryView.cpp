@@ -248,7 +248,7 @@ bool FoundryView::dropFiles(const cydaw::base::TextList& files, const float x, c
 void FoundryView::chooseOpen()
 {
     chooser_ = std::make_unique<cydaw::base::FileDialog>(ui::Ls("Un fichier son ou une session", "A sound file or a session"), cydaw::base::File {},
-                                                   cinema_?"*.cycinema;*.mp4;*.mov;*.m4v;*.avi;*.wmv;*.mkv;*.webm;*.mpeg;*.mpg;*.mxf;*.ts;*.mts;*.m2ts;*.m2v;*.vob;*.ogv;*.flv;*.3gp;*.3g2;*.dv;*.nut;*.rm;*.rmvb;*.wav;*.flac":"*.wav;*.wave;*.aif;*.aiff;*.flac;*.ogg;*.mp3;*.wma;*.cyfoundry");
+                                                   cinema_?"*.cycinema;*.mp4;*.mov;*.m4v;*.avi;*.wmv;*.mkv;*.webm;*.mpeg;*.mpg;*.mxf;*.ts;*.mts;*.m2ts;*.m2v;*.vob;*.ogv;*.flv;*.3gp;*.3g2;*.dv;*.nut;*.rm;*.rmvb;*.wav;*.flac":"*.wav;*.wave;*.aif;*.aiff;*.flac;*.ogg;*.mp3;*.m4a;*.aac;*.wma;*.cyfoundry");
     chooser_->launchAsync(cydaw::base::FileDialogFlags::openMode | cydaw::base::FileDialogFlags::canSelectFiles
                               | cydaw::base::FileDialogFlags::canSelectMultipleItems,
                           [this](const cydaw::base::FileDialog& chooser) {
@@ -264,7 +264,7 @@ void FoundryView::chooseImport()
         return;
     }
     chooser_ = std::make_unique<cydaw::base::FileDialog>(ui::Ls("Des sons à ajouter, chacun sur une piste", "Sounds to add, each on a track"),
-                                                   cydaw::base::File {}, "*.wav;*.wave;*.aif;*.aiff;*.flac;*.ogg;*.mp3;*.wma");
+                                                   cydaw::base::File {}, "*.wav;*.wave;*.aif;*.aiff;*.flac;*.ogg;*.mp3;*.m4a;*.aac;*.wma");
     chooser_->launchAsync(cydaw::base::FileDialogFlags::openMode | cydaw::base::FileDialogFlags::canSelectFiles
                               | cydaw::base::FileDialogFlags::canSelectMultipleItems,
                           [this](const cydaw::base::FileDialog& chooser) {

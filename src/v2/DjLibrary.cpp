@@ -20,7 +20,7 @@ constexpr int maximumScannedFiles = 50'000;
 
 bool isAudioFile(const cydaw::base::File& file)
 {
-    return file.hasFileExtension("wav;wave;aif;aiff;flac;ogg;mp3;wma;m4a");
+    return file.hasFileExtension("wav;wave;aif;aiff;flac;ogg;mp3;wma;m4a;aac");
 }
 
 double number(const cydaw::base::Value& object, const char* key, const double fallback = 0.0)

@@ -6,7 +6,10 @@
 #include <stdexcept>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <string>
 #include <thread>
+#include <vector>
 using namespace cydaw;
 void require(bool value, const char *message) {
   if (!value)
@@ -190,8 +193,70 @@ void nativeFinishClosesTheFile() {
   require(file.deleteFile(), "finish releases the physical file before writer destruction");
 }
 }
+// The formats that the system decodes from a path only: opened like the others, and
+// the same samples wherever the reading starts.
+void systemFormatsOpenLikeTheOthers() {
+  audio::AudioFormatManager formats;
+  formats.registerBasicFormats();
+  for (const auto &kind : cyaudio::audioFileFormats()) {
+    const auto extension = kind.format == cyaudio::AudioFileFormat::m4a   ? ".m4a"
+                           : kind.format == cyaudio::AudioFileFormat::aac ? ".aac"
+                           : kind.format == cyaudio::AudioFileFormat::wma ? ".wma"
+                                                                          : nullptr;
+    if (extension == nullptr)
+      continue;
+    auto file = base::File::createTempFile(extension);
+    require(file.replaceWithText("not a sound"), "write a damaged file");
+    require(formats.createReaderFor(file) == nullptr, "a damaged file is refused");
+    if (!kind.read || !kind.write) {
+      std::cout << extension << " is not available on this system\n";
+      (void)file.deleteFile();
+      continue;
+    }
+    constexpr std::size_t block = 4096, blocks = 24;
+    cyaudio::AudioFileWriter writer;
+    cyaudio::AudioFileInfo info;
+    info.sampleRate = 48000;
+    info.channels = 2;
+    info.encoding = kind.writableEncodings.empty() ? cyaudio::AudioEncoding::pcm16 : kind.writableEncodings.front();
+    const std::string quality = kind.qualityLevels.empty() ? std::string{} : kind.qualityLevels.back();
+    require(writer.open(file.path(), kind.format, info, quality, block) == cyaudio::Status::ok, "open the system's encoder");
+    std::vector<float> left(block), right(block);
+    for (std::size_t n = 0; n < blocks; ++n) {
+      for (std::size_t i = 0; i < block; ++i) {
+        const auto at = double(n * block + i) / 48000;
+        left[i] = float(.3 * std::sin(6.283185307179586 * (110 + 300 * at) * at));
+        right[i] = float(.2 * std::sin(6.283185307179586 * 440 * at));
+      }
+      const float *channels[] = {left.data(), right.data()};
+      require(writer.write({channels, 2, block}) == cyaudio::Status::ok, "encode");
+    }
+    require(writer.close() == cyaudio::Status::ok, "finish the encoded file");
+    std::unique_ptr<audio::AudioFormatReader> reader(formats.createReaderFor(file));
+    require(reader && reader->sampleRate == 48000 && reader->numChannels == 2 &&
+                reader->lengthInSamples >= base::int64(block * blocks) - 4096,
+            "the encoded file opens as audio");
+    const auto length = int(reader->lengthInSamples);
+    std::vector<float> all[2] = {std::vector<float>(length), std::vector<float>(length)};
+    float *whole[] = {all[0].data(), all[1].data()};
+    require(reader->read(whole, 2, 0, length), "read from the start to the end");
+    double power = 0;
+    for (const auto v : all[0]) power += v * v;
+    require(std::abs(std::sqrt(power / length) - .3 / std::sqrt(2.)) < .02, "its level is the one written");
+    for (const auto part : {.8, .1, .55, .0, .3}) { // back and forth
+      const auto from = int(part * (length - int(block)));
+      float *piece[] = {left.data(), right.data()};
+      require(reader->read(piece, 2, from, int(block)), "read from anywhere");
+      for (std::size_t i = 0; i < block; ++i)
+        require(left[i] == all[0][from + i] && right[i] == all[1][from + i], "the same samples from anywhere");
+    }
+    reader.reset();
+    require(file.deleteFile(), "the reader lets the file go");
+  }
+}
 int main() {
   try {
+    systemFormatsOpenLikeTheOthers();
     finalFailuresAreReported();
     queueAccountingAndAbsentInputs();
     nativeCloseErrorsAreReported();
