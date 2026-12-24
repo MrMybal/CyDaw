@@ -12,7 +12,7 @@
    "onyx.voice.glide": 0.0,
    "onyx.voice.glideAlways": 0.0,
    "onyx.voice.bend": 2.0,
-   "onyx.voice.master": 1.0,
+   "onyx.voice.master": 0.602999985218048,
    "onyx.osc1.mode": 4.0,
    "onyx.osc1.amount": 0.5,
    "onyx.osc1.level": 0.899999976158142,

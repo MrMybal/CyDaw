@@ -33,6 +33,8 @@ port = 47837
 
 # Where each sound's peak lands.
 PEAK_DB = -1.0
+# These tuned kicks peak higher when transposed above the reference C2.
+TUNED_HEADROOM = {"Folded Glitch Zap", "Psytrance Tight Click", "Sub Kick"}
 
 SOUNDS = {
     "Init": {},
@@ -377,6 +379,8 @@ def main() -> int:
             # The output after the drive: its gain moves the peak by as much.
             if name != "Init":
                 output = answer["values"]["output"] + (PEAK_DB - answer["peakDb"])
+                if name in TUNED_HEADROOM:
+                    output -= 1.25
                 answer = request({"cmd": "kick", "track": "Kick", "set": {"output": round(output, 2)}})
             time.sleep(0.3)
             node = answer["nodeId"]
@@ -390,9 +394,10 @@ def main() -> int:
             failures += 0 if ok else 1
             request({"cmd": "presets", "track": "Kick", "nodeId": node, "action": "save", "name": name})
         TARGET.mkdir(parents=True, exist_ok=True)
-        for old in TARGET.glob("*.cypreset"):
-            old.unlink()
         written = sorted((presets / "device" / "kick-synth").glob("*.cypreset"))
+        if failures or {file.stem for file in written} != set(SOUNDS):
+            print("FAIL: keeping the previous Kick bank")
+            return 1
         for file in written:
             # Without the date: the same sounds make the same files.
             document = json.loads(file.read_text(encoding="utf-8"))

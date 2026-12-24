@@ -10,7 +10,7 @@
    "filter.mode": 2.0,
    "filter.cutoff": 700.0,
    "filter.resonance": 5.0,
-   "filter.drive": 12.0
+   "filter.drive": 8.0
   }
  }
 }

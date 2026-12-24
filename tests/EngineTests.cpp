@@ -3690,6 +3690,14 @@ void pressionSplitsFlatAndPresses()
     expect(quiet > 20.0 * std::log10(0.005) + 15.0, "Pression raises the quiet");
     expect(loud < 20.0 * std::log10(0.5), "Pression holds the loud down");
     expect(loud - quiet < 20.0, "Pression brings the loud and the quiet together");
+    // A hard attack after silence used to receive the maximum upward gain.
+    auto attack = studioEffect(NativeDspNodeKind::pression, { { "depth", 1.0f } });
+    std::vector<float> hits(24'000, 0.0f);
+    hits[2'345] = hits[18'432] = 0.5f;
+    const auto hitOut = runStereo(*attack, hits);
+    expect(std::ranges::all_of(hitOut, [](float x) { return std::abs(x) < 1.0f; })
+               && *std::max_element(hitOut.begin(), hitOut.end()) > 0.01f,
+           "Pression does not apply the noise floor boost to isolated transients");
     // The design: a band's gain at its reference level is undone by its makeup.
     const mix::PressionBand band { -30.0, 10.0, -45.0, 3.0 };
     expect(std::abs(mix::pressionOutputDb(band, mix::pressionReferenceDb, 1.0, 1.0, 1.0, 0.0) - mix::pressionReferenceDb) < 1.0e-9,
@@ -4404,6 +4412,53 @@ void laterSynthModelsPlay()
         for (std::size_t i = static_cast<std::size_t>(9.5 * rate); i < released.size(); ++i)
             tail = std::max(tail, static_cast<double>(std::abs(released[i])));
         expect(tail < 1.0e-3, (name + "'s note ends after its release").c_str());
+        if (model == Model::bronze) {
+            auto noise = defaults;
+            const auto direct = synth::parameterIndex(model, "noise.direct");
+            expect(direct == 55 && defaults[55] == 0.0f, "Bronze: direct noise is opt-in and follows all legacy settings");
+            // Separate voices have independent noise seeds. Compare just
+            // the deterministic part of the mallet for sample timing.
+            auto dry = defaults;
+            dry[static_cast<std::size_t>(synth::parameterIndex(model, "mallet.noise"))] = 0.0f;
+            auto bouncing = dry;
+            const auto count = synth::parameterIndex(model, "bounce.count");
+            expect(count == 56 && defaults[56] == 0.0f, "Bronze: legacy sounds have no repeated impacts");
+            bouncing[56] = 2.0f;
+            bouncing[57] = 125.0f;
+            bouncing[58] = 0.5f;
+            bouncing[59] = 0.8f;
+            const auto two = play(bouncing, 60, 0.35, -1.0);
+            bouncing[56] = 1.0f;
+            const auto one = play(bouncing, 60, 0.35, -1.0);
+            const auto plain = play(dry, 60, 0.35, -1.0);
+            const auto startsNear = [](const auto& a, const auto& b, int sample) {
+                for (int i = 0; i < sample + 200; ++i)
+                    if (std::abs(a[static_cast<std::size_t>(i)] - b[static_cast<std::size_t>(i)]) > 1.0e-5f)
+                        return i >= sample;
+                return false;
+            };
+            expect(startsNear(one, plain, 6000) && startsNear(two, one, 9000), "Bronze spaces and accelerates the bounces");
+            expect(play(bouncing, 60, 0.35, 0.04) == play(dry, 60, 0.35, 0.04),
+                   "Bronze cancels pending impacts on note-off");
+            const auto contact = synth::parameterIndex(model, "mallet.contact");
+            expect(contact == 60 && defaults[60] == 0.0f, "Bronze: dry mallet is opt-in");
+            bouncing[60] = 1.0f;
+            const auto clicks = play(bouncing, 60, 0.35, -1.0);
+            expect(*std::max_element(clicks.begin(), clicks.begin() + 200) > 0.1f
+                       && *std::max_element(clicks.begin() + 6000, clicks.begin() + 6200) > 0.1f
+                       // Allow the 8 Hz DC blocker to settle after the pulse.
+                       && std::all_of(clicks.begin() + 5300, clicks.begin() + 6000, [](float x) { return std::abs(x) < 1.0e-4f; }),
+                   "Bronze: dry contacts repeat without a resonant tail");
+            noise[static_cast<std::size_t>(synth::parameterIndex(model, "mallet.volume"))] = 0.0f;
+            const auto muted = play(noise, 60, 0.2, -1.0);
+            // The waveguide adds a 1e-18 bias to avoid denormals.
+            expect(std::ranges::all_of(muted, [](float x) { return std::abs(x) < 1.0e-12f; }), "Bronze: silent without exciters");
+            noise[55] = 0.6f;
+            const auto burst = play(noise, 60, 1.0, 0.08);
+            expect(*std::max_element(burst.begin(), burst.begin() + 2400) > 0.02f
+                       && std::all_of(burst.end() - 2400, burst.end(), [](float x) { return std::abs(x) < 1.0e-5f; }),
+                   "Bronze: direct filtered noise sounds independently and dies away");
+        }
         // Every setting at its top (and every one at its bottom): finite, bounded.
         for (const auto top : { true, false }) {
             auto extreme = defaults;
@@ -4733,6 +4788,21 @@ void prismGoesFurther()
     const auto plainBrightness = brightness(left);
     const auto plainSecond = toneLevelDb(left, 880.0, 4'800, 24'000);
     const auto plainFirst = toneLevelDb(left, 440.0, 4'800, 24'000);
+
+    // Asymmetric warping changes the average of a cycle. Measure a whole
+    // number of cycles after the attack on both channels.
+    auto pulse = saw;
+    pulse[at("a.position")] = 1.0f;
+    pulse[at("a.warp")] = 2.0f;
+    pulse[at("a.warpAmount")] = 0.2f;
+    pulse[at("env1.sustain")] = 1.0f;
+    render(pulse, 69, 48'000, left, right);
+    for (const auto* channel : { &left, &right }) {
+        double mean = 0.0;
+        for (auto i = 24'000; i < 48'000; ++i)
+            mean += (*channel)[static_cast<std::size_t>(i)] / 24'000.0;
+        expect(std::abs(mean) < 0.001 && rms(*channel) > 0.05, "prism: warped pulse stays centred and audible");
+    }
 
     // C alone, a sine: A4 at 440 Hz.
     auto sine = saw;

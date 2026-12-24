@@ -1,7 +1,6 @@
 """Prisme's factory sounds: each set through CyDAW 2's control port on a
 Prisme card, heard offline (no sound out), saved as a device preset and copied
-into content/factory/Presets/device/prism-synth (the folder is emptied first:
-only the sounds below remain).
+into content/factory/Presets/device/prism-synth. Preserve hand-authored presets.
 
     python tools/factory_content/build_prism_presets.py [--exe "<CyDAW 2.exe>"] [--port 47836]
 
@@ -962,6 +961,29 @@ SOUNDS = {
     },
 }
 
+# Four-voice peaks measured at full velocity, including the end of long
+# sweeps. Scale the modulation depths with the master to retain the shape
+# of tremolos and gates (the matrix adds an absolute amount).
+MASTER_LEVELS = {
+    "Brass": 0.381, "Breathing Pad": 0.524, "Dark Cinematic Pad": 0.338, "Digital Marimba": 0.5,
+    "Digital Pluck": 0.502, "Dive Downlifter": 0.59, "Evolving Pad": 0.595, "FM Bell": 0.413,
+    "Glass Pluck": 0.304, "Glittering Dust": 0.594, "Growing FM": 0.38, "Harmonic Drone": 0.437,
+    "High Crystal": 0.36, "Icy Pad": 0.54, "Init": 0.442, "Laser Zap": 0.276, "Octave Pad": 0.393,
+    "Organ": 0.555, "Polyrhythmic Filter": 0.277, "Pumping Future Bass Chords": 0.516,
+    "Random Sixteenths": 0.156, "Rotary Organ": 0.45, "Soft Electric Piano": 0.481,
+    "Spectral Bell": 0.435, "Spectral Organ": 0.523, "Stereo Pad": 0.351, "Stereo Tremolo": 0.439,
+    "Supersaw Lead": 0.43, "Sync Arpeggio": 0.558, "Tension Riser": 0.319,
+    "Three Oscillators": 0.256, "Trance Gate": 0.589, "Trance Supersaw": 0.416, "Warm Synthwave Pad": 0.375,
+}
+
+for name, level in MASTER_LEVELS.items():
+    patch = SOUNDS[name]
+    ratio = level / patch.get("voice.master", 0.75)
+    for slot_number in range(1, 17):
+        if patch.get(f"m{slot_number}.destination") == "voice.master":
+            patch[f"m{slot_number}.amount"] *= ratio
+    patch["voice.master"] = level
+
 FORBIDDEN = set('/\\:,*?"<>|')
 
 
@@ -1039,9 +1061,10 @@ def main() -> int:
             failures += 0 if ok else 1
             request({"cmd": "presets", "track": "Prisme", "nodeId": node, "action": "save", "name": name})
         TARGET.mkdir(parents=True, exist_ok=True)
-        for old in TARGET.glob("*.cypreset"):
-            old.unlink()
         written = sorted((presets / "device" / "prism-synth").glob("*.cypreset"))
+        if failures or {file.stem for file in written} != set(SOUNDS):
+            print("FAIL: keeping the previous Prisme bank")
+            return 1
         for file in written:
             # Without the date: the same sounds make the same files.
             document = json.loads(file.read_text(encoding="utf-8"))

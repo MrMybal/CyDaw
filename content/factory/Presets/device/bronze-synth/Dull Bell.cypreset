@@ -12,7 +12,7 @@
    "bronze.voice.glide": 0.0,
    "bronze.voice.glideAlways": 0.0,
    "bronze.voice.bend": 2.0,
-   "bronze.voice.master": 0.483999997377396,
+   "bronze.voice.master": 0.328999996185303,
    "bronze.mallet.volume": 1.0,
    "bronze.mallet.stiffness": 0.300000011920929,
    "bronze.mallet.noise": 0.050000000745058,
@@ -61,7 +61,8 @@
    "bronze.lfo1.tune": 0.0,
    "bronze.lfo1.decay": 0.0,
    "bronze.lfo1.hit": 0.0,
-   "bronze.lfo1.volume": 0.0
+   "bronze.lfo1.volume": 0.0,
+   "bronze.noise.direct": 0.0
   }
  }
 }

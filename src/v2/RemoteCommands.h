@@ -245,6 +245,7 @@ public:
         (void) undo;
         return false;
     }
+    virtual void graphHistoryMoved(const TrackRef&, bool /*redo*/) {}
     // After each command: what it edited is one step to take back.
     virtual void editsDone() {}
     // arrangement_edit: the arrangement's selection and clipboard, as its

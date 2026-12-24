@@ -1009,6 +1009,8 @@ struct Voice::State {
     double heldPhase {};
     double toneState[2] {};
     FilterChannel filters[2];
+    double dcLeft {};
+    double dcRight {};
 
     std::array<float, parameterCount> modulation {};
     std::array<float, parameterCount> lastModulated {};
@@ -1061,6 +1063,7 @@ void Voice::start(const PrismValues& values, const int note, const float velocit
     s.expressionGain = 1.0;
     s.masterHeard = -1.0;
     s.masterRightHeard = -1.0;
+    s.dcLeft = s.dcRight = 0.0;
     for (auto& envelope : s.envelopes) {
         envelope.value = 0.0;
         envelope.start();
@@ -1181,6 +1184,7 @@ bool Voice::render(const PrismValues& values, const Tables& tables, const Contex
         return false;
     const auto rate = std::max(1.0, sampleRate);
     const auto dt = 1.0 / rate;
+    const auto dcFollow = 1.0 - std::exp(-twoPi * 6.0 * dt);
     const auto value = [&values](const int index) { return values[static_cast<std::size_t>(index)]; };
     const auto on = [&value](const int index) { return value(index) >= 0.5f; };
     const auto pick = [&value](const int index) { return static_cast<int>(std::round(value(index))); };
@@ -1878,8 +1882,14 @@ bool Voice::render(const PrismValues& values, const Tables& tables, const Contex
             const auto along = static_cast<double>(i + 1) / static_cast<double>(length);
             const auto amplitude = s.envelopes[0].value * (masterFrom + (master - masterFrom) * along);
             const auto amplitudeRight = s.envelopes[0].value * (masterRightFrom + (masterRight - masterRightFrom) * along);
-            left[offset + i] += static_cast<float>((filterLeft + directLeft) * amplitude);
-            right[offset + i] += static_cast<float>((filterRight + directRight) * amplitudeRight);
+            // Phase warping can shift even a centred table well off zero.
+            // Remove the bias before the VCA so a short release still ends in silence.
+            const auto acLeft = filterLeft + directLeft - s.dcLeft;
+            const auto acRight = filterRight + directRight - s.dcRight;
+            s.dcLeft += dcFollow * acLeft;
+            s.dcRight += dcFollow * acRight;
+            left[offset + i] += static_cast<float>(acLeft * amplitude);
+            right[offset + i] += static_cast<float>(acRight * amplitudeRight);
         }
         if (s.envelopes[0].stage == Envelope::idle) {
             s.note = -1;

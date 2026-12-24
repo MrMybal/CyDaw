@@ -3462,6 +3462,7 @@ cydaw::base::Value Commands::onListDevices()
 cydaw::base::Value Commands::onInsertDevice()
 {
     const auto key = text("key").trim();
+    const auto kind = text("kind").trim();
     std::optional<RemoteTrack> track;
     if (auto error = trackOrFail(track, true); !error.isVoid())
         return error;
@@ -3471,7 +3472,7 @@ cydaw::base::Value Commands::onInsertDevice()
     auto& graph = target->graph();
     const auto catalogue = graph.deviceCatalogue();
     const auto device = std::find_if(catalogue.begin(), catalogue.end(),
-                                     [&key](const auto& entry) { return entry.key == key; });
+                                     [&](const auto& entry) { return entry.key == key && (kind.isEmpty() || entry.kind == kind); });
     if (device == catalogue.end())
         return fail("no device with key \"" + key + "\"; list_devices gives them");
     if (!track->midi && device->soundSource)
@@ -3491,8 +3492,10 @@ cydaw::base::Value Commands::onInsertDevice()
     // whole instrument, in place of the one it plays (as the device panel).
     // An instrument too: as the device panel puts it (a loose synth card
     // cleared, a container's pads made).
-    if (track->midi && !track->master && !track->bus
-        && ((device->kind == "preset" && device->soundSource) || (device->kind != "preset" && Studio::instrumentOfCard(key).isNotEmpty()))) {
+    // An explicit module choice follows the device browser. A bare key
+    // still selects the original preset for existing control scripts.
+    if (kind == "module" || (track->midi && !track->master && !track->bus
+        && ((device->kind == "preset" && device->soundSource) || (device->kind != "preset" && Studio::instrumentOfCard(key).isNotEmpty())))) {
         if (const auto inserted = studio_.insertDevice(track->ref(), key); inserted.failed())
             return fail(key + ": " + inserted.getErrorMessage());
         return ok(graphSummary(*target));
@@ -7073,6 +7076,7 @@ cydaw::base::Value Commands::onUndoRedo()
             if (auto* slot = studio_.graphFor(*selected)) {
                 const auto changed = undo ? slot->graph().editorUndo() : slot->graph().editorRedo();
                 if (changed) {
+                    ui_.graphHistoryMoved(*selected, !undo);
                     (void) studio_.publishGraph(*selected, true);
                     studio_.markDirty();
                     done = true;

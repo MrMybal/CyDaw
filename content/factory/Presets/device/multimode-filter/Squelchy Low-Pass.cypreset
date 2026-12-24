@@ -9,8 +9,8 @@
   "parameters": {
    "filter.mode": 0.0,
    "filter.cutoff": 800.0,
-   "filter.resonance": 8.0,
-   "filter.drive": 6.0
+   "filter.resonance": 7.0,
+   "filter.drive": 2.0
   }
  }
 }

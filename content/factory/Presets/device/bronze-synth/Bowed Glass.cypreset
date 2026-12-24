@@ -35,8 +35,8 @@
    "bronze.r1.bright": 0.5,
    "bronze.r1.inharm": 0.0,
    "bronze.r1.hit": 0.699999988079071,
-   "bronze.r1.left": 0.150000005960464,
-   "bronze.r1.right": 0.449999988079071,
+   "bronze.r1.left": 0.189999997615814,
+   "bronze.r1.right": 0.280000001192093,
    "bronze.r2.type": 0.0,
    "bronze.r2.quality": 12.0,
    "bronze.r2.tune": 0.0,
@@ -46,8 +46,8 @@
    "bronze.r2.bright": 0.5,
    "bronze.r2.inharm": 0.0,
    "bronze.r2.hit": 0.699999988079071,
-   "bronze.r2.left": 0.200000002980232,
-   "bronze.r2.right": 0.550000011920929,
+   "bronze.r2.left": 0.319999992847443,
+   "bronze.r2.right": 0.400000005960464,
    "bronze.structure": 1.0,
    "bronze.balance": 0.5,
    "bronze.release": 1.5,
@@ -61,7 +61,8 @@
    "bronze.lfo1.tune": 0.0,
    "bronze.lfo1.decay": 0.0,
    "bronze.lfo1.hit": 0.300000011920929,
-   "bronze.lfo1.volume": 0.0
+   "bronze.lfo1.volume": 0.0,
+   "bronze.noise.direct": 0.0
   }
  }
 }

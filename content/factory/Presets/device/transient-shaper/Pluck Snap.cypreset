@@ -9,7 +9,7 @@
   "parameters": {
    "transient.attack": 1.0,
    "transient.sustain": -0.2,
-   "transient.output": -2.0
+   "transient.output": -7.0
   }
  }
 }

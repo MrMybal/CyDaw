@@ -12,7 +12,7 @@
    "alliage.voice.glide": 0.0,
    "alliage.voice.glideAlways": 0.0,
    "alliage.voice.bend": 2.0,
-   "alliage.voice.master": 1.0,
+   "alliage.voice.master": 0.689999997615814,
    "alliage.osc.type": 0.0,
    "alliage.osc.table": 0.0,
    "alliage.osc.mode": 1.0,

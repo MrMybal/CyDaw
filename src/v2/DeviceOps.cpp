@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 namespace cydaw::v2::device_ops {
 
@@ -144,19 +145,43 @@ bool applyPreset(app::GraphDocument& graph, const std::uint64_t nodeId, const cy
     if (node->typeKey == "prism-synth")
         if (const auto* knobs = state.getProperty("parameters", {}).getDynamicObject()) {
             const auto prefix = "node." + cydaw::base::Text(static_cast<std::int64_t>(nodeId)) + ".prism.";
+            const auto current = graph.editorPrismValues(nodeId);
+            if (!current) {
+                error = ui::Ls("Pas de carte Prisme ici", "No Prisme card here");
+                return false;
+            }
+            // A whole patch is one edit. Notify the host once, after all
+            // oscillators and modulation slots have their final values.
+            std::vector<app::GraphDocument::ParameterValue> previous, next;
             for (int index = 0; index < engine::prism::parameterCount; ++index) {
                 const auto& setting = engine::prism::parameter(index);
                 const auto key = cydaw::base::Identifier("prism." + cydaw::base::Text(setting.key));
                 const auto value = knobs->hasProperty(key) ? static_cast<double>(knobs->getProperty(key))
                                                            : static_cast<double>(setting.defaultValue);
-                (void) graph.editorSetParameter(prefix + cydaw::base::Text(setting.key),
-                                                engine::prism::clampValue(index, static_cast<float>(value)));
+                const auto before = (*current)[static_cast<std::size_t>(index)];
+                const auto after = engine::prism::clampValue(index, static_cast<float>(value));
+                if (before == after)
+                    continue;
+                const auto binding = prefix + cydaw::base::Text(setting.key);
+                previous.emplace_back(binding, before);
+                next.emplace_back(binding, after);
             }
+            if (!next.empty()) {
+                graph.editorBeginParameterGesture(previous);
+                graph.editorPreviewParameters(next);
+                graph.editorEndParameterGesture(true);
+            }
+            return true;
         }
     if (const auto* knobs = state.getProperty("parameters", {}).getDynamicObject())
         for (const auto& parameter : node->parameters) {
             const auto key = cydaw::base::Identifier(parameterKeyOf(parameter.binding, nodeId));
-            if (knobs->hasProperty(key))
+            // Older Bronze patches lack the direct paths and bounces.
+            if (node->typeKey == "bronze-synth" && !knobs->hasProperty(key)
+                && (key.toString() == "bronze.noise.direct" || key.toString() == "bronze.mallet.contact"
+                    || key.toString().startsWith("bronze.bounce.")))
+                (void) graph.editorSetParameter(parameter.binding, parameter.defaultValue);
+            else if (knobs->hasProperty(key))
                 (void) graph.editorSetParameter(parameter.binding,
                                                 std::clamp(static_cast<double>(knobs->getProperty(key)), parameter.minimum,
                                                            parameter.maximum));

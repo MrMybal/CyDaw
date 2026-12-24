@@ -27,6 +27,7 @@ void PresetMenu::report(const cydaw::base::Text& text, const bool error)
 
 void PresetMenu::open(const char* id, const PresetHolder& holder, const Programs* programs)
 {
+    search_[0] = '\0';
     programNames_.clear();
     programCurrent_ = -1;
     if (programs != nullptr && programs->list)
@@ -56,9 +57,14 @@ bool PresetMenu::load(const presets::Entry& entry, const PresetHolder& holder, c
     return true;
 }
 
-void PresetMenu::step(const int direction, const PresetHolder& holder, const Apply& apply)
+void PresetMenu::step(const int direction, const PresetHolder& holder, const Apply& apply, const cydaw::base::Text& filter)
 {
-    const auto entries = presets::list(holder.kind, holder.target);
+    auto entries = presets::list(holder.kind, holder.target);
+    if (filter.isNotEmpty()) {
+        std::erase_if(entries, [&filter](const auto& entry) { return !entry.name.containsIgnoreCase(filter); });
+        if (entries.empty())
+            return;
+    }
     if (entries.empty()) {
         report(ui::Ls("Aucun préréglage pour l'instant", "No preset yet"), false);
         return;
@@ -130,11 +136,20 @@ void PresetMenu::popup(const char* id, const PresetHolder& holder, const Capture
     ImGui::PopFont();
     ImGui::SameLine();
     ImGui::TextColored(theme::vec(p.textFaint), "%s", holder.target.toRawUTF8());
+    if (holder.kind == "device") {
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::InputTextWithHint("##presetSearch", L("Rechercher un son (SFX, pad…)", "Search presets (SFX, pad…)"),
+                                     search_, sizeof(search_))) {
+            renaming_.clear();
+            removing_.clear();
+        }
+    }
+    const auto filter = cydaw::base::Text::fromUTF8(search_).trim();
     if (ImGui::Button(icon::chevronLeft))
-        step(-1, holder, apply);
+        step(-1, holder, apply, filter);
     ImGui::SameLine();
     if (ImGui::Button(icon::chevronRight))
-        step(1, holder, apply);
+        step(1, holder, apply, filter);
     ImGui::SameLine();
     ImGui::TextUnformatted(current.isNotEmpty() ? current.toRawUTF8() : L("(aucun)", "(none)"));
     ImGui::Separator();
@@ -174,6 +189,8 @@ void PresetMenu::popup(const char* id, const PresetHolder& holder, const Capture
     auto shownFactory = false;
     auto shownOwn = false;
     for (const auto& entry : entries) {
+        if (filter.isNotEmpty() && !entry.name.containsIgnoreCase(filter))
+            continue;
         if (entry.factory && !shownFactory) {
             shownFactory = true;
             ImGui::TextColored(theme::vec(p.textFaint), "%s", L("DE CYDAW", "CYDAW'S"));
@@ -237,6 +254,8 @@ void PresetMenu::popup(const char* id, const PresetHolder& holder, const Capture
         }
         ImGui::PopID();
     }
+    if (!shownFactory && !shownOwn && filter.isNotEmpty())
+        ImGui::TextColored(theme::vec(p.textFaint), "%s", L("Aucun résultat", "No matches"));
     ImGui::EndChild();
     ImGui::Separator();
 

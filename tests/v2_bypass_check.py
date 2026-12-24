@@ -116,7 +116,13 @@ def scenario(scratch: Path) -> None:
     check(described.get("bypassed") is True, "the card says it is switched off")
 
     need({"cmd": "set_node", "track": "Synth", "nodeId": instrument, "bypassed": True}, "instrument off")
-    silent = peak("Synth", 0.5, settle=2.5)
+    # Studio keeps 86% of the previous peak on every UI tick. Under load it
+    # can take more than 2.5 seconds to decay, even with zero input. Wait
+    # for the meter, then still check a full half-second of silence.
+    deadline = time.monotonic() + 6.0
+    while time.monotonic() < deadline and peak("Synth", 0.1, settle=0.0) >= -90.0:
+        pass
+    silent = peak("Synth", 0.5, settle=0.0)
     check(silent < -90.0, f"the instrument switched off: the track falls silent ({silent:.1f} dB)")
     need({"cmd": "set_node", "track": "Synth", "nodeId": instrument, "bypassed": False}, "instrument on")
     again = peak("Synth", 0.6)

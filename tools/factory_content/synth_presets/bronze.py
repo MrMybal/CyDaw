@@ -61,8 +61,8 @@ PRESETS = {
     "Wood Block": {
         # A hollow block of hard wood: a short knock, a little cavity behind it.
         "mallet.stiffness": 0.75, "mallet.noise": 0.2, "mallet.colour": 0.55, "r1.type": "Marimba", "r1.quality": 8,
-        "r1.tune": 12, "r1.decay": 0.3, "r1.material": 0.9, "r1.bright": 0.35, "r1.hit": 0.5, "r2.type": "Tube",
-        "r2.tune": 12, "r2.decay": 0.12, "r2.material": 0.5, "structure": "1 + 2", "balance": 0.35, "release": 0.2,
+        "r1.tune": 12, "r1.decay": 0.48, "r1.material": 0.57, "r1.bright": 0.35, "r1.hit": 0.5, "r2.type": "Tube",
+        "r2.tune": 12, "r2.decay": 0.19, "r2.material": 0.42, "structure": "1 + 2", "balance": 0.35, "release": 0.2,
         "voice.count": 8,
     },
     # ---- Bells, plates, bowls -------------------------------------------------------------------
@@ -99,6 +99,7 @@ PRESETS = {
         "noise.release": 0.6, "r1.type": "Beam", "r1.quality": 12, "r1.decay": 6.0, "r1.material": -0.2,
         "r1.bright": 0.5, "r1.hit": 0.7, "r2.type": "Beam", "r2.quality": 12, "r2.fine": 5, "r2.decay": 6.0,
         "r2.material": -0.2, "r2.bright": 0.5, "r2.hit": 0.7, "structure": "1 + 2", "balance": 0.5,
+        "r1.left": 0.19, "r1.right": 0.28, "r2.left": 0.32, "r2.right": 0.4,
         "lfo1.shape": "Triangle", "lfo1.rate": 0.3, "lfo1.hit": 0.3, "release": 1.5,
     },
     # ---- Drums ----------------------------------------------------------------------------------
@@ -113,8 +114,8 @@ PRESETS = {
     "Tom": {
         # A tom's skin, its pitch dropping a little as it rings, its shell behind.
         "mallet.stiffness": 0.45, "mallet.noise": 0.25, "mallet.colour": 0.35, "r1.type": "Membrane", "r1.quality": 20,
-        "r1.tune": -12, "r1.decay": 0.6, "r1.material": 0.55, "r1.bright": 0.45, "r1.hit": 0.35, "r1.left": 0.3,
-        "r1.right": 0.55, "r2.type": "Tube", "r2.tune": -12, "r2.decay": 0.3, "r2.material": 0.6, "r2.bright": 0.3,
+        "r1.tune": -12, "r1.decay": 0.9, "r1.material": 0.37, "r1.bright": 0.45, "r1.hit": 0.35, "r1.left": 0.3,
+        "r1.right": 0.55, "r2.type": "Tube", "r2.tune": -12, "r2.decay": 0.45, "r2.material": 0.45, "r2.bright": 0.3,
         "structure": "1 + 2", "balance": 0.25, "lfo1.shape": "Saw", "lfo1.rate": 2.0, "lfo1.tune": 1.0, "release": 0.6,
     },
     "Timpani-like": {
@@ -126,12 +127,13 @@ PRESETS = {
     },
     "Snare-like Drum": {
         # A tight skin, a second one under it, and a burst of high noise for the wires.
-        "mallet.stiffness": 0.75, "mallet.noise": 0.35, "mallet.colour": 0.7, "noise.volume": 0.55,
-        "noise.filter": "High-pass", "noise.cutoff": 2_500, "noise.resonance": 0.1, "noise.attack": 0.001,
-        "noise.decay": 0.18, "noise.sustain": 0.0, "noise.release": 0.15, "r1.type": "Membrane", "r1.quality": 24,
-        "r1.decay": 0.35, "r1.material": 0.5, "r1.bright": 0.6, "r1.hit": 0.4, "r2.type": "Membrane", "r2.tune": 7,
-        "r2.decay": 0.25, "r2.material": 0.55, "r2.bright": 0.6, "r2.hit": 0.6, "structure": "1 + 2",
-        "balance": 0.3, "release": 0.3,
+        "mallet.volume": 0.54, "mallet.stiffness": 0.75, "mallet.noise": 0.35, "mallet.colour": 0.7,
+        "noise.volume": 0.4, "noise.direct": 0.89, "noise.filter": "High-pass", "noise.cutoff": 1850,
+        "noise.resonance": 0.1, "noise.attack": 0.001, "noise.decay": 0.32, "noise.sustain": 0.0,
+        "noise.release": 0.15, "r1.type": "Membrane", "r1.quality": 24, "r1.decay": 0.56,
+        "r1.material": 0.29, "r1.bright": 0.73, "r1.hit": 0.4, "r2.type": "Membrane", "r2.tune": 7,
+        "r2.decay": 0.32, "r2.material": 0.32, "r2.bright": 0.84, "r2.hit": 0.6, "structure": "1 + 2",
+        "balance": 0.37, "release": 0.3,
     },
     "Water Drop": {
         # A small bar whose pitch leaps up as it dies away.
@@ -165,11 +167,11 @@ PRESETS = {
     # ---- Pipes and breath -------------------------------------------------------------------------
     "Flute-like Pipe": {
         # A pipe closed at its bottom, blown by a band of breath that follows the keys; a light vibrato.
-        "mallet.volume": 0.0, "noise.volume": 0.7, "noise.filter": "Band-pass", "noise.cutoff": 1_500,
-        "noise.resonance": 0.25, "noise.key": 0.8, "noise.attack": 0.06, "noise.decay": 0.2, "noise.sustain": 0.85,
-        "noise.release": 0.15, "r1.type": "Pipe", "r1.decay": 2.5, "r1.material": 0.6, "r1.bright": 0.4,
+        "mallet.volume": 0.0, "noise.volume": 0.94, "noise.filter": "Band-pass", "noise.cutoff": 312,
+        "noise.resonance": 0.61, "noise.key": 1.0, "noise.attack": 0.092, "noise.decay": 0.28, "noise.sustain": 0.8,
+        "noise.direct": 0.062, "noise.release": 0.49, "r1.type": "Pipe", "r1.decay": 2.5, "r1.material": 0.75, "r1.bright": 0.18,
         "r1.hit": 0.95, "r1.left": 0.5, "r1.right": 0.3, "structure": "1 + 2", "balance": 0.0,
-        "lfo1.shape": "Sine", "lfo1.rate": 5.0, "lfo1.tune": 0.08, "release": 0.2,
+        "lfo1.shape": "Sine", "lfo1.rate": 5.0, "lfo1.tune": 0.052, "release": 0.64, "output.gain": 6,
     },
     "Breath Tube": {
         # Breath through an open tube, a closed pipe an octave under it: more air than tone.

@@ -96,6 +96,27 @@ public:
         return done;
     }
 
+    // A scoped command has already taken exactly one step in its editor.
+    // Move just that entry, leaving any other editors in the group alone.
+    void moved(const Source& source, const bool redo)
+    {
+        auto& from = redo ? redo_ : undo_;
+        auto& to = redo ? undo_ : redo_;
+        for (auto group = from.end(); group != from.begin();) {
+            --group;
+            const auto entry = std::find(group->begin(), group->end(), source);
+            if (entry == group->end())
+                continue;
+            group->erase(entry);
+            if (group->empty())
+                from.erase(group);
+            break;
+        }
+        to.push_back({ source });
+        if (to.size() > maximumSteps)
+            to.erase(to.begin());
+    }
+
     // Whether the next step to take back (or do again) is one of that editor.
     [[nodiscard]] bool nextIs(const bool redo, const Kind kind) const
     {

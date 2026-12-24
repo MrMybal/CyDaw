@@ -155,5 +155,101 @@ INSTRUMENTS: dict[str, dict[str, dict]] = {
     },
 }
 
+# Built-in sound design racks. The source preset is stored inside each
+# instrument, so these still work without a sample bank or external plug-in.
+INSTRUMENTS["instrument-layer"].update({
+    "SFX Stress Fracture": {"pads": [
+        layer("Hairline crack", "mosaique-instrument", "SFX Ice Splinter", gainDb=-3, pan=-0.16),
+        layer("Tension", "quartz-instrument", "SFX Wire Snap", gainDb=-6, pan=0.23, velocityLow=58),
+        layer("Glass shower", "bronze-instrument", "SFX Glass Fracture", gainDb=-3, velocityLow=96),
+    ]},
+    "SFX Hangar Lock": {"pads": [
+        layer("Latch", "bronze-instrument", "SFX Clockwork Latch", gainDb=-6, pan=0.14),
+        layer("Seal", "ambre-instrument", "SFX Steam Brake", gainDb=-3, pan=-0.12),
+        layer("Door", "bronze-instrument", "SFX Cargo Door Slam", gainDb=-4, velocityLow=69),
+    ]},
+    "SFX Lightning Strike": {"pads": [
+        layer("Flash", "colosse-instrument", "SFX Electric Arc", gainDb=-5, pan=0.14),
+        layer("Thunder", "argile-instrument", "SFX Distant Thunder", gainDb=1),
+        layer("Ground", "opale-instrument", "SFX Depth Charge", gainDb=-5, velocityLow=86),
+    ]},
+    "SFX Diving Bell": {"pads": [
+        layer("Metal", "mosaique-instrument", "SFX Bowed Hull", gainDb=-5),
+        layer("Ping", "quartz-instrument", "SFX Sonar Ghost", gainDb=-6, pan=0.21),
+        layer("Current", "nebuleuse-instrument", "SFX Underwater Ruins", gainDb=-7, pan=-0.14),
+    ]},
+    "SFX Torn Transmission": {"pads": [
+        layer("Carrier", "derive-instrument", "SFX Broken Receiver", gainDb=-5, pan=-0.21),
+        layer("Error", "colosse-instrument", "SFX Packet Loss", gainDb=-3, pan=0.2),
+        layer("Interference", "onyx-instrument", "SFX Hologram Flicker", gainDb=-6, velocityLow=77),
+    ]},
+    "SFX Core Meltdown": {"pads": [
+        layer("Collapse", "saphir-instrument", "SFX Gravity Implosion", gainDb=-6),
+        layer("Spin", "derive-instrument", "SFX Gyro Spin Down", gainDb=-6, pan=-0.18),
+        layer("Vapour", "ambre-instrument", "SFX Airlock Vent", gainDb=-4, pan=0.16),
+    ]},
+})
+
+INSTRUMENTS["instrument-selector"].update({
+    "SFX Workshop Cycle": {"selector": {"mode": 1}, "pads": [
+        layer("Switch", "jade-instrument", "SFX Relay Switch", gainDb=-2),
+        layer("Catch", "bronze-instrument", "SFX Clockwork Latch", gainDb=-5),
+        layer("Knock", "jade-instrument", "SFX Cable Knock", gainDb=-2),
+        layer("Ratchet", "bronze-instrument", "SFX Ratchet Release", gainDb=-4),
+    ]},
+    "SFX Engine States": {"selector": {"mode": 4, "controller": 1}, "pads": [
+        layer("Idle", "onyx-instrument", "SFX Reactor Hum", gainDb=-2),
+        layer("Start", "colosse-instrument", "SFX Turbine Spool", gainDb=-4),
+        layer("Fault", "quartz-instrument", "SFX Faulty Conduit", gainDb=-3),
+        layer("Stop", "alliage-instrument", "SFX Reactor Shutdown", gainDb=-3),
+    ]},
+})
+
+# A chain reshapes the full input, a layer keeps its initial impact, and
+# XY gives four different responses to the same material. Avoid freeze
+# and infinite feedback so a finite input can always die away.
+EFFECTS["fx-chain"].update({
+    "SFX Robot Throat": {"head": {"wetGain": -3}, "branches": [branch("",
+        ("anneau", "Robot Voice", {"anneau.frequency": 74, "anneau.mix": 0.81}),
+        ("corps", "Hollow Tube", {"corps.tune": 166, "corps.decay": 0.29, "corps.mix": 0.54}),
+        ("peigne", "Tuned Comb", {"peigne.frequency": 140, "peigne.feedback": 0.65, "peigne.mix": 0.42}))]},
+    "SFX Magnetic Trail": {"head": {"wetGain": -3}, "branches": [branch("",
+        ("decaleur", "Spiral Descent", {"decaleur.shift": -87, "decaleur.feedback": 0.61, "decaleur.delay": 83}),
+        ("grains", "Reverse Sparks", {"grains.mix": 0.54, "grains.time": 208, "grains.pitch": 7}),
+        ("halo", "Echo Chamber", {"halo.decay": 1.24, "halo.mix": 0.26}))]},
+    "SFX Flooded Tunnel": {"head": {"wetGain": -5}, "branches": [branch("",
+        ("multimode-filter", "Warm Low-Pass", {"filter.cutoff": 1100, "filter.resonance": 1.2}),
+        ("peigne", "Hollow Tube Echo", {"peigne.frequency": 83, "peigne.feedback": 0.58, "peigne.mix": 0.53}),
+        ("halo", "Cinematic Dark Hall", {"halo.mix": 0.62, "halo.decay": 3.8, "halo.predelay": 75}))]},
+    "SFX Found Radio": {"head": {"wetGain": -4}, "branches": [branch("",
+        ("multimode-filter", "Telephone Band", {"filter.cutoff": 1260, "filter.resonance": 2.8}),
+        ("bitcrusher", "Retro 12-bit"), ("anneau", "Gritty Saw Ring", {"anneau.mix": 0.27, "anneau.frequency": 42}),
+        ("decaleur", "Wobbling Shift", {"decaleur.feedback": 0.23, "decaleur.mix": 0.33}))]},
+})
+
+EFFECTS["fx-layer"].update({
+    "SFX Shattered Halo": {"head": {"volume1": -5, "volume2": -6, "volume3": -7, "pan2": -0.3, "pan3": 0.3},
+        "branches": [branch("Strike"), branch("Fragments", ("grains", "Reverse Sparks", {"grains.mix": 1})),
+                     branch("Frost", ("givre", "Bright Frost", {"givre.mix": 1}),
+                            ("halo", "Echo Chamber", {"halo.decay": 2.1, "halo.mix": 0.53}))]},
+    "SFX Impact Chamber": {"head": {"volume1": -4, "volume2": -6, "volume3": -9},
+        "branches": [branch("Contact"), branch("Body", ("corps", "Big Drum Membrane", {"corps.tune": 78, "corps.mix": 1})),
+                     branch("Rattle", ("peigne", "Metallic Ring", {"peigne.mix": 0.82, "peigne.feedback": 0.87}),
+                            ("decaleur", "Clangorous Both Sides", {"decaleur.mix": 0.59}))]},
+})
+
+EFFECTS["xy-fx"].update({
+    "SFX Surface Lab": {"head": {"x": 0.38, "y": 0.69, "wetGain": -3}, "branches": [
+        branch("Wood", ("corps", "Wooden Box", {"corps.mix": 0.94})),
+        branch("Steel", ("corps", "Steel Beam", {"corps.mix": 0.91, "corps.tune": 191, "corps.output": -3})),
+        branch("Glass", ("corps", "Glass Bowl", {"corps.mix": 0.86, "corps.tune": 645})),
+        branch("Skin", ("corps", "Tom Skin", {"corps.mix": 0.95, "corps.tune": 92, "corps.output": 3.5}))]},
+    "SFX Phase Rift": {"head": {"x": 0.64, "y": 0.43, "wetGain": -3}, "branches": [
+        branch("Sparks", ("grains", "Reverse Sparks", {"grains.mix": 0.88})),
+        branch("Descent", ("decaleur", "Spiral Descent", {"decaleur.mix": 0.78, "decaleur.feedback": 0.61})),
+        branch("Drift", ("givre", "Spectral Blur Wash", {"givre.mix": 0.89, "givre.blur": 0.48, "givre.freeze": 0})),
+        branch("Pulse", ("anneau", "Sweeping Sci-Fi", {"anneau.mix": 0.94}))]},
+})
+
 # The catalogue's instrument that makes each card.
 INSTRUMENT_OF = {"drum-rack": "rack-instrument", "instrument-layer": "layer-instrument", "instrument-selector": "selector-instrument"}

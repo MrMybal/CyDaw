@@ -289,7 +289,7 @@ PRESETS = {
                      "echoband.treble": -4.0, "echoband.wow": 0.4, "echoband.age": 0.5},
         "Surf Spring": {"echoband.mode": 11.0, "echoband.reverb": 0.85, "echoband.mix": 0.5},
         "Three Heads": {"echoband.mode": 10.0, "echoband.time": 140.0, "echoband.intensity": 0.5, "echoband.reverb": 0.25},
-        "Runaway": {"echoband.mode": 10.0, "echoband.time": 80.0, "echoband.intensity": 1.05, "echoband.mix": 0.5},
+        "Runaway": {"echoband.mode": 10.0, "echoband.time": 80.0, "echoband.intensity": 1.05, "echoband.mix": 0.23},
         "Dotted Quarter": {"echoband.mode": 4.0, "echoband.sync": 10.0, "echoband.intensity": 0.4, "echoband.reverb": 0.2},
         "Eighth Notes": {"echoband.mode": 0.0, "echoband.sync": 6.0, "echoband.intensity": 0.35, "echoband.reverb": 0.0},
         "Worn Tape": {"echoband.mode": 4.0, "echoband.time": 200.0, "echoband.age": 0.9, "echoband.wow": 0.7,

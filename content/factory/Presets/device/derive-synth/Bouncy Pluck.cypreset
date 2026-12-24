@@ -12,7 +12,7 @@
    "derive.voice.glide": 0.0,
    "derive.voice.glideAlways": 0.0,
    "derive.voice.bend": 2.0,
-   "derive.voice.master": 1.0,
+   "derive.voice.master": 0.532999992370605,
    "derive.unison.mode": 1.0,
    "derive.unison.thickness": 0.400000005960464,
    "derive.osc1.wave": 5.0,

@@ -27,6 +27,98 @@ Périphériques (courte : trois ou quatre petits panneaux de ses réglages princ
 | **Silex** (`silex-synth`, `silex-instrument`) | Instruments | une boîte à rythmes dont chaque son est synthétisé (grosse caisse, caisse claire, clap, charlestons, toms, cymbales, percussions), chacun ses réglages ; trois caractères (analogique, numérique, lo-fi) ; le charleston fermé coupe l'ouvert |
 | **Jade** (`jade-synth`, `jade-instrument`) | Instruments | un piano électrique modélisé : lames et barres de ton, anches ou cordes frappées, lues par leur micro (cloche, aboiement, grognement), préampli, trémolo panoramique et chorus |
 
+## Créer un bruitage
+
+Dans la bibliothèque, cherchez **SFX** pour afficher les 76 préréglages de bruitage.
+Les 13 synthés proposent 60 sources. Les instruments en couches et les sélecteurs en ajoutent huit.
+Huit effets transforment le son d’une piste. Dans le menu des préréglages
+d’un instrument, la recherche ne porte que sur cet instrument. Les flèches du menu parcourent les résultats.
+Commencez sur le do central (note MIDI 60), puis essayez une octave plus bas pour donner du poids au son.
+
+| Instrument | Sons à essayer | Geste utile |
+|---|---|---|
+| Ambre | Airlock Vent, Blade Pass, Pressure Build, Deep Hull Turbulence | Maintenez Pressure Build quatre secondes pour entendre la montée entière. Avancez ou retardez ensemble les attaques du filtre et du volume pour déplacer le sommet. |
+| Alliage | Magnetic Clamp, Reactor Shutdown, Sonar Return, Cavitation | Modifiez le déclin de l’enveloppe de hauteur pour accélérer une chute ou une remontée. |
+| Bronze | Shipping Container, Glass Fracture, Hydraulic Thud, Ceramic Tick | Dans **Noise**, montez **Direct** pour détacher le souffle ou le claquement de la résonance. **Volume** règle la part qui excite les objets. Le filtre et l’enveloppe façonnent les deux chemins. |
+| Saphir | Pulse Cannon, Terminal Accept, Terminal Denied, Servo Lift | Réglez la quantité de l’enveloppe de hauteur pour changer la direction du mouvement. Le niveau de l’opérateur B dose le grain de l’attaque. |
+| Nébuleuse | Ice Field, Radio Debris, Rift Opening, Distant Engine | Maintenez la touche pour les ambiances. La molette ouvre le filtre. Pour Rift Opening, attendez environ trois secondes avant de relâcher. |
+
+### Faire rebondir un objet dans Bronze
+
+Chargez **SFX Coin Drop** et maintenez une touche pendant une seconde. Dans **Mallet**, tournez
+**Contact** vers la droite pour faire ressortir le claquement. À zéro, le maillet excite uniquement
+les résonateurs. À fond, seul son impact direct passe dans le mixage. La section **Noise** reste indépendante.
+
+Dans **Mallet Bounces**, **Count** ajoute jusqu’à 16 frappes après l’impact initial. **Interval**
+fixe le premier intervalle en millisecondes. **Ratio** multiplie cet intervalle après chaque rebond,
+dans les limites de 18 à 500 ms. **Level** règle la fraction d’amplitude conservée à chaque frappe.
+Relâchez la touche pour annuler les rebonds à venir et laisser décroître les résonateurs.
+
+| Point de départ | Essai |
+|---|---|
+| Rubber Ball, Coin Drop | Essayez un rapport de 0,7 et un niveau de 0,8. Les frappes se rapprochent et s’atténuent. |
+| Ratchet Release, Clockwork Latch | Essayez un délai de 25 ms et un rapport de 1,17 pour ralentir le mécanisme. Montez **Count** sur Clockwork Latch pour dépasser le double clic. |
+| Timber Collapse, Pebbles on Tin | Montez la modulation **→ Hit** du LFO aléatoire pour varier le point de contact. |
+| Pinball Spring, Cargo Door Slam | Baissez **Contact** et allongez le déclin du premier résonateur pour entendre davantage la corde ou la plaque. |
+
+### Déplacer le son
+
+Dans **Ambre**, la vitesse du deuxième LFO règle les pulsations de **Propeller Flyby** et de **Steam Brake**.
+Dans **Alliage**, comparez la remontée de **Bubble Pop** à la chute de **Plasma Ricochet**.
+Dans **Saphir**, allongez le déclin de l’enveloppe de hauteur de **Glass Scanner** ou **Gravity Implosion**.
+Dans **Nébuleuse**, maintenez **Sand Vortex** ou **Underwater Ruins** quelques secondes et écoutez la fin du son après le relâchement.
+
+### Choisir une source synthétique
+
+Ces 24 sons se jouent sur une seule touche. Maintenez-la pour les moteurs et les ambiances.
+Pour les impacts, commencez par une note d’une seconde. Les noms ci-dessous suivent le préfixe **SFX**.
+
+| Instrument | Sons | À essayer |
+|---|---|---|
+| Colosse | Electric Arc, Turbine Spool, Packet Loss | Sur Turbine Spool, laissez passer deux secondes, puis montez la molette pour durcir le timbre par modulation de phase. |
+| Mosaïque | Bowed Hull, Ice Splinter, Folding Portal | Sur Folding Portal, déplacez le sommet de la courbe Function pour avancer ou retarder le basculement. |
+| Argile | Creature Exhale, Shield Breach, Distant Thunder | Allongez le déclin du second ampli pour prolonger le grondement sans changer l’attaque. |
+| Opale | Photon Needle, Drone Dive, Depth Charge | Réduisez la quantité d’enveloppe de hauteur pour resserrer le balayage. Depth Charge descend très bas. |
+| Onyx | Warning Beacon, Hologram Flicker, Reactor Hum | Réglez la vitesse du LFO de Warning Beacon pour espacer les alertes. Les deux oscillateurs restent à hauteur fixe. |
+| Quartz | Wire Snap, Faulty Conduit, Sonar Ghost | Sur Sonar Ghost, l’attaque de l’opérateur 3 règle le temps de montée de la seconde résonance. |
+| Jade | Relay Switch, Bent Tine, Cable Knock | Sur Relay Switch, jouez très court pour rapprocher le bruit du relâchement de celui de la frappe. |
+| Dérive | Mosquito Pass, Gyro Spin Down, Broken Receiver | Sur Gyro Spin Down, la deuxième enveloppe ralentit la pulsation en même temps que la hauteur descend. |
+
+### Jouer un bruitage en plusieurs couches
+
+Dans **Instrument Layer**, les noms des couches indiquent leur rôle. Mettez-les en solo pour
+identifier le détail à changer, puis réglez son volume ou son panoramique.
+
+- **SFX Stress Fracture** ouvre une fissure à faible vélocité. Le claquement du fil apparaît à 58 et les éclats de verre à 96 sur 127.
+- **SFX Hangar Lock** associe un verrou et une soupape. La porte métallique se ferme à partir de 69.
+- **SFX Lightning Strike** associe arc électrique et tonnerre. Une impulsion grave s’ajoute à partir de 86.
+- **SFX Torn Transmission** mêle souffle radio et paquets numériques. Les parasites supplémentaires apparaissent à 77.
+- **SFX Diving Bell** superpose coque, sonar et courant sous-marin. Tenez la touche pour conserver l’ambiance.
+- **SFX Core Meltdown** combine une chute de hauteur, un mécanisme qui ralentit et un évent.
+
+Dans **Instrument Selector**, **SFX Workshop Cycle** passe successivement par le contacteur, le verrou,
+le câble et le cliquet. Répétez la même touche quatre fois. Sur **SFX Engine States**, placez la
+molette de modulation (CC 1) à 0, 40, 80 puis 127 avant chaque nouvelle frappe pour passer du ralenti
+au démarrage, à la panne puis à l’arrêt. Relâchez la touche entre les changements.
+
+### Transformer une source audio
+
+Les huit préréglages suivants traitent le son d’une piste. Commencez par **SFX Electric Arc**
+pour les attaques ou **SFX Turbine Spool** pour les sons continus. Gardez une marge en entrée
+et réglez la sortie après avoir essayé les extrêmes.
+
+| Module | Préréglages et usage |
+|---|---|
+| FX Chain | **Robot Throat** fait vibrer un tube. **Magnetic Trail** disperse des grains inversés. **Flooded Tunnel** assombrit et prolonge le son. **Found Radio** réduit la bande passante et déforme le signal. |
+| FX Layer | **Shattered Halo** ajoute des fragments et une traîne spectrale à la frappe. **Impact Chamber** conserve l’impact et ajoute une membrane et un cliquetis métallique. Les trois branches ont leur propre volume. |
+| XY FX | Sur **Surface Lab**, les deux coins du haut donnent le bois et l’acier, ceux du bas le verre et la peau. Jouez le même impact en déplaçant le curseur. |
+| XY FX | Sur **Phase Rift**, les deux coins du haut donnent les grains inversés et le décalage descendant, ceux du bas la diffusion spectrale et la modulation en anneau. Essayez un déplacement diagonal sur un moteur tenu. |
+
+Pour superposer une attaque et une traîne, essayez **SFX Hydraulic Thud** avec **SFX Distant Engine**
+sur deux pistes. Baissez d’abord les deux volumes, puis ajustez la durée de la seconde note.
+Les cinq sons pour le jeu au clavier sont **Felt Pulse Keys**, **Rubber Finger Bass**, **Copper Felt Mallets**,
+**Silk Reed Keys** et **Velvet Constellation Pad**.
+
 ## Le cadre commun
 
 Un modèle, c'est trois choses :
@@ -94,9 +186,9 @@ pour le Ladder et la Cascade qui sont des passe-bas, la vitesse d'un LFO calé s
 sur un bouton : valeur de départ, automation dans l'arrangement. L'onglet **EFFETS** ajoute après Ambre
 les effets de CyDAW (chorus, Fournaise, Patine, Écho Bande, Halo…).
 
-**Préréglages d'usine** : 48 (noms en anglais), par exemple Squelching Acid Bass, Night Drive Synthwave Bass, Singing Glide Lead, Tremolo Electric Piano, Silky PWM Pad. Ils
-sont faits par `tools/factory_content/build_synth_presets.py` : chaque son réglé par le port de
-contrôle, mesuré hors ligne, son volume ajusté pour qu'un do 4 tenu ait la même sonie.
+Ambre propose 58 préréglages d’usine, dont Squelching Acid Bass, Night Drive Synthwave Bass et Felt Pulse Keys.
+Le générateur `tools/factory_content/build_synth_presets.py` mesure les sons hors ligne et laisse une marge
+pour les attaques lentes et les accords. Un empilement de pistes ou des effets peuvent toujours faire monter le niveau.
 
 ## Colosse
 
@@ -132,7 +224,7 @@ table et leur position ; les sources ; les deux filtres et leur courbe, deux poi
 glisser ; la saturation ; les trois enveloppes) et **MODULATION** (la séquence à dessiner, les LFO, les
 six modulations).
 
-**Préréglages d'usine** : 46 (noms en anglais), par exemple Massive Rolling Reese, Epic Trance Supersaw, Cascading Fifths Arp, Colossal Evolving Pad, Giant Drop Riser.
+La banque comprend 49 préréglages (noms en anglais), par exemple Massive Rolling Reese, Epic Trance Supersaw, Cascading Fifths Arp, Colossal Evolving Pad, Giant Drop Riser.
 
 ## Mosaïque
 
@@ -170,7 +262,7 @@ La fenêtre a deux pages : **MOTEURS** (les deux moteurs, dessinés tels qu'ils 
 sources, les filtres et leur courbe selon les envois ; le volume ; les macros) et **MODULATION** (les
 enveloppes 2 et 3, les LFO, la fonction, l'aléatoire, les huit modulations).
 
-**Préréglages d'usine** : 44 (noms en anglais), par exemple Struck Wooden Bass, Glass Harp, Island Steel Drum, Singing Bowl, Polyrhythmic Sequence.
+La banque comprend 47 préréglages (noms en anglais), par exemple Struck Wooden Bass, Glass Harp, Island Steel Drum, Singing Bowl, Polyrhythmic Sequence.
 
 ## Nébuleuse
 
@@ -209,7 +301,7 @@ la lecture et la longueur d'un grain ; les réglages de la source choisie seulem
 filtre et sa courbe ; l'orbe ; le volume) et **MODULATION** (l'enveloppe 2, les LFO, les huit
 modulations). La carte montre l'orbe.
 
-**Préréglages d'usine** : 45 (noms en anglais), par exemple Cathedral Choir, Floating Ninth Chords, Time-Stretched Strings, Distant Storm, Misty Bell Piano.
+Nébuleuse propose 52 préréglages d’usine, dont Cathedral Choir, Floating Ninth Chords, Time-Stretched Strings, Distant Storm et Misty Bell Piano.
 
 ## Les neuf synthés suivants
 
@@ -221,37 +313,37 @@ panneaux, préréglages d'usine en anglais) ; chacun sa couleur.
   sa forme, **synchro** (0 à 36 demi-tons), **unisson** (1 à 7, désaccord, largeur), phase redémarrée. Le
   **mélangeur** a six modes (mélange, AM, négatif, signe, volet, max), une balance, du bruit et sa couleur,
   une saturation, une réinjection, une dérive, l'enveloppe du filtre vers la hauteur. Filtre des sept sortes
-  de la famille, deux enveloppes, un LFO, la molette. 26 préréglages (Warm Keys, Electric Piano, Sync Lead…).
+  de la famille, deux enveloppes, un LFO, la molette. 29 préréglages (Warm Keys, Electric Piano, Sync Lead…).
 - **Quartz** — FM à quatre opérateurs en **matrice libre** : chaque opérateur (rapport ou fréquence fixe,
   fin, niveau, profondeur, sa propre enveloppe) module les trois autres et lui-même ; du bruit qui module
-  aussi ; rapports arrondis aux entiers au choix ; suréchantillonné ×2. 24 préréglages (Electric Piano,
+  aussi ; rapports arrondis aux entiers au choix ; suréchantillonné ×2. 27 préréglages (Electric Piano,
   Tubular Bells, Slap Bass…).
 - **Saphir** — FM à quatre opérateurs à **onze algorithmes**, douze formes d'onde, des enveloppes d'opérateur
   qui peuvent **boucler**, une enveloppe de hauteur, un filtre et son enveloppe, un LFO. Ses tables sont
-  faites une fois (préchauffage). 24 préréglages (Classic E-Piano, Deep FM Bass, Steel Drum…).
+  faites une fois (préchauffage). 31 préréglages (Classic E-Piano, Deep FM Bass, Steel Drum…).
 - **Tirette** — orgue à **neuf tirettes** (16', 5⅓', 8', 4', 2⅔', 2', 1⅗', 1⅓', 1'), roues phoniques,
   transistors ou tuyaux, fuite et clic ; **percussion** (deuxième ou troisième harmonique, rapide ou
   lente) ; **vibrato et chorus** V1–V3/C1–C3 ; préampli saturé ; **cabine tournante** lente/rapide (la molette
   la fait passer en rapide) avec accélération, pavillon/tambour, profondeur, largeur. 26 préréglages.
 - **Onyx** — distorsion de phase : **quatre oscillateurs** dont la phase est pliée (huit formes, dont trois
   résonantes), chacun avec son enveloppe de distorsion, qui **se modulent entre eux** (matrice 4×4, la
-  diagonale en réinjection) ; unisson, filtre, enveloppes, LFO. 25 préréglages.
+  diagonale en réinjection) ; unisson, filtre, enveloppes, LFO. 28 préréglages.
 - **Alliage** — un synthé **à modules** : un oscillateur parmi huit (essaim de sept dents de scie, table
   d'ondes, impulsion, FM sinus, super-carré, synchro, additif, bande de bruit) dont TIMBRE et FORME changent
-  de sens avec le type, un sub, un filtre parmi sept, deux enveloppes, un LFO. 26 préréglages.
+  de sens avec le type, un sub, un filtre parmi sept, deux enveloppes, un LFO. 33 préréglages.
 - **Argile** — analogique **tout en double** : deux oscillateurs (forme, largeur, sub, synchro), du bruit,
   chaque source envoyée vers le filtre 1 ou 2 ; **deux filtres de huit types** (dont formant) en parallèle
   ou en série, chacun avec son enveloppe ; **deux amplis** avec leur enveloppe et leur panoramique ; deux
-  LFO. La courbe montre les deux filtres ensemble. 25 préréglages.
+  LFO. La courbe montre les deux filtres ensemble. 28 préréglages.
 - **Dérive** — analogique **simple et chaleureux** : deux oscillateurs, une **dérive** propre à chaque voix,
   un filtre (passe-bas 24 ou 12 dB et passe-haut), une deuxième enveloppe qui peut **boucler** comme un LFO,
-  un LFO de sept formes, **trois modulations** libres. 25 préréglages.
+  un LFO de sept formes, **trois modulations** libres. 28 préréglages.
 - **Bronze** — des objets **frappés, frottés ou soufflés** : un **maillet** (volume, dureté, bruit, couleur ; plus
   court et plus clair vers l'aigu) et un **bruit** filtré avec son enveloppe excitent **deux résonateurs** —
   poutre, marimba, membrane, plaque (modaux, 4 à 32 modes), corde, tuyau fermé, tube ouvert (guides d'onde) —
   chacun avec son accord, son déclin, sa matière, sa brillance, son inharmonicité, l'endroit frappé et les
   deux points d'écoute ; **en série** (1 > 2) ou **côte à côte** (1 + 2), une balance, un relâchement, un
-  limiteur ; un LFO. En legato, les objets qui sonnent glissent sans être refrappés. 25 préréglages
+  limiteur et un LFO. En legato, les objets qui sonnent glissent sans être refrappés. 38 préréglages
   (Marimba, Vibes, Tubular Bell, Gamelan, Bowl, Gong, Bowed Glass, Plucked String…).
 
 ## Les modulations à l'écran

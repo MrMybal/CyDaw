@@ -46,11 +46,12 @@ private:
                const Programs* programs);
     void open(const char* id, const PresetHolder& holder, const Programs* programs);
     bool load(const presets::Entry& entry, const PresetHolder& holder, const Apply& apply);
-    void step(int direction, const PresetHolder& holder, const Apply& apply);
+    void step(int direction, const PresetHolder& holder, const Apply& apply, const cydaw::base::Text& filter = {});
     void report(const cydaw::base::Text& text, bool error);
 
     DeviceHost& studio_;
     UiState& state_;
+    char search_[128] {};
     char name_[128] {};
     char newName_[128] {};
     cydaw::base::Text renaming_;

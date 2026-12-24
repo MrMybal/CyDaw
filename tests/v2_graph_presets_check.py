@@ -106,6 +106,15 @@ export = w("vst3_export", folder=str((args.output / "NativePresets").resolve()),
            productName="CyGraphPresets", pluginCode="GPRS")
 cpp = (Path(export["project"]) / "generated/Definition.cpp").read_text(encoding="utf8")
 assert "p.allValues.push_back" in cpp and 'p.name="Deep"' in cpp
+# Clean Channel exists both as a module and as a whole track preset.
+track = need(cmd="add_bus_track", name="Channel QA")["name"]
+need(cmd="insert_device", track=track, key="comp-pro")
+inserted = need(cmd="insert_device", track=track, key="clean-channel", kind="module")
+types = {n["type"] for n in inserted["nodes"]}
+assert {"comp-pro", "clean-channel"} <= types and not inserted.get("compileError"), inserted
+chain = need(cmd="insert_device", track=track, key="clean-channel")
+types = {n["type"] for n in chain["nodes"]}
+assert {"gain-pan", "spectrum"} <= types and not ({"comp-pro", "clean-channel"} & types), chain
 report = dict(defaults=True, recall=True, replace=True, rename=True, nested=True,
               persistence=True, internalParameterId=internal["id"], project=export["project"],
               hostParameters=len(runtime["publishedParameters"]), programs=2)

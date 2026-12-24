@@ -12,7 +12,7 @@
    "ambre.voice.glide": 0.0,
    "ambre.voice.glideAlways": 0.0,
    "ambre.voice.bend": 2.0,
-   "ambre.voice.master": 1.0,
+   "ambre.voice.master": 0.898999989032745,
    "ambre.osc1.wave": 1.0,
    "ambre.osc1.octave": 0.0,
    "ambre.osc1.pw": 0.5,

@@ -179,3 +179,33 @@ PRESETS = {
         "kit.tune": -5, "kit.decay": 1.4, "kit.character": "Analog", "master.drive": 0.2, "master.tone": -0.2,
     },
 }
+
+# Give the crash its own pitch, colour, ring and position on the kit.
+# Keep the Init kit and existing custom cymbals as they were.
+CRASHES = {
+    #                             st   tone  decay  level  pan
+    "Acid Kit":                  ( 3,  0.63, 1.33,  0.42,  0.16),
+    "Boom Bap":                  (-3,  0.38, 1.47,  0.44, -0.18),
+    "Crushed Lo-fi":             (-5,  0.43, 0.78,  0.39,  0.13),
+    "Deep House":                (-2,  0.34, 2.45,  0.41, -0.21),
+    "Disco Kit":                 ( 2,  0.67, 2.18,  0.45,  0.25),
+    "Drum and Bass":             ( 4,  0.69, 1.10,  0.40, -0.17),
+    "Dub Kit":                   (-4,  0.31, 2.90,  0.42, -0.23),
+    "Eighties Analog":           ( 1,  0.59, 2.65,  0.45,  0.18),
+    "Electro Kit":               ( 5,  0.71, 0.94,  0.39, -0.13),
+    "House Kit":                 ( 1,  0.61, 1.83,  0.46, -0.18),
+    "Latin Percussion":          ( 5,  0.55, 1.15,  0.38,  0.21),
+    "Lo-fi Beats":               (-6,  0.32, 1.20,  0.43, -0.12),
+    "Minimal Kit":               ( 2,  0.46, 0.62,  0.36,  0.10),
+    "Synth Pop":                 ( 3,  0.68, 1.60,  0.40,  0.19),
+    "Techno Kit":                (-1,  0.62, 1.75,  0.45, -0.12),
+    "Trap Kit":                  ( 6,  0.70, 1.05,  0.36, -0.22),
+    "Trap Long Boom":            ( 4,  0.58, 1.35,  0.38,  0.22),
+    "Tuned Down Heavy":          (-2,  0.41, 2.35,  0.43, -0.15),
+    "UK Garage":                 ( 3,  0.52, 1.08,  0.39,  0.22),
+    "Warehouse Techno":          (-3,  0.56, 2.85,  0.43, -0.24),
+}
+
+for name, (pitch, tone, decay, level, pan) in CRASHES.items():
+    PRESETS[name].update({"crash.tune": pitch, "crash.tone": tone, "crash.decay": decay,
+                          "crash.level": level, "crash.pan": pan})

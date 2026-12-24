@@ -61,7 +61,8 @@
    "bronze.lfo1.tune": 0.0,
    "bronze.lfo1.decay": 0.0,
    "bronze.lfo1.hit": 0.0,
-   "bronze.lfo1.volume": 0.0
+   "bronze.lfo1.volume": 0.0,
+   "bronze.noise.direct": 0.0
   }
  }
 }

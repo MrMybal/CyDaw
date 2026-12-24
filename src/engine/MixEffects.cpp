@@ -43,6 +43,7 @@ public:
             for (auto& filter : channel.filters)
                 filter.reset();
         envelopes_ = {};
+        recentPeaks_ = {};
     }
 
     void process(const AudioBlockView input, const AudioBlockView output, const ProcessContext&) noexcept override
@@ -62,6 +63,7 @@ public:
         const auto scale = pressionTimeScale(values[pressionTime]);
         const auto depth = static_cast<double>(std::clamp(values[pressionDepth], 0.0f, 1.0f));
         const auto upward = static_cast<double>(std::clamp(values[pressionUpward], 0.0f, 1.0f));
+        const auto peakFall = std::exp(-1.0 / (0.004 * rate_));
         const auto downward = static_cast<double>(std::clamp(values[pressionDownward], 0.0f, 1.0f));
         const auto inputGain = dbToGain(values[pressionInput]);
         const auto outputGain = dbToGain(values[pressionOutput]);
@@ -104,7 +106,13 @@ public:
                 auto& envelope = envelopes_[band];
                 const auto coefficient = peak[band] > envelope ? attack[band] : release[band];
                 envelope = peak[band] + coefficient * (envelope - peak[band]);
-                const auto level = gainToDb(envelope);
+                // After silence the slow detector can still read the noise
+                // floor on a loud attack. Bound the boost with a short,
+                // stereo-linked peak hold, leaving the ordinary detector
+                // alone on sustained sounds and for downward-only settings.
+                auto& recent = recentPeaks_[band];
+                recent = std::max(peak[band], recent * peakFall);
+                const auto level = gainToDb(std::max(envelope, recent * 0.5 * upward));
                 gain[band] = dbToGain(depth * (pressionGainDb(bands[band], level, downward, upward) + makeup[band]) + bandGain[band]);
             }
             for (std::size_t channel = 0; channel < channels; ++channel) {
@@ -151,6 +159,7 @@ private:
     std::size_t channels_ { 2 };
     std::array<ChannelState, kChannels> state_ {};
     std::array<double, mix::pressionBands> envelopes_ {};
+    std::array<double, mix::pressionBands> recentPeaks_ {};
     double designedLow_ { -1.0 };
     double designedHigh_ { -1.0 };
 };

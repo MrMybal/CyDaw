@@ -341,6 +341,20 @@ def scenario(scratch: Path) -> None:
     check(len(kit) == 8 and any(p["name"] == "Crash" and p["note"] == 49 for p in kit),
           f"a factory kit brings its eight pads ({[p['name'] for p in kit]})")
 
+    # Sound design racks must recall the nested instruments, velocity
+    # boundaries and the four different processors on an XY surface.
+    need({"cmd": "presets", "track": "Layer", "nodeId": layer_card, "action": "load", "name": "SFX Stress Fracture"},
+         "factory glass layers")
+    pads = rack("Layer")["pads"]
+    check([pad["velocityLow"] for pad in pads] == [1, 58, 96]
+          and [next(c["type"] for c in pad["cards"] if c["type"].endswith("-synth")) for pad in pads]
+          == ["mosaique-synth", "quartz-synth", "bronze-synth"], "SFX layers respond to three velocity ranges")
+    xy = need({"cmd": "container", "track": "Fx", "action": "insert", "type": "xy-fx"}, "XY surface")["head"]
+    need({"cmd": "presets", "track": "Fx", "nodeId": xy, "action": "load", "name": "SFX Phase Rift"}, "factory XY")
+    surface = next(c for c in need({"cmd": "container", "track": "Fx", "action": "list"}, "list")["containers"] if c["head"] == xy)
+    check([branch[0]["type"] for branch in surface["branches"][:4]] == ["grains", "decaleur", "givre", "anneau"],
+          "the XY rack recalls each sound design processor")
+
     # A Replacer's instrument, named in English.
     replacer = need({"cmd": "container", "track": "Fx", "action": "insert", "type": "replacer"}, "replacer")["head"]
     played = need({"cmd": "container", "track": "Fx", "action": "instrument", "head": replacer, "key": "simple-sampler-instrument"},

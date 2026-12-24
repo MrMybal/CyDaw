@@ -12,7 +12,7 @@
    "colosse.voice.glide": 0.0,
    "colosse.voice.glideAlways": 0.0,
    "colosse.voice.bend": 2.0,
-   "colosse.voice.master": 1.0,
+   "colosse.voice.master": 0.510999977588654,
    "colosse.osc1.table": 1.0,
    "colosse.osc1.position": 0.200000002980232,
    "colosse.osc1.mode": 0.0,

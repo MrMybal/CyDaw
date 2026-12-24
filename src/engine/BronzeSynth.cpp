@@ -67,9 +67,15 @@ enum Bronze : int {
     lfoToDecay,
     lfoToHit,
     lfoToVolume,
+    noiseDirect,
+    reboundCount,
+    reboundInterval,
+    reboundRatio,
+    reboundRetention,
+    malletContact,
     bronzeCount
 };
-static_assert(bronzeCount == 55);
+static_assert(bronzeCount == 61);
 
 // The objects: four banks of modes, then three waveguides.
 enum ObjectType : int { typeBeam, typeMarimba, typeMembrane, typePlate, typeString, typePipe, typeTube, typeCount };
@@ -248,7 +254,7 @@ std::vector<Section> bronzeSections()
     return { { "VOIX", "VOICES", 0xffb0b8c8u },           { "MAILLET", "MALLET", 0xffe8a35cu },
              { "BRUIT", "NOISE", 0xff9fd3c7u },           { "RÉSONATEUR 1", "RESONATOR 1", 0xffd9884au },
              { "RÉSONATEUR 2", "RESONATOR 2", 0xff6cc4b0u }, { "STRUCTURE", "STRUCTURE", 0xfff2d16bu },
-             { "LFO", "LFO", 0xffa58cffu } };
+             { "LFO", "LFO", 0xffa58cffu }, { "REBONDS", "BOUNCES", 0xffe8a35cu } };
 }
 
 std::vector<Parameter> bronzeParameters()
@@ -304,6 +310,15 @@ std::vector<Parameter> bronzeParameters()
     table.add("lfo1.decay", "LFO → déclin", "LFO → decay", {}, -1.0f, 1.0f, 0.0f);
     table.add("lfo1.hit", "LFO → point de frappe", "LFO → hit position", {}, -1.0f, 1.0f, 0.0f);
     table.add("lfo1.volume", "LFO → volume", "LFO → volume", {}, 0.0f, 1.0f, 0.0f);
+    // Appended so the resonators and the LFO keep their stored indices.
+    table.section = 2;
+    table.add("noise.direct", "Bruit · sortie directe", "Noise · direct level", {}, 0.0f, 1.0f, 0.0f);
+    table.section = 7;
+    table.add("bounce.count", "Rebonds · nombre", "Bounce count", {}, 0.0f, 16.0f, 0.0f, Kind::integer);
+    table.add("bounce.interval", "Rebonds · premier intervalle", "First bounce interval", "ms", 18.0f, 500.0f, 140.0f, Kind::continuous, true);
+    table.add("bounce.ratio", "Rebonds · facteur de durée", "Bounce interval ratio", {}, 0.5f, 1.5f, 0.75f);
+    table.add("bounce.retention", "Rebonds · amplitude conservée", "Bounce level retention", {}, 0.1f, 1.0f, 0.8f);
+    table.add("mallet.contact", "Maillet · part de contact direct", "Mallet · dry contact mix", {}, 0.0f, 1.0f, 0.0f);
     return table.parameters;
 }
 
@@ -782,6 +797,7 @@ public:
         noise_.level = 0.0;
         noise_.start();
         previousNoise_ = 0.0;
+        previousDirect_ = 0.0;
         noiseFilter_.reset();
         for (auto& resonator : resonators_)
             resonator.restart();
@@ -792,7 +808,7 @@ public:
         dcIn_ = {};
         dcOut_ = {};
         limiter_ = 0.0;
-        strike(values);
+        firstStrike(values);
     }
 
     void retarget(const Values& values, const int note, const float velocity) noexcept override
@@ -807,7 +823,7 @@ public:
         if (stage_ == Stage::released || quiet_) {
             stage_ = Stage::held;
             noise_.start();
-            strike(values);
+            firstStrike(values);
             quiet_ = false;
             silentSteps_ = 0;
         }
@@ -817,6 +833,7 @@ public:
     {
         if (stage_ == Stage::held) {
             stage_ = Stage::released;
+            remaining_ = 0;
             noise_.release();
         }
     }
@@ -845,6 +862,7 @@ public:
         // What holds for the whole block.
         const auto loud = 1.0 - std::clamp(v(velocityToVolume), 0.0, 1.0) * (1.0 - velocity_);
         const auto noiseAmount = std::clamp(v(noiseVolume), 0.0, 1.0) * loud * noiseDrive;
+        const auto directAmount = std::clamp(v(noiseDirect), 0.0, 1.0) * loud;
         const auto noiseMode = choice(noiseFilter, 3);
         const auto noiseQ = std::clamp(v(noiseResonance), 0.0, 1.0);
         const auto noiseDamping = std::max(0.02, 2.0 - 2.0 * noiseQ * 0.99);
@@ -932,21 +950,39 @@ public:
             // The exciters: the mallet's blow (and its noise), the noise's push.
             std::array<double, stepFrames> strikes {};
             std::array<double, stepFrames> drives {};
+            std::array<double, stepFrames> direct {};
             auto excited = false;
-            if (pulseAt_ < pulseLength_ || burstAt_ < burstLength_) {
-                for (std::size_t i = 0; i < static_cast<std::size_t>(length); ++i)
-                    strikes[i] = malletSample();
-                excited = true;
+            if (remaining_ > 0 || pulseAt_ < pulseLength_ || burstAt_ < burstLength_) {
+                for (std::size_t i = 0; i < static_cast<std::size_t>(length); ++i) {
+                    if (remaining_ > 0 && untilBounce_-- == 0) {
+                        --remaining_;
+                        strength_ *= std::clamp(v(reboundRetention), 0.1, 1.0);
+                        intervalMs_ = std::clamp(intervalMs_ * v(reboundRatio), 18.0, 500.0);
+                        untilBounce_ = std::max(1, static_cast<int>(std::lround(intervalMs_ * rate_ * 0.001))) - 1;
+                        strike(values);
+                    }
+                    if (pulseAt_ < pulseLength_ || burstAt_ < burstLength_) {
+                        const auto hit = malletSample();
+                        strikes[i] = hit * (1.0 - contact_);
+                        direct[i] = hit * dryGain_;
+                        excited = true;
+                    }
+                }
             }
             const auto noiseFrom = previousNoise_;
             previousNoise_ = noiseLevel;
-            if (noiseAmount > 0.0 && (noiseLevel > 1.0e-6 || noiseFrom > 1.0e-6)) {
+            const auto directFrom = previousDirect_;
+            previousDirect_ = directAmount;
+            if ((noiseAmount > 0.0 || directAmount > 0.0 || directFrom > 0.0)
+                && (noiseLevel > 1.0e-6 || noiseFrom > 1.0e-6)) {
                 for (std::size_t i = 0; i < static_cast<std::size_t>(length); ++i) {
-                    const auto envelope = noiseFrom + (noiseLevel - noiseFrom) * static_cast<double>(i + 1) / static_cast<double>(length);
+                    const auto along = static_cast<double>(i + 1) / static_cast<double>(length);
+                    const auto envelope = noiseFrom + (noiseLevel - noiseFrom) * along;
                     auto x = noiseFilter_.variable(random(), noiseG, noiseQ, noiseMode, false);
                     if (noiseMode == 1)
                         x *= noiseDamping;
                     drives[i] = x * envelope * noiseAmount;
+                    direct[i] += x * envelope * (directFrom + (directAmount - directFrom) * along);
                 }
                 excited = true;
             }
@@ -990,8 +1026,8 @@ public:
             }
             for (std::size_t i = 0; i < static_cast<std::size_t>(mixed); ++i) {
                 const auto gain = from + (level - from) * static_cast<double>(i + 1) / static_cast<double>(length);
-                std::array<double, 2> channel { (gainOne * oneLeft[i] + gainTwo * twoLeft[i]) * outGain,
-                                                (gainOne * oneRight[i] + gainTwo * twoRight[i]) * outGain };
+                std::array<double, 2> channel { (gainOne * oneLeft[i] + gainTwo * twoLeft[i] + direct[i]) * outGain,
+                                                (gainOne * oneRight[i] + gainTwo * twoRight[i] + direct[i]) * outGain };
                 for (std::size_t side = 0; side < 2; ++side) {
                     const auto blocked = channel[side] - dcIn_[side] + dcPole * dcOut_[side];
                     dcIn_[side] = channel[side];
@@ -1029,7 +1065,7 @@ public:
             }
             showEnvelope(0, std::min(1.0, peak));
             // Rung out: once let go of, the voice ends; held, it rests until struck again.
-            const auto exciting = excited || (noiseAmount > 0.0 && noise_.stage == Envelope::Stage::attack);
+            const auto exciting = excited || ((noiseAmount > 0.0 || directAmount > 0.0) && noise_.stage == Envelope::Stage::attack);
             silentSteps_ = !exciting && peak < 2.0e-6 ? silentSteps_ + 1 : 0;
             if (silentSteps_ >= 8) {
                 if (released) {
@@ -1049,6 +1085,17 @@ public:
 private:
     enum class Stage : std::uint8_t { idle, held, released };
 
+    // Re-excite the objects without restarting their decay or the noise
+    // envelope. Count samples so an impact can land inside a host block.
+    void firstStrike(const Values& values) noexcept
+    {
+        remaining_ = std::clamp(static_cast<int>(std::lround(values[reboundCount])), 0, 16);
+        intervalMs_ = std::clamp(static_cast<double>(values[reboundInterval]), 18.0, 500.0);
+        untilBounce_ = std::max(1, static_cast<int>(std::lround(intervalMs_ * rate_ * 0.001)));
+        strength_ = 1.0;
+        strike(values);
+    }
+
     // The mallet: its blow (half a sine, as long as it is soft, shorter up
     // the keyboard, as loud whatever its length) and the noise where it lands.
     void strike(const Values& values) noexcept
@@ -1060,8 +1107,12 @@ private:
         pulseLength_ = std::clamp(static_cast<int>(seconds * rate_), 2, static_cast<int>(0.012 * rate_) + 2);
         pulseAt_ = 0;
         const auto loud = 1.0 - std::clamp(v(velocityToVolume), 0.0, 1.0) * (1.0 - velocity_);
-        const auto amount = std::clamp(v(malletVolume), 0.0, 1.0) * loud;
+        const auto amount = std::clamp(v(malletVolume), 0.0, 1.0) * loud * strength_;
         pulsePeak_ = amount * kPi / (2.0 * static_cast<double>(pulseLength_));
+        // The resonators want a fixed impulse area. For the dry contact
+        // keep the peak independent of hardness, pitch and sample rate.
+        contact_ = std::clamp(v(malletContact), 0.0, 1.0);
+        dryGain_ = contact_ * (2.0 / kPi) * static_cast<double>(pulseLength_);
         burstLength_ = pulseLength_ + static_cast<int>(0.002 * rate_);
         burstAt_ = 0;
         burstPeak_ = pulsePeak_ * std::clamp(v(malletNoise), 0.0, 1.0) * burstLevel;
@@ -1119,12 +1170,19 @@ private:
     int silentSteps_ {};
     Envelope noise_;
     double previousNoise_ {};
+    double previousDirect_ {};
+    int remaining_ {};
+    int untilBounce_ {};
+    double intervalMs_ {};
+    double strength_ { 1.0 };
     Filter noiseFilter_;
     int pulseLength_ {};
     int pulseAt_ {};
     int burstLength_ {};
     int burstAt_ {};
     double pulsePeak_ {};
+    double contact_ {};
+    double dryGain_ {};
     double burstPeak_ {};
     double burstLowCoefficient_ {};
     double burstHighCoefficient_ {};

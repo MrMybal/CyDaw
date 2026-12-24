@@ -9,8 +9,7 @@ content/factory/Presets/device/<its type>.
 A sound is a few settings over the defaults ("Init" first): keys as in the
 model's table ("osc1.wave", "filter.cutoff"); a choice by its English name
 ("Pulse", "Ladder"). Its name is English and becomes the preset's file name
-(none of / \\ : , * ? " < > |). The folder is emptied before the new presets
-are copied into it.
+(none of / \\ : , * ? " < > |). Only replace the presets defined here.
 """
 from __future__ import annotations
 
@@ -26,6 +25,9 @@ import time
 from pathlib import Path
 import importlib
 
+from synth_presets.sound_design import BANKS
+from synth_presets.sfx import SOURCES
+
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_EXE = ROOT / "build" / "agent-graph" / "CyDAW2_artefacts" / "Release" / "CyDAW 2.exe"
 PRESETS = ROOT / "content" / "factory" / "Presets" / "device"
@@ -35,7 +37,12 @@ port = 47838
 # (C3 G3 C4 E4) may reach.
 RMS_DB = -18.0
 PEAK_CAP_DB = -3.0
-CHORD_PEAK_CAP_DB = 1.0
+CHORD_PEAK_CAP_DB = -2.5
+
+# These Init files retain the default timbre with room for four voices.
+# Changing the engines' defaults would also change saved projects.
+INIT_MASTER = {"nebuleuse": 0.477, "opale": 0.508, "saphir": 0.43, "silex": 0.373, "jade": 0.385}
+
 
 def _presets(model: str) -> dict:
     """A later model's sounds, from synth_presets/<model>.py."""
@@ -973,12 +980,13 @@ MOSAIQUE = {
         **mod(2, "LFO 1", "Pitch", 0.002), "amp.attack": 0.04, "amp.decay": 0.8, "amp.sustain": 0.85, "amp.release": 0.35,
     },
     "Chattering Robot Voice": {
-        # Thirty-two partials through a vowel filter that LFO 2 and a quarter-note random sequence keep moving.
+        # LFO 2 articulates the vowels. The Turing sequence shifts their pitch and emphasis.
         "voice.count": 8, "a.type": "Harmonic", "a.partials": 32, "a.bright": 0.3, **SILENT_B, "noise.colour": "Breath",
-        "noise.level": 0.15, "noise.send": 1.0, "f1.type": "Vowel", "f1.cutoff": 300, "f1.resonance": 0.6,
-        "f2.type": "Band-pass", "f2.cutoff": 2_500, "f2.resonance": 0.3, "filter.routing": "Parallel", "mod1.amount": 0.0,
-        "lfo2.shape": "Triangle", "lfo2.rate": 0.25, **mod(7, "LFO 2", "Filter 1 · cutoff", 0.25), "turing.sync": 9,
-        "turing.change": 0.3, "turing.length": 6, **mod(8, "Turing", "Filter 1 · cutoff", 0.15), "amp.attack": 0.05,
+        "noise.level": 0.15, "noise.send": 1.0, "f1.type": "Vowel", "f1.cutoff": 300, "f1.resonance": 0.74,
+        "f2.type": "Band-pass", "f2.cutoff": 2_500, "f2.resonance": 0.3, "filter.routing": "Parallel",
+        **mod(1, "Turing", "Pitch", 0.18), **mod(3, "LFO 2", "Volume", -0.76), **mod(5, "Turing", "Volume", -0.42),
+        "lfo2.shape": "Triangle", "lfo2.rate": 4.3, **mod(7, "LFO 2", "Filter 1 · cutoff", 0.62), "turing.sync": 5,
+        "turing.change": 0.56, "turing.length": 6, **mod(8, "Turing", "Filter 1 · cutoff", 0.63), "amp.attack": 0.05,
         "amp.sustain": 0.95, "amp.release": 0.4,
     },
     # ---- Keys, mallets, percussion ------------------------------------------------------------
@@ -1421,7 +1429,32 @@ MODELS = {"ambre": ("ambre-instrument", "ambre-synth", AMBRE),
           "jade": ("jade-instrument", "jade-synth", _presets("jade"))}
 
 
+for key, extra in (*BANKS.items(), *SOURCES.items()):
+    instrument, type_key, sounds = MODELS[key]
+    if extra.keys() & sounds.keys():
+        raise ValueError(f"duplicate factory preset in {key}")
+    MODELS[key] = instrument, type_key, {**sounds, **extra}
+
 LEVEL_NOTES = {"silex": (36, [36, 38, 42, 49])}
+
+
+def hold_seconds(settings):
+    # Include the crest of slow sweeps, including a pitch/filter envelope
+    # which opens after the volume envelope, and Bronze's last impact.
+    attack = max((v for k, v in settings.items() if k.endswith(".attack")), default=0.0)
+    interval = settings.get("bounce.interval", 140.0)
+    last_hit = 0.0
+    for _ in range(int(settings.get("bounce.count", 0))):
+        last_hit += interval * 0.001
+        interval = min(500.0, max(18.0, interval * settings.get("bounce.ratio", 0.75)))
+    return min(10.0, max(1.5, attack + 0.65, last_hit + 0.3))
+
+
+def level_master(master, rms, peak, chord_peak=None):
+    gain = min(RMS_DB - rms, PEAK_CAP_DB - peak)
+    if chord_peak is not None:
+        gain = min(gain, CHORD_PEAK_CAP_DB - chord_peak)
+    return round(max(0.001, min(1.0, master * math.pow(10.0, gain / 20.0))), 3)
 
 
 def request(command):
@@ -1451,7 +1484,8 @@ def main() -> int:
     scratch = Path(tempfile.mkdtemp(prefix="cydaw-synth-presets-"))
     presets = scratch / "Presets"
     locations = scratch / "Locations.json"
-    locations.write_text(json.dumps({"format": "CyDAW Locations", "version": 1, "folders": {"presets": str(presets)}}),
+    locations.write_text(json.dumps({"format": "CyDAW Locations", "version": 1,
+                                     "folders": {"presets": str(presets), "cache": str(scratch / "Cache")}}),
                          encoding="utf-8")
     environment = dict(os.environ, CYDAW_NO_RECOVERY="1", CYDAW_LOCATIONS_FILE=str(locations))
     process = subprocess.Popen([args.exe, f"--control-port={port}", "--silent", "--window-size=1400x900"], env=environment,
@@ -1476,40 +1510,55 @@ def main() -> int:
             # The note it is levelled on and the chord it is capped with (a
             # drum machine's: its kick, and a kick, snare, hat and crash).
             note, chord_notes = LEVEL_NOTES.get(model, (60, [48, 55, 60, 64]))
+            before = failures
             for name, settings in sounds.items():
-                answer = request({"cmd": "synth", "track": track, "init": True, "set": settings, "note": note,
-                                  "seconds": 1.5, "tail": 6.0})
+                if name == "Init" and model in INIT_MASTER:
+                    settings = {"voice.master": INIT_MASTER[model]}
+                held = max(hold_seconds(settings), 4.0 if model == "nebuleuse" else 1.5)
+                probe = {"cmd": "synth", "track": track, "seconds": held, "tail": 6.0}
+                answer = request({**probe, "init": True, "set": settings, "note": note})
                 if answer.get("problems"):
                     print("FAIL", name, answer["problems"], flush=True)
                     failures += 1
                     continue
-                # Its volume: a held C4 near the same loudness, its peak under the cap.
+                # The port sums independent voices even for mono and legato
+                # patches. Only a polyphonic instrument can play that chord.
+                poly = answer["values"]["voice.mode"] == 0
+                # Each trigger has different phases, drift and grain positions.
+                chord = (max((request({**probe, "notes": chord_notes}) for _ in range(3)),
+                             key=lambda r: r["peakDb"]) if poly else None)
                 if name != "Init":
-                    master = answer["values"]["voice.master"]
-                    gain = min(RMS_DB - answer["rmsDb"], PEAK_CAP_DB - answer["peakDb"])
-                    master = max(0.05, min(1.0, master * math.pow(10.0, gain / 20.0)))
-                    answer = request({"cmd": "synth", "track": track, "set": {"voice.master": round(master, 3)},
-                                      "note": note, "seconds": 1.5, "tail": 6.0})
-                chord = request({"cmd": "synth", "track": track, "notes": chord_notes, "seconds": 1.5, "tail": 6.0})
-                # A chord of four under its own cap too: struck sounds add up on their attacks, grains vary.
-                if name != "Init" and chord["peakDb"] > CHORD_PEAK_CAP_DB:
-                    master = answer["values"]["voice.master"]
-                    master = max(0.05, master * math.pow(10.0, (CHORD_PEAK_CAP_DB - chord["peakDb"]) / 20.0))
-                    answer = request({"cmd": "synth", "track": track, "set": {"voice.master": round(master, 3)},
-                                      "note": note, "seconds": 1.5, "tail": 6.0})
-                    chord = request({"cmd": "synth", "track": track, "notes": chord_notes, "seconds": 1.5,
-                                     "tail": 6.0})
-                ok = answer["rmsDb"] > -40.0 and chord["peakDb"] < 3.0 and answer["endDb"] < -60.0
+                    peak = answer["peakDb"]
+                    # Check the playing range as well as middle C. A high
+                    # strike or a low resonance can be the loudest event.
+                    if name.startswith("SFX "):
+                        peak = max(peak, *(request({**probe, "note": n})["peakDb"] for n in (36, 48, 72, 84)))
+                    if model == "nebuleuse":
+                        peak = max(peak, *(request({**probe, "note": note})["peakDb"] for _ in range(3)))
+                    master = level_master(answer["values"]["voice.master"], answer["rmsDb"], peak,
+                                          chord["peakDb"] if poly else None)
+                    if model == "nebuleuse":
+                        master = round(master * 0.8, 3)
+                    answer = request({**probe, "note": note, "set": {"voice.master": master}})
+                    if poly:
+                        chord = request({**probe, "notes": chord_notes})
+                # A short strike has very little energy averaged over 1.5 s.
+                audible = answer["rmsDb"] > -40.0 or answer["peakDb"] > -24.0
+                ok = (audible and answer["endDb"] < -60.0 and answer["peakDb"] < 0.0
+                      and (not poly or chord["peakDb"] < 0.0))
+                chord_text = f"chord peak {chord['peakDb']:.1f} dB, " if poly else ""
                 print(("ok   " if ok else "FAIL ") + f"{model} {name}: rms {answer['rmsDb']:.1f} dB, peak {answer['peakDb']:.1f} dB, "
-                      f"chord peak {chord['peakDb']:.1f} dB, width {answer['sideDb']:.0f} dB, end {answer['endDb']:.0f} dB",
+                      f"{chord_text}width {answer['sideDb']:.0f} dB, end {answer['endDb']:.0f} dB",
                       flush=True)
                 failures += 0 if ok else 1
                 request({"cmd": "presets", "track": track, "nodeId": answer["nodeId"], "action": "save", "name": name})
             target = PRESETS / type_key
-            target.mkdir(parents=True, exist_ok=True)
-            for old in target.glob("*.cypreset"):
-                old.unlink()
             written = sorted((presets / "device" / type_key).glob("*.cypreset"))
+            if failures != before or {file.stem for file in written} != set(sounds):
+                print(f"FAIL {model}: keeping the previous bank")
+                failures += 1
+                continue
+            target.mkdir(parents=True, exist_ok=True)
             for file in written:
                 # Without the date: the same sounds make the same files.
                 document = json.loads(file.read_text(encoding="utf-8"))

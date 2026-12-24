@@ -12,7 +12,7 @@
    "bronze.voice.glide": 0.0,
    "bronze.voice.glideAlways": 0.0,
    "bronze.voice.bend": 2.0,
-   "bronze.voice.master": 0.312000006437302,
+   "bronze.voice.master": 0.221000000834465,
    "bronze.mallet.volume": 1.0,
    "bronze.mallet.stiffness": 0.449999988079071,
    "bronze.mallet.noise": 0.25,
@@ -22,7 +22,7 @@
    "bronze.noise.cutoff": 3000.0,
    "bronze.noise.resonance": 0.200000002980232,
    "bronze.noise.key": 0.0,
-   "bronze.noise.attack": 0.002000000094995,
+   "bronze.noise.attack": 0.0020000000949949,
    "bronze.noise.decay": 0.150000005960464,
    "bronze.noise.sustain": 0.0,
    "bronze.noise.release": 0.100000001490116,
@@ -30,8 +30,8 @@
    "bronze.r1.quality": 20.0,
    "bronze.r1.tune": -12.0,
    "bronze.r1.fine": 0.0,
-   "bronze.r1.decay": 0.600000023841858,
-   "bronze.r1.material": 0.550000011920929,
+   "bronze.r1.decay": 0.899999976158142,
+   "bronze.r1.material": 0.370000004768372,
    "bronze.r1.bright": 0.449999988079071,
    "bronze.r1.inharm": 0.0,
    "bronze.r1.hit": 0.349999994039536,
@@ -41,8 +41,8 @@
    "bronze.r2.quality": 16.0,
    "bronze.r2.tune": -12.0,
    "bronze.r2.fine": 0.0,
-   "bronze.r2.decay": 0.300000011920929,
-   "bronze.r2.material": 0.600000023841858,
+   "bronze.r2.decay": 0.449999988079071,
+   "bronze.r2.material": 0.449999988079071,
    "bronze.r2.bright": 0.300000011920929,
    "bronze.r2.inharm": 0.0,
    "bronze.r2.hit": 0.150000005960464,
@@ -61,7 +61,8 @@
    "bronze.lfo1.tune": 1.0,
    "bronze.lfo1.decay": 0.0,
    "bronze.lfo1.hit": 0.0,
-   "bronze.lfo1.volume": 0.0
+   "bronze.lfo1.volume": 0.0,
+   "bronze.noise.direct": 0.0
   }
  }
 }

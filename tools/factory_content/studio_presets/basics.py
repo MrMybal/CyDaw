@@ -517,7 +517,7 @@ PRESETS["transient-shaper"] = {
     "Softer Hits": plain(transient__attack=-0.6, transient__sustain=0.0, transient__output=1),
     "More Room": plain(transient__attack=0.0, transient__sustain=0.7, transient__output=-2),
     "Dry and Tight": plain(transient__attack=0.3, transient__sustain=-0.8, transient__output=1),
-    "Pluck Snap": plain(transient__attack=1.0, transient__sustain=-0.2, transient__output=-2),
+    "Pluck Snap": plain(transient__attack=1.0, transient__sustain=-0.2, transient__output=-7),
 }
 
 # ---- Plain cards: colour -------------------------------------------------------------------
@@ -652,11 +652,11 @@ PRESETS["eq-band"] = {
 
 PRESETS["multimode-filter"] = {
     "Warm Low-Pass": plain(filter__mode=LOW_PASS, filter__cutoff=3000, filter__resonance=0.9, filter__drive=2),
-    "Squelchy Low-Pass": plain(filter__mode=LOW_PASS, filter__cutoff=800, filter__resonance=8.0, filter__drive=6),
+    "Squelchy Low-Pass": plain(filter__mode=LOW_PASS, filter__cutoff=800, filter__resonance=7.0, filter__drive=2),
     "Clean High-Pass": plain(filter__mode=HIGH_PASS, filter__cutoff=200, filter__resonance=0.7, filter__drive=0),
     "Telephone Band": plain(filter__mode=BAND_PASS, filter__cutoff=1500, filter__resonance=1.5, filter__drive=4),
     "Narrow Notch": plain(filter__mode=NOTCH, filter__cutoff=1000, filter__resonance=4.0, filter__drive=0),
-    "Driven Band": plain(filter__mode=BAND_PASS, filter__cutoff=700, filter__resonance=5.0, filter__drive=12),
+    "Driven Band": plain(filter__mode=BAND_PASS, filter__cutoff=700, filter__resonance=5.0, filter__drive=8),
 }
 
 PRESETS["auto-filter"] = {

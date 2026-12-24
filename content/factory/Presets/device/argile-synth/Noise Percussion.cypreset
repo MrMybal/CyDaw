@@ -12,7 +12,7 @@
    "argile.voice.glide": 0.0,
    "argile.voice.glideAlways": 0.0,
    "argile.voice.bend": 2.0,
-   "argile.voice.master": 1.0,
+   "argile.voice.master": 0.709999978542328,
    "argile.unison.voices": 1.0,
    "argile.unison.detune": 12.0,
    "argile.unison.spread": 0.699999988079071,

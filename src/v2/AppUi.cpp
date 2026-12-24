@@ -1494,6 +1494,20 @@ void AppUi::editsDone()
         edits_.watch(editCounts());
 }
 
+void AppUi::graphHistoryMoved(const TrackRef& track, const bool redo)
+{
+    // Match the source used by editCounts so Ctrl+Z can undo a scoped redo.
+    auto key = track.isBus() ? track.bus : track.isMaster() ? 0 : studio_.routingKey(track);
+    auto pad = track.isBus() ? -2 : -1;
+    if (track.pad >= 0) {
+        const auto* state = studio_.rackPad(track, static_cast<std::size_t>(track.pad));
+        if (state == nullptr)
+            return;
+        pad = state->serial;
+    }
+    edits_.moved({ EditOrder::Kind::graph, key, pad }, redo);
+}
+
 bool AppUi::undoEdit(const bool undo)
 {
     if (studio_.openingProject() || editsFromNow_)

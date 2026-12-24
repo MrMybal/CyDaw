@@ -1796,10 +1796,20 @@ cydaw::base::Result Studio::insertDevice(const TrackRef& track, const cydaw::bas
         return cydaw::base::Result::fail(ui::Ls("Piste introuvable", "No such track"));
     auto& graph = slot->graph();
     const auto catalogue = graph.deviceCatalogue();
-    const auto device = std::find_if(catalogue.begin(), catalogue.end(),
-                                     [&key](const auto& entry) { return entry.key == key; });
+    auto device = std::find_if(catalogue.begin(), catalogue.end(),
+                               [&key](const auto& entry) { return entry.key == key; });
     if (device == catalogue.end())
         return cydaw::base::Result::fail("no device \"" + key + "\"");
+    // The device browser offers the Clean Channel module. Its key is
+    // also used by a whole track preset, available via applyFactoryChain.
+    const auto chainKey = device->kind == "preset" && !device->soundSource;
+    if (chainKey) {
+        const auto module = std::find_if(catalogue.begin(), catalogue.end(), [&key](const auto& item) {
+            return item.key == key && item.kind == "module";
+        });
+        if (module != catalogue.end())
+            device = module;
+    }
     if (!track.midi && device->soundSource)
         return cydaw::base::Result::fail("\"" + device->name + "\" is an instrument");
     // A whole chain of effects takes every card's place: the track's preset
@@ -1843,7 +1853,7 @@ cydaw::base::Result Studio::insertDevice(const TrackRef& track, const cydaw::bas
                    : notes                  ? graph.insertNodeBeforeInstrument(key)
                    : device->input == "none" ? graph.insertNode(key)
                                              : graph.insertNodeBeforeOutput(key);
-    if (applied.failed() && device->kind != "preset")
+    if (applied.failed() && device->kind != "preset" && !chainKey)
         applied = graph.insertFactoryDevice(key);
     if (applied.failed())
         return applied;

@@ -411,6 +411,62 @@ def main() -> int:
         kept = reopened.get("result", {}).get("values", {}) if reopened.get("ok") else {}
         check(kept.get("a.texture") == 5 and abs(kept.get("orb.x", 0) + 0.5) < 1e-4 and kept.get("mod7.dest") == 18,
               "a saved project keeps Nébuleuse's settings")
+
+        # Load the actual factory files. Give slow transitions time to crest
+        # and check the release separately from the sustained textures.
+        need({"cmd": "new_project"}, "sound design project")
+        for model, keys in (("ambre", "Felt Pulse Keys"), ("alliage", "Rubber Finger Bass"),
+                            ("saphir", "Silk Reed Keys"), ("nebuleuse", "Velvet Constellation Pad"),
+                            ("bronze", "Copper Felt Mallets"),
+                            ("colosse", None), ("mosaique", None), ("argile", None), ("opale", None),
+                            ("onyx", None), ("quartz", None), ("jade", None), ("derive", None)):
+            track = need({"cmd": "add_midi_track", "name": model, "instrument": f"{model}-instrument"}, model)["name"]
+            probe = {"cmd": "synth", "track": track, "note": 60, "seconds": 0.1, "tail": 0.0}
+            target = {"cmd": "presets", "track": track, "nodeId": need(probe, model)["nodeId"]}
+            bank = need(target, model)["presets"]
+            effects = [item["name"] for item in bank if item.get("factory") and item["name"].startswith("SFX ")]
+            expected = 12 if model == "bronze" else 6 if keys else 3
+            check(len(effects) >= expected, f"{model} has searchable SFX presets")
+            for name in effects + ([keys] if keys else []):
+                need({**target, "action": "load", "name": name}, name)
+                sound = need({**probe, "seconds": 4.5, "tail": 6.0}, name)
+                check(-40.0 < sound["peakDb"] < 0 and sound["endDb"] < -60.0,
+                      f"{model} / {name} sounds and releases (peak {sound['peakDb']:.1f} dB)")
+            if model == "bronze":
+                # A preset from before noise.direct must turn off the previous direct path.
+                folder = scratch / "Presets" / "device" / "bronze-synth"
+                folder.mkdir(parents=True, exist_ok=True)
+                legacy = {"format": "cydaw-preset", "version": 1, "kind": "device", "target": "bronze-synth",
+                          "name": "Legacy", "state": {"type": "bronze-synth", "parameters": {"bronze.noise.volume": 0}}}
+                (folder / "Legacy.cypreset").write_text(json.dumps(legacy), encoding="utf-8")
+                need({**target, "action": "load", "name": "Snare-like Drum"}, "snare")
+                check(need(probe, model)["values"]["noise.direct"] > 0.5, "Bronze loads direct noise")
+                need({**target, "action": "load", "name": "SFX Coin Drop"}, "bouncing coin")
+                check(need(probe, model)["values"]["bounce.count"] >= 4, "Bronze recalls the bounces")
+                check(need(probe, model)["values"]["mallet.contact"] > 0, "Bronze recalls the dry contact")
+                need({**target, "action": "load", "name": "Legacy"}, "legacy preset")
+                older = need(probe, model)["values"]
+                check(older["noise.direct"] == 0 and older["mallet.contact"] == 0
+                      and older["bounce.count"] == 0 and older["bounce.interval"] == 140
+                      and older["bounce.ratio"] == 0.75 and abs(older["bounce.retention"] - 0.8) < 1e-5,
+                      "legacy Bronze resets direct noise and all bounce parameters")
+
+        # A patch includes drawn LFO points that are not exposed as knobs.
+        # Switching sounds must be one reversible edit, even across scopes.
+        need({"cmd": "new_project"}, "Prisme project")
+        track = need({"cmd": "add_midi_track", "name": "Prisme QA", "instrument": "prism-instrument"}, "Prisme")["name"]
+        prism = {"cmd": "prism", "track": track}
+        load = {"cmd": "presets", "track": track, "nodeId": need(prism, "Prisme")["nodeId"], "action": "load"}
+        need({**load, "name": "Blue Sine Pluck"}, "pluck")
+        before = need(prism, "pluck")["values"]
+        need({**load, "name": "Trance Gate"}, "gate")
+        after = need(prism, "gate")["values"]
+        check(before["c.on"] == 0 and after["c.on"] == 1 and after["lfo1.draw1"] == -1 and after["lfo1.draw4"] == 1,
+              "Prisme changes the third oscillator and the drawn LFO")
+        need({"cmd": "undo", "scope": "graph"}, "undo gate")
+        check(need(prism, "undo")["values"] == before, "one undo restores the entire Prisme patch")
+        need({"cmd": "redo", "scope": "all"}, "redo gate")
+        check(need(prism, "redo")["values"] == after, "session redo restores all Prisme parameters")
     finally:
         try:
             request({"cmd": "quit"})

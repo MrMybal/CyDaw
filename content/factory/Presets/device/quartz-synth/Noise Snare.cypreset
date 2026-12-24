@@ -12,7 +12,7 @@
    "quartz.voice.glide": 0.0,
    "quartz.voice.glideAlways": 0.0,
    "quartz.voice.bend": 2.0,
-   "quartz.voice.master": 1.0,
+   "quartz.voice.master": 0.507000029087067,
    "quartz.op1.ratio": 1.0,
    "quartz.op1.fixed": 1.0,
    "quartz.op1.hz": 185.0,

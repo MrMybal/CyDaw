@@ -337,6 +337,7 @@ public:
     // done again, whatever it was (EditOrder.h); the question on screen, read,
     // asked or answered.
     bool undoEdit(bool undo) override;
+    void graphHistoryMoved(const TrackRef& track, bool redo) override;
     void editsDone() override;
     cydaw::base::Value question(const cydaw::base::Value& request);
     // The arrangement's clips cut, copied, pasted, split... as by hand.
