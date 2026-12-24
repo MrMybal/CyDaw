@@ -8,7 +8,7 @@ import runpy
 READ = ("get_track_graph", "describe_node", "describe_node_type", "list_devices",
         "list_parameters", "list_my_devices", "voice_live", "instrument_choices",
         "render_status", "list_notes", "list_automation", "sampler_status")
-EDIT = ("add_node", "connect", "disconnect", "set_node", "set_node_parameter",
+EDIT = ("add_node", "connect", "disconnect", "set_node", "set_node_parameter", "graph_edit",
         "expose_parameter", "add_comment", "remove_comment", "insert_device",
         "remove_device", "move_device", "create_device", "insert_my_device",
         "modulate", "remove_modulation", "device_window", "value_list", "sidechain", "cab_impulse",
@@ -44,12 +44,13 @@ READ_ARGS = {
     "container": {"list": ["track"]},
     "modulator": {"list": ["track", "nodeId"]},
     "rack": {"list": ["track"]},
+    "graph_edit": {"status": ["track", "graph"]},
     "routing": {"": ["track"]},
     "track_modulation": {"": ["track"]},
     "presets": {"list": ["track", "nodeId", "plugin", "pad"]},
 }
 DEFAULT_ACTION = {"dj": "status", "foundry": "status", "cinema": "status",
-                  "workshop": "status", "rack": "list"}
+                  "workshop": "status", "rack": "list", "graph_edit": "status"}
 
 
 def fields(kind, names):

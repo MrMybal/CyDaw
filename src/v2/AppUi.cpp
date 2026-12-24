@@ -191,10 +191,14 @@ AppUi::AppUi(Studio& studio, ImGuiHost& host)
             else
                 engine.trackNodeReadings(track.audioIndex, nodeId, readings);
         };
-        source.peaks = [session](const TrackRef& track, const std::vector<std::uint64_t>& nodes, std::vector<float>& left,
-                                std::vector<float>& right) {
+        source.peaks = [session](const bool simulation, const TrackRef& track, const std::vector<std::uint64_t>& nodes,
+                                std::vector<float>& left, std::vector<float>& right) {
             auto& engine = session->engine();
-            if (track.master)
+            if (simulation)
+                engine.simulationNodePeaks(nodes, left, right);
+            else if (track.isBus())
+                engine.virtualBusNodePeaks(track.bus, nodes, left, right);
+            else if (track.master)
                 engine.masterNodePeaks(nodes, left, right);
             else if (track.midi)
                 engine.midiTrackNodePeaks(track.midiId, nodes, left, right);
@@ -1040,6 +1044,7 @@ void AppUi::chooseExportMix()
                                   return;
                               // Rendered in real time through the master, with two seconds of tail.
                               withSaveName(file, ".wav", [this](const cydaw::base::File& named) {
+                                  studio_.stopListening();
                                   const auto started = studio_.engine().startMasterExport(named);
                                   notify(started.wasOk() ? ui::Ls("Export en cours…", "Exporting…") : started.getErrorMessage(),
                                          started.failed());
@@ -3041,6 +3046,22 @@ void AppUi::showView(const int view)
     host_.wake();
 }
 
+cydaw::base::Value AppUi::frameTimes()
+{
+    auto* result = new cydaw::base::Object();
+    const auto add = [result](const char* const name, FrameCost& cost) {
+        auto* item = new cydaw::base::Object();
+        item->setProperty("frames", cost.count());
+        item->setProperty("meanMs", cost.mean());
+        item->setProperty("worstMs", cost.worst());
+        result->setProperty(name, cydaw::base::Value(item));
+        cost.reset();
+    };
+    add("interface", host_.cost());
+    add("graph", GraphEditor::cost());
+    return cydaw::base::Value(result);
+}
+
 cydaw::base::Text AppUi::injectInput(const cydaw::base::Value& events)
 {
     const auto* list = events.getArray();
@@ -3394,7 +3415,9 @@ void AppUi::handleShortcuts()
     // reads them); the studio's transport keys stay out of them.
     const auto ownKeys = state_.mode == AppMode::dj || foundry;
     // Ctrl+G: the picked tracks gathered in a group.
-    if (!ownKeys && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_G, false) && state_.selectedTrack && !state_.selectedTrack->master) {
+    // In a graph the same keys make one device of the cards picked.
+    if (!ownKeys && !state_.inWorkshop() && state_.focused != Panel::graph && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_G, false)
+        && state_.selectedTrack && !state_.selectedTrack->master) {
         const auto picked = state_.pickedTracks.empty() ? std::vector<TrackRef> { *state_.selectedTrack } : state_.pickedTracks;
         if (const auto group = studio_.groupTracks(picked)) {
             state_.selectTrack(*group);

@@ -39,6 +39,9 @@ struct GraphDefinitionCompileResult {
     std::vector<CompiledGraphParameterTarget> parameterTargets;
     std::vector<CompiledControlTelemetryTarget> controlTelemetryTargets;
     graph::ValidationResult validation;
+    // The root graph's node the first problem comes from (the instance, when
+    // it is inside one); 0 when it is none of them.
+    std::uint64_t failedCard {};
 
     [[nodiscard]] bool ok() const noexcept { return validation.ok(); }
     [[nodiscard]] explicit operator bool() const noexcept { return ok(); }

@@ -1395,6 +1395,8 @@ public:
     void setVirtualBusTaps(std::uint64_t busId, const std::vector<NativeDspRuntime::TapRequest>& taps);
     [[nodiscard]] bool readVirtualBusTap(std::uint64_t busId, std::uint64_t nodeId, bool input,
                                          cydaw::engine::AudioAnalysisFrame& frame) const;
+    void virtualBusNodePeaks(std::uint64_t busId, const std::vector<std::uint64_t>& nodes, std::vector<float>& left,
+                             std::vector<float>& right) const;
     void setTrackMixer(std::size_t index, float gainDb, float pan, bool muted);
     void setMasterGain(float gainDb) noexcept;
     void setMasterGainAutomation(std::vector<NativeDspRuntime::AutomationPoint> points) {
@@ -2481,6 +2483,7 @@ public:
     // For the graph's displays and its knobs' live values.
     void setSimulationTaps(const std::vector<NativeDspRuntime::TapRequest>& taps);
     [[nodiscard]] bool readSimulationTap(std::uint64_t nodeId, bool input, cydaw::engine::AudioAnalysisFrame& frame) const;
+    void simulationNodePeaks(const std::vector<std::uint64_t>& nodes, std::vector<float>& left, std::vector<float>& right) const;
     [[nodiscard]] std::vector<std::pair<std::uint64_t, float>> simulationControlValues() const;
 
 private:

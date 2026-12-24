@@ -42,6 +42,9 @@ struct CardContent {
 [[nodiscard]] float height(const app::GraphDocument::EditorNode& node);
 // With this many rows of sockets.
 [[nodiscard]] float height(const app::GraphDocument::EditorNode& node, int socketRows);
+// The same with what it shows already worked out (content()).
+[[nodiscard]] float width(const app::GraphDocument::EditorNode& node, const CardContent& content);
+[[nodiscard]] float height(const app::GraphDocument::EditorNode& node, const CardContent& content, int socketRows);
 // The rows of sockets a card shows by default.
 [[nodiscard]] int defaultSocketRows(const app::GraphDocument::EditorNode& node);
 

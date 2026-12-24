@@ -55,7 +55,7 @@ Construisez les chaînes de piste avec EQ, compression, limitation, saturation, 
 
 ### Du graphe à votre propre outil
 
-Reliez les ports typés audio, MIDI et contrôle, exposez les paramètres et préparez les presets. Concevez séparément le grand éditeur et la carte de module compacte. Exportez un `.cydawdevice` éditable pour une autre installation compatible, ou compilez en **VST3, CLAP et LV2** avec les compilateurs/SDK requis. Les cibles d’export Windows et Linux x64 sont documentées ; une compilation croisée ne valide pas à elle seule le fonctionnement du plugin dans un hôte Linux. L’export macOS est reporté.
+Reliez les ports typés audio, MIDI et contrôle, exposez les paramètres et préparez les presets. Modifiez le graphe pendant qu’il joue : les changements arrivent en fondu, sans clic, et les échos, les enveloppes et les notes tenues continuent. Concevez séparément le grand éditeur et la carte de module compacte. Exportez un `.cydawdevice` éditable pour une autre installation compatible, ou compilez en **VST3, CLAP et LV2** avec les compilateurs/SDK requis. Les cibles d’export Windows et Linux x64 sont documentées ; une compilation croisée ne valide pas à elle seule le fonctionnement du plugin dans un hôte Linux. L’export macOS est reporté.
 
 [![Graphe CyDaw reliant instrument à tables d’ondes, enveloppe, gain et filtre de voix](website/assets/workshop-showcase.png)](website/assets/workshop-showcase.png)
 
@@ -68,7 +68,7 @@ Reliez les ports typés audio, MIDI et contrôle, exposez les paramètres et pr�
 - **Contrôleurs** : apprentissage MIDI/OSC, manette ou clavier informatique, plages de valeurs, courbes et retour bidirectionnel.
 - **Échange de projets** : lecteurs pour Ableton Live, Bitwig, Studio One, REAPER, FL Studio, Ardour, LMMS, Zrythm, DAWproject et AAF ; la fidélité varie. Consultez le rapport d’import et comparez à un rendu de référence.
 - **Bibliothèque sonore** : dossiers locaux et banques téléchargeables, catégories, favoris et filtres de tempo/tonalité ; la recherche facultative par description utilise un modèle téléchargé séparément.
-- **Assistant IA et automatisation** — **Aide → Assistant IA**, `cydawctl` et MCP local partagent 50 outils pour Studio, les graphes, Cinéma, Mix DJ, Fonderie et l’Atelier Plugin. Activez MCP local, puis copiez son adresse et son jeton pour vous connecter ; le profil **Free** ne demande que l’adresse. [Guide de l’assistant et de MCP](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/fr/mcp).
+- **Assistant IA et automatisation** — **Aide → Assistant IA**, `cydawctl` et MCP local partagent 51 outils pour Studio, les graphes, Cinéma, Mix DJ, Fonderie et l’Atelier Plugin. Activez MCP local, puis copiez son adresse et son jeton pour vous connecter ; le profil **Free** ne demande que l’adresse. [Guide de l’assistant et de MCP](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/fr/mcp).
 - **Anglais et français** : interface et documentation illustrée, avec navigation HTML, recherche, images et schémas.
 
 ## Banques de sons et documentation

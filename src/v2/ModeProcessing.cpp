@@ -97,7 +97,7 @@ ModeProcessing::ModeProcessing(ImGuiHost *host) : host_(host)
         else if (!t.midi)
             studio_.engine().trackNodeReadings(t.audioIndex, n, v);
     };
-    source.peaks = [this](const TrackRef &t, const auto &n, auto &l, auto &r) {
+    source.peaks = [this](bool, const TrackRef &t, const auto &n, auto &l, auto &r) {
         if (t.master)
             studio_.engine().masterNodePeaks(n, l, r);
         else if (!t.midi)

@@ -7,7 +7,7 @@ order: 34
 kind: guide
 previous: workspace
 next:
-sourceRevision: 4cfb2d2834216b1d
+sourceRevision: 6d369b72d8b4ae6a
 ---
 
 ## Vue d’ensemble {#overview}
@@ -56,6 +56,6 @@ Cinéma réutilise les touches de fonction pour ses outils inférieurs ; suivre 
 ## Souris et graphe {#mouse}
 La bande temporelle glissée de côté déplace, bas/haut zoome ; double-clic cadre. Ctrl+molette zoome Arrangement/Cinéma autour du pointeur ; Maj+molette parcourt le temps. Fonderie : molette zoome l'onde et Ctrl+molette sa hauteur. Piano roll : Alt+molette règle les rangées.
 
-Graphe : Tab/double-clic cherche, F cadre, A range ; Alt+clic coupe un câble. Ctrl+G groupe. Les contrôles natifs se glissent verticalement, Ctrl affine et Maj accélère ; molette ajuste, double-clic réinitialise. Les valeurs compatibles acceptent la saisie. Échap sort de la modulation/apprentissage armé.
+Graphe : Tab/double-clic cherche, F cadre (encore F : tout le graphe), A range ; Alt+clic coupe un câble, Maj+Suppr enlève une carte en gardant le lien, C commente, B éteint, S écoute seule, F2 renomme, Maj+W/S/A/D aligne et Q redresse. Ctrl+G groupe. Tous les gestes : [graphes](doc:graphs#editing). Les contrôles natifs se glissent verticalement, Ctrl affine et Maj accélère ; molette ajuste, double-clic réinitialise. Les valeurs compatibles acceptent la saisie. Échap sort de la modulation/apprentissage armé.
 
 Voir [espace de travail](doc:workspace), [graphes](doc:graphs) et [contrôleurs](doc:controllers).

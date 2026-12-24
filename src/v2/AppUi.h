@@ -324,6 +324,7 @@ public:
     }
     Vst3Build* vst3Build() override { return vst3Build_.get(); }
     cydaw::base::Text injectInput(const cydaw::base::Value& events) override;
+    cydaw::base::Value frameTimes() override;
     // The scripted mouse, between the system's input and the frame.
     void applyScriptedInput();
     // A scripted key pressed, let go on the next event.

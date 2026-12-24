@@ -3,6 +3,7 @@
 #include <cydaw/base/Text.h>
 #pragma once
 
+#include "NodeTree.h"
 #include "Studio.h"
 #include "UiState.h"
 
@@ -100,6 +101,10 @@ private:
     std::vector<char> search_ = std::vector<char>(96, 0);
     std::vector<char> nodeSearch_ = std::vector<char>(96, 0);
     std::vector<app::GraphDocument::EditorNodeType> nodeTypes_;
+    // The palette's tree of those the search keeps, until either changes.
+    node_tree::Branch nodeTree_;
+    std::optional<cydaw::base::Text> nodeTreeQuery_;
+    bool nodeTreeEmpty_ {};
     const void* nodeTypesSlot_ {};
     int nodeTypesLanguage_ { -1 };
     bool showLibrary_ { true };

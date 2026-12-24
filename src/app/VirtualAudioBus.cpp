@@ -618,6 +618,14 @@ bool VirtualBusRouter::readTap(const std::uint64_t busId, const std::uint64_t no
     return found != graphs_.end() && found->second != nullptr && found->second->readTap(nodeId, input, frame);
 }
 
+void VirtualBusRouter::takeNodePeaks(const std::uint64_t busId, const std::uint64_t* nodes, const std::size_t count, float* left,
+                                     float* right) const
+{
+    const cydaw::base::ScopedLock lock(busesLock_);
+    if (const auto found = graphs_.find(busId); found != graphs_.end() && found->second != nullptr)
+        found->second->takeNodePeaks(nodes, count, left, right);
+}
+
 void VirtualBusRouter::audioDeviceAboutToStart(cydaw::audio::Device* device)
 {
     if (device == nullptr)

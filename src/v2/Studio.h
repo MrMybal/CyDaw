@@ -955,6 +955,21 @@ public:
     cydaw::base::Result setReplacerInstrument(const TrackRef& owner, std::uint64_t head, const cydaw::base::Text& instrumentKey);
     // The chain shown for a pad (a rack's, a replacer's): its name.
     [[nodiscard]] cydaw::base::Text padName(const TrackRef& track) const;
+    // Listening at one point of a graph: its output gives out that card's
+    // sound alone, until told otherwise. The graph itself does not change: it
+    // is not saved with the project, nor rendered.
+    struct Listening {
+        const GraphSlot* slot {};
+        std::uint64_t node {};
+        std::uint64_t port {}; // the socket; 0, the card's first way out
+    };
+    [[nodiscard]] const Listening& listening() const noexcept { return listening_; }
+    // False when that card gives out no sound of its own there (it plays
+    // inside the instrument's voices, or nowhere).
+    bool listenAt(GraphSlot& slot, std::uint64_t node, std::uint64_t port = 0);
+    void stopListening();
+    // Cards copied from a graph, to paste in any other; not the system's.
+    [[nodiscard]] cydaw::base::Value& graphClipboard() noexcept { return graphClipboard_; }
     // Each replacer's instrument into a graph being published.
     void attachReplacerInstruments(const TrackRef& track, engine::NativeDspGraph& native);
 
@@ -1521,10 +1536,16 @@ private:
     void applySoundMatching(const Companion::Status& finished);
     bool simulatorActive_ {};
     const GraphSlot* simulatedSlot_ {};
+    Listening listening_;
+    cydaw::base::Value graphClipboard_;
+    // The graph being published, its output fed by the point listened to.
+    bool applyListening(const GraphSlot& slot, engine::NativeDspGraph& native) const;
+    [[nodiscard]] static std::uint64_t listenedNode(const GraphSlot& slot, const engine::NativeDspGraph& native, std::uint64_t card);
+    void republish(const GraphSlot& slot);
     // Each track's extra input nodes as the routing last took them: a
     // graph changing them routes again.
     std::map<std::uint64_t, std::vector<std::uint64_t>> publishedInputs_;
-    std::uint64_t simulatedRevision_ {};
+    std::uint64_t simulatedSerial_ {};
     bool simulatedInstrument_ {};
     float simulatorLevel_ { -120.0f };
     double simulatorLevelTime_ {};

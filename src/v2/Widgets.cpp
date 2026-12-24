@@ -408,6 +408,8 @@ void setSpotRecording(const bool on)
         spotRecording().spots.clear();
 }
 
+bool spotRecordingOn() { return spotRecording().on; }
+
 void recordSpot(const std::string& key)
 {
     auto& recording = spotRecording();

@@ -130,8 +130,12 @@ void ImGuiHost::frame() {
     const cydaw::base::ScopedValueSetter<bool> rendering(n.rendering,true);
     glfwMakeContextCurrent(n.window);ImGui::SetCurrentContext(n.imgui);theme::useDpi(n.dpi);
     ImGui_ImplOpenGL3_NewFrame();ImGui_ImplGlfw_NewFrame();
-    if(beforeNewFrame)beforeNewFrame();ImGui::NewFrame();cyui::setLocale(ui::language().toRawUTF8());
-    if(onFrame)onFrame();cyui::renderNotifications();ImGui::Render();
+    if(beforeNewFrame)beforeNewFrame();
+    {
+        const FrameCost::Scope measured(cost_);
+        ImGui::NewFrame();cyui::setLocale(ui::language().toRawUTF8());
+        if(onFrame)onFrame();cyui::renderNotifications();ImGui::Render();
+    }
     int width=0,height=0;glfwGetFramebufferSize(n.window,&width,&height);
     glViewport(0,0,width,height);const auto bg=theme::vec(theme::palette().bg0);
     glClearColor(bg.x,bg.y,bg.z,1);glClear(GL_COLOR_BUFFER_BIT);ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());

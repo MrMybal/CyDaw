@@ -112,6 +112,8 @@ public:
     [[nodiscard]] int latencySamples(std::uint64_t busId) const;
     [[nodiscard]] bool readTap(std::uint64_t busId, std::uint64_t nodeId, bool input,
                                cydaw::engine::AudioAnalysisFrame& frame) const;
+    // The loudest each node gave out since it was last asked.
+    void takeNodePeaks(std::uint64_t busId, const std::uint64_t* nodes, std::size_t count, float* left, float* right) const;
 
     [[nodiscard]] std::vector<VirtualAudioBus> buses() const;
     [[nodiscard]] std::optional<VirtualAudioBus> bus(

@@ -39,6 +39,18 @@ void GraphSlot::restore(const cydaw::base::Value& stateWithLibrary)
     const cydaw::base::ScopedValueSetter<bool> guard(restoring_, true);
     graph_->restore(stateWithLibrary);
     ++revision_;
+    // Another graph: played as well as it can be, whatever it lacks.
+    heard_ = held_ = false;
+    problem_ = {};
+}
+
+bool GraphSlot::plays(const Problem& found)
+{
+    problem_ = found;
+    held_ = found.kind == Problem::Kind::broken && heard_;
+    if (found.kind != Problem::Kind::broken)
+        heard_ = true;
+    return !held_;
 }
 
 cydaw::base::Value GraphSlot::serialise() const

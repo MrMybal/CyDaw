@@ -20,8 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <unordered_map>
-#include <unordered_set>
+#include <utility>
 
 namespace cydaw::v2 {
 
@@ -52,72 +51,6 @@ cydaw::base::Text fold(const cydaw::base::Text& text)
     return out;
 }
 
-// Each card's layout by its id, and a cable's two ends found through it:
-// going through every card for every cable, every frame, froze the editor
-// on graphs of thousands of cables.
-template <typename Layouts>
-auto indexCards(const Layouts& layouts)
-{
-    std::unordered_map<std::uint64_t, const typename Layouts::value_type*> index;
-    index.reserve(layouts.size());
-    for (const auto& layout : layouts)
-        index.emplace(layout.node->id, &layout);
-    return index;
-}
-
-template <typename Index, typename Connection>
-bool wireEnds(const Index& cards, const Connection& connection, ImVec2& a, ImVec2& b)
-{
-    const auto from = cards.find(connection.source);
-    const auto to = cards.find(connection.destination);
-    if (from == cards.end() || to == cards.end())
-        return false;
-    auto found = 0;
-    for (const auto& [port, centre] : from->second->outputs)
-        if (port->id == connection.sourcePort) {
-            a = centre;
-            ++found;
-            break;
-        }
-    for (const auto& [port, centre] : to->second->inputs)
-        if (port->id == connection.destinationPort) {
-            b = centre;
-            ++found;
-            break;
-        }
-    return found == 2;
-}
-
-// The sockets a cable reaches, each asked for at once (the same scan of
-// every cable, for every socket, every frame).
-struct Socket {
-    std::uint64_t node {};
-    std::uint64_t port {};
-    bool input {};
-    bool operator==(const Socket&) const = default;
-};
-
-struct SocketHash {
-    std::size_t operator()(const Socket& socket) const noexcept
-    {
-        return std::hash<std::uint64_t> {}(socket.node * 0x9E3779B97F4A7C15ull + socket.port * 2u + (socket.input ? 1u : 0u));
-    }
-};
-
-using CabledSockets = std::unordered_set<Socket, SocketHash>;
-
-template <typename Connections>
-CabledSockets cabledSockets(const Connections& connections)
-{
-    CabledSockets cabled;
-    cabled.reserve(connections.size() * 2);
-    for (const auto& connection : connections) {
-        cabled.insert({ connection.destination, connection.destinationPort, true });
-        cabled.insert({ connection.source, connection.sourcePort, false });
-    }
-    return cabled;
-}
-
 ImU32 toImColour(const cydaw::base::Colour colour)
 {
     return IM_COL32(colour.getRed(), colour.getGreen(), colour.getBlue(), colour.getAlpha());
@@ -131,50 +64,6 @@ std::string valueFormat(const double minimum, const double maximum)
     if (range >= 20.0)
         return "%.1f";
     return "%.2f";
-}
-
-// A module's sockets are named after their ids ("input-37001"): the kind of
-// signal says more. A value input takes the name of the knob it drives.
-cydaw::base::Text portLabel(const app::GraphDocument::EditorPort& port, const app::GraphDocument::EditorNode* node = nullptr)
-{
-    const auto name = port.name.trim();
-    const auto lower = name.toLowerCase();
-    if ((port.kind == 0 && (lower == "audio-in" || lower == "audio-out" || lower == "audio")) || lower == "input" || lower == "output"
-        || lower == "mapped" || lower == "result" || lower == "out")
-        return port.input ? ui::Ls("Entrée", "In") : ui::Ls("Sortie", "Out");
-    if (port.kind == 2 && port.input && node != nullptr) {
-        for (const auto& parameter : node->parameters)
-            if (parameter.binding.endsWith("." + port.key))
-                return parameter.label;
-        if (port.key == "gain")
-            for (const auto& parameter : node->parameters)
-                if (parameter.binding.endsWith("gain.db"))
-                    return parameter.label;
-        if (port.key == "drive")
-            for (const auto& parameter : node->parameters)
-                if (parameter.binding.endsWith("drive.db"))
-                    return parameter.label;
-    }
-    static const char* known[][3] = {
-        { "gate", "Gate", "Gate" },           { "pitch", "Hauteur", "Pitch" },        { "velocity", "Vélocité", "Velocity" },
-        { "envelope", "Enveloppe", "Envelope" }, { "reset", "Remise à zéro", "Reset" }, { "value", "Valeur", "Value" },
-        { "sidechain", "Sidechain", "Sidechain" }, { "sidechain-in", "Sidechain", "Sidechain" },
-        { "reduction", "Réduction", "Reduction" }, { "midi", "MIDI", "MIDI" },
-        { "trigger", "Déclencheur", "Trigger" },  { "sum", "Somme", "Sum" },             { "level", "Niveau", "Level" },
-    };
-    for (const auto& entry : known)
-        if (name == entry[0])
-            return cydaw::base::Text::fromUTF8(ui::french() ? entry[1] : entry[2]);
-    const auto generated = (name.startsWith("input-") || name.startsWith("output-"))
-                           && name.fromFirstOccurrenceOf("-", false, false).containsOnly("0123456789");
-    if (!generated && name.isNotEmpty())
-        return name;
-    switch (port.kind) {
-        case 0: return port.channels == 2 ? "Audio" : "Audio " + cydaw::base::Text(port.channels);
-        case 1: return "MIDI";
-        case 2: return ui::Ls("Contrôle", "Control");
-        default: return "Transport";
-    }
 }
 
 bool isLogUnit(const cydaw::base::Text& unit, const double minimum)
@@ -234,13 +123,21 @@ cydaw::base::Point<float> GraphEditor::worldToFraction(const ImVec2 world)
 
 // ---- Frame -----------------------------------------------------------------------------
 
+FrameCost& GraphEditor::cost() noexcept
+{
+    static FrameCost cost;
+    return cost;
+}
+
 void GraphEditor::draw()
 {
+    const FrameCost::Scope measured(cost());
     nodeMenuId_ = ImGui::GetID("##nodeMenu");
     searchMenuId_ = ImGui::GetID("##nodeSearch");
     deviceMenuId_ = ImGui::GetID("##newDevice");
     ioMenuId_ = ImGui::GetID("##ioMenu");
     cableMenuId_ = ImGui::GetID("##cableMenu");
+    commentMenuId_ = ImGui::GetID("##commentMenu");
     std::optional<TrackRef> track;
     GraphSlot* slot = nullptr;
     if (inWorkshop()) {
@@ -267,9 +164,18 @@ void GraphEditor::draw()
     if (currentGraph_ != slot) {
         currentGraph_ = slot;
         selection_.clear();
+        pickedComments_.clear();
         selectedWire_.reset();
         wire_.reset();
         renaming_.reset();
+        renamingComment_.reset();
+        heldComment_.reset();
+        heldPoint_.reset();
+        movingNodes_ = boxSelecting_ = false;
+        addedRects_.clear();
+        // What was listened to in the graph shown before is not any more.
+        if (studio_.listening().slot != nullptr && studio_.listening().slot != slot)
+            studio_.stopListening();
         // A device opened gets a view of its own, framed afresh (its slot
         // may reuse the address of one closed before).
         if (slot->owner() == GraphSlot::Owner::module || slot->owner() == GraphSlot::Owner::workshop)
@@ -299,6 +205,7 @@ void GraphEditor::draw()
     newDeviceMenu(*slot, track);
     ioMenu(*slot);
     cableMenu(*slot);
+    commentMenu(*slot);
     if (ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows))
         handleKeys(*slot);
     // Back out of devices, once the frame no longer draws their graphs.
@@ -343,10 +250,11 @@ void GraphEditor::addNode(const cydaw::base::Text& typeKey)
     const auto free = [this, &size](const ImVec2 at) {
         if (at.x < canvasMin_.x || at.y < canvasMin_.y || at.x + size.x > canvasMax_.x || at.y + size.y > canvasMax_.y)
             return false;
-        for (const auto& [min, max] : cardRects_)
-            if (at.x < max.x + 12.0f && at.x + size.x > min.x - 12.0f && at.y < max.y + 12.0f && at.y + size.y > min.y - 12.0f)
-                return false;
-        return true;
+        const auto over = [&](const ImVec2 min, const ImVec2 max) {
+            return at.x < max.x + 12.0f && at.x + size.x > min.x - 12.0f && at.y < max.y + 12.0f && at.y + size.y > min.y - 12.0f;
+        };
+        return std::ranges::none_of(scene_.cards(), [&over](const Card& card) { return over(card.min, card.max); })
+               && std::ranges::none_of(addedRects_, [&over](const auto& rect) { return over(rect.first, rect.second); });
     };
     auto at = middle;
     auto found = free(at);
@@ -367,7 +275,7 @@ void GraphEditor::addNode(const cydaw::base::Text& typeKey)
     }
     if (const auto id = slot->graph().editorAddNode(typeKey, worldToFraction(screenToWorld(at))); id != 0) {
         selection_ = { id };
-        cardRects_.push_back({ at, ImVec2(at.x + size.x, at.y + size.y) });
+        addedRects_.push_back({ at, ImVec2(at.x + size.x, at.y + size.y) });
     }
 }
 
@@ -398,81 +306,6 @@ void GraphEditor::addBoundary(GraphSlot& slot, const cydaw::base::Text& typeKey,
         lastError_ = ui::Ls("Cette entrée ou sortie n'a pas pu être ajoutée", "This input or output could not be added");
         lastErrorTime_ = ImGui::GetTime();
     }
-}
-
-std::optional<GraphEditor::EditorConnection> GraphEditor::wireAt(const std::vector<EditorConnection>& connections,
-                                                                 const std::vector<NodeLayout>& layouts,
-                                                                 const ImVec2 mouse) const
-{
-    const auto s = scale();
-    const auto cards = indexCards(layouts);
-    for (const auto& connection : connections) {
-        ImVec2 a {};
-        ImVec2 b {};
-        if (!wireEnds(cards, connection, a, b))
-            continue;
-        const auto dx = std::max(50.0f * s, std::abs(b.x - a.x) * 0.5f);
-        const auto closest = ImBezierCubicClosestPointCasteljau(a, ImVec2(a.x + dx, a.y), ImVec2(b.x - dx, b.y), b, mouse,
-                                                                 ImGui::GetStyle().CurveTessellationMaxError);
-        if (ImLengthSqr(ImVec2(closest.x - mouse.x, closest.y - mouse.y)) < dp(7.0f) * dp(7.0f))
-            return connection;
-    }
-    return std::nullopt;
-}
-
-void GraphEditor::cableMenu(GraphSlot& slot)
-{
-    if (!ImGui::BeginPopup("##cableMenu"))
-        return;
-    auto& graph = slot.graph();
-    // The cable as it is now: the menu outlives a change made from it.
-    std::optional<EditorConnection> wire;
-    if (cableMenuWire_)
-        for (const auto& connection : graph.editorConnections())
-            if (connection.source == cableMenuWire_->source && connection.destination == cableMenuWire_->destination
-                && connection.sourcePort == cableMenuWire_->sourcePort
-                && connection.destinationPort == cableMenuWire_->destinationPort)
-                wire = connection;
-    if (!wire) {
-        cableMenuWire_.reset();
-        ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
-        return;
-    }
-    const auto setMode = [&graph, &wire](const int mode, const float amount) {
-        (void) graph.editorSetConnectionMode(wire->source, wire->sourcePort, wire->destination, wire->destinationPort, mode,
-                                             amount);
-    };
-    if (wire->drivesParameter) {
-        ImGui::TextDisabled("%s", L("Ce câble pilote un bouton", "This cable drives a knob"));
-        ImGui::Separator();
-        if (ImGui::MenuItem(L("Régler la valeur", "Set the value"), nullptr, wire->mode == 0))
-            setMode(0, wire->amount);
-        ui::tooltip(L("Le bouton prend la valeur du câble.", "The knob takes the cable's value."));
-        if (ImGui::MenuItem(L("Moduler autour de la valeur", "Modulate around the value"), nullptr, wire->mode == 1))
-            setMode(1, wire->amount);
-        ui::tooltip(L("Le bouton garde sa valeur ; le câble le fait bouger autour, comme un LFO.",
-                      "The knob keeps its value; the cable moves it around it, like an LFO."));
-        if (wire->mode == 1) {
-            ImGui::TextUnformatted(L("Profondeur", "Depth"));
-            ImGui::SetNextItemWidth(dp(190.0f));
-            auto percent = cableAmount_ * 100.0f;
-            if (ImGui::SliderFloat("##depth", &percent, -100.0f, 100.0f, "%.0f %%"))
-                cableAmount_ = percent / 100.0f;
-            // One step of history per gesture, taken when it ends.
-            if (ImGui::IsItemDeactivatedAfterEdit())
-                setMode(1, cableAmount_);
-            ui::tooltip(L("La part de la course du bouton parcourue de chaque côté de sa valeur. Négative : inversée.",
-                          "How much of the knob's travel the cable covers on each side of its value. Negative: inverted."));
-        }
-        ImGui::Separator();
-    }
-    if (ImGui::MenuItem(L("Supprimer le câble", "Delete the cable"))) {
-        (void) graph.editorDisconnect(wire->source, wire->sourcePort, wire->destination, wire->destinationPort);
-        selectedWire_.reset();
-        cableMenuWire_.reset();
-    }
-    ImGui::EndPopup();
 }
 
 void GraphEditor::ioMenu(GraphSlot& slot)
@@ -651,12 +484,11 @@ void GraphEditor::drawToolbar(GraphSlot& slot, const std::optional<TrackRef>& tr
             ImGui::OpenPopup(ioMenuId_);
     }
     ImGui::SameLine(0.0f, dp(2.0f));
-    if (ui::iconButton(icon::grid, L("Ranger selon le signal (A)", "Arrange by signal flow (A)"))) {
-        graph_layout::arrange(graph);
-        view_->framed = false;
-    }
+    if (ui::iconButton(icon::grid, L("Ranger selon le signal (A)", "Arrange by signal flow (A)")))
+        arrangeCards(slot);
     ImGui::SameLine(0.0f, dp(2.0f));
     if (ui::iconButton(icon::fullScreen, L("Tout voir (F)", "Frame all (F)"))) {
+        view_->whole = false;
         view_->framed = false;
         view_->touched = false;
     }
@@ -684,6 +516,10 @@ void GraphEditor::drawToolbar(GraphSlot& slot, const std::optional<TrackRef>& tr
     ImGui::SameLine(0.0f, dp(2.0f));
     if (ui::iconButton(icon::view, L("Mini-carte", "Minimap"), showMinimap_))
         showMinimap_ = !showMinimap_;
+    ImGui::SameLine(0.0f, dp(2.0f));
+    if (ui::iconButton(icon::keyboard, L("Gestes et raccourcis du graphe", "The graph's gestures and shortcuts")))
+        ImGui::OpenPopup("##gestures");
+    gestureList();
     ImGui::SameLine();
     ImGui::TextDisabled("%d %%", static_cast<int>(std::round(view_->zoom * 100.0f)));
 
@@ -697,10 +533,12 @@ void GraphEditor::drawToolbar(GraphSlot& slot, const std::optional<TrackRef>& tr
     }
 
     // Compilation state, on the right.
-    const auto error = slot.lastCompileError();
-    const auto message = error.isNotEmpty() ? error
-                         : lastError_.isNotEmpty() && ImGui::GetTime() - lastErrorTime_ < 5.0 ? lastError_
-                                                                                               : cydaw::base::Text();
+    const auto silent = slot.problem().kind == GraphSlot::Problem::Kind::silent;
+    const auto error = silent ? slot.problem().message
+                       : slot.held() ? ui::Ls("Le son d'avant continue. ", "The sound from before goes on. ") + slot.problem().message
+                                     : slot.lastCompileError();
+    const auto refused = lastError_.isNotEmpty() && ImGui::GetTime() - lastErrorTime_ < 5.0;
+    const auto message = refused ? lastError_ : error;
     const auto text = message.isNotEmpty() ? message
                       : showingModulation_ ? ui::Ls("Modulation : sa sortie bouge les paramètres choisis",
                                                      "Modulation: its output moves the parameters picked")
@@ -708,62 +546,81 @@ void GraphEditor::drawToolbar(GraphSlot& slot, const std::optional<TrackRef>& tr
     const auto width = std::min(dp(360.0f), ImGui::CalcTextSize(text.toRawUTF8()).x + dp(24.0f));
     ImGui::SameLine(std::max(ImGui::GetCursorPosX() + dp(8.0f), ImGui::GetWindowWidth() - width - ImGui::GetStyle().WindowPadding.x));
     const auto origin = ImGui::GetCursorScreenPos();
-    const auto colour = message.isNotEmpty() ? p.record : p.play;
+    const auto warning = silent && !refused ? p.warn : p.record;
+    const auto colour = message.isNotEmpty() ? warning : p.play;
     auto* list = ImGui::GetWindowDrawList();
     list->AddCircleFilled(ImVec2(origin.x + dp(6.0f), origin.y + height * 0.5f), dp(3.5f), colour);
     ui::clippedText(list, ImVec2(origin.x + dp(14.0f), origin.y + (height - ImGui::GetFontSize()) * 0.5f), width - dp(16.0f),
-                    message.isNotEmpty() ? p.record : p.textDim, text.toRawUTF8());
+                    message.isNotEmpty() ? warning : p.textDim, text.toRawUTF8());
     ImGui::Dummy(ImVec2(width, height));
     if (ImGui::IsItemHovered() && message.isNotEmpty())
         ImGui::SetTooltip("%s", message.toRawUTF8());
 }
 
-void GraphEditor::layoutNodes(const std::vector<EditorNode>& nodes, const std::vector<EditorConnection>& connections,
-                              std::vector<NodeLayout>& out) const
+void GraphEditor::readScene(const GraphSlot& slot)
 {
+    // Value inputs nothing feeds stay out of the way, except while a control
+    // cable looks for somewhere to land.
+    scene_.read(slot, (wire_ && wire_->kind == 2 && wire_->fromOutput) || (searchWire_ && searchWire_->kind == 2));
+}
+
+void GraphEditor::moveView(const bool canvasActive)
+{
+    auto& io = ImGui::GetIO();
     const auto s = scale();
-    out.clear();
-    out.reserve(nodes.size());
-    // Value inputs nothing feeds stay out of the way, except on the card in
-    // hand and while a control cable looks for somewhere to land.
-    const auto drawingControl = (wire_ && wire_->kind == 2 && wire_->fromOutput) || (searchWire_ && searchWire_->kind == 2);
-    const auto cabled = cabledSockets(connections);
-    for (const auto& node : nodes) {
-        NodeLayout layout;
-        layout.node = &node;
-        const auto world = fractionToWorld(node.position);
-        layout.min = worldToScreen(world);
-        layout.headerHeight = kHeader * s;
-        const auto showAll = drawingControl;
-        std::vector<const EditorPort*> shown;
-        for (const auto& port : node.ports) {
-            auto visible = port.exposure == 1 || (port.exposure < 0 && (!(port.input && port.kind == 2) || showAll));
-            if (!visible)
-                visible = cabled.contains({ node.id, port.id, true }) || cabled.contains({ node.id, port.id, false });
-            if (visible)
-                shown.push_back(&port);
+    const auto mouse = io.MousePos;
+    // The wheel zooms anywhere on the canvas, around the pointer, except over
+    // a knob, where it turns the knob.
+    const auto wheelOverKnob = knobHovered_;
+    knobHovered_ = false;
+    if (ImGui::IsWindowHovered() && !wheelOverKnob && io.MouseWheel != 0.0f) {
+        const auto from = view_->zoomTarget > 0.0f ? view_->zoomTarget : view_->zoom;
+        view_->zoomTarget = std::clamp(from * std::pow(1.12f, std::clamp(io.MouseWheel, -4.0f, 4.0f)), 0.1f, 2.5f);
+        view_->zoomAnchor = mouse;
+        view_->zoomWorld = screenToWorld(mouse);
+        view_->touched = true;
+    }
+    if (view_->zoomTarget > 0.0f) {
+        const auto reached = std::abs(view_->zoomTarget - view_->zoom) < view_->zoomTarget * 0.004f;
+        view_->zoom = reached ? view_->zoomTarget
+                              : view_->zoom + (view_->zoomTarget - view_->zoom) * (1.0f - std::exp(-std::min(io.DeltaTime, 0.1f) * 30.0f));
+        const auto now = screenToWorld(view_->zoomAnchor);
+        view_->scroll.x += view_->zoomWorld.x - now.x;
+        view_->scroll.y += view_->zoomWorld.y - now.y;
+        if (reached)
+            view_->zoomTarget = 0.0f;
+        host_.wake(3);
+    }
+    // The hand: a left drag begun on the empty canvas, a right drag (a
+    // right click that does not move still opens the search), the middle
+    // button, or Space held.
+    if (grabbing_ && !ImGui::IsMouseDown(ImGuiMouseButton_Left))
+        grabbing_ = false;
+    const auto spacePan = ImGui::IsKeyDown(ImGuiKey_Space) && canvasActive && ImGui::IsMouseDown(ImGuiMouseButton_Left);
+    const auto rightPan = canvasActive && ImGui::IsMouseDragging(ImGuiMouseButton_Right, 4.0f);
+    const auto grabPan = grabbing_ && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 2.0f);
+    panning_ = (canvasActive && ImGui::IsMouseDown(ImGuiMouseButton_Middle)) || spacePan || rightPan || grabPan;
+    if (panning_) {
+        view_->zoomTarget = 0.0f;
+        view_->scroll.x -= io.MouseDelta.x / s;
+        view_->scroll.y -= io.MouseDelta.y / s;
+        view_->touched = true;
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+    }
+    // Something held against an edge of the canvas takes the view along.
+    if ((wire_ || movingNodes_ || boxSelecting_ || heldComment_ || heldPoint_) && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 12.0f)) {
+        const auto reach = dp(18.0f);
+        const auto push = [reach](const float at, const float low, const float high) {
+            return at < low + reach ? std::max(-1.0f, (at - low - reach) / reach) : at > high - reach ? std::min(1.0f, (at - high + reach) / reach) : 0.0f;
+        };
+        const ImVec2 by(push(mouse.x, canvasMin_.x, canvasMax_.x), push(mouse.y, canvasMin_.y, canvasMax_.y));
+        if (by.x != 0.0f || by.y != 0.0f) {
+            const auto speed = dp(700.0f) * std::min(io.DeltaTime, 0.05f) / s;
+            view_->scroll.x += by.x * speed;
+            view_->scroll.y += by.y * speed;
+            view_->touched = true;
+            host_.wake(2);
         }
-        auto inputIndex = 0;
-        auto outputIndex = 0;
-        auto rows = 0;
-        for (const auto* port : shown)
-            rows = std::max(rows, port->input ? ++inputIndex : ++outputIndex);
-        layout.max = ImVec2(layout.min.x + graph_layout::width(node) * s, layout.min.y + graph_layout::height(node, rows) * s);
-        layout.bodyTop = layout.min.y + (kHeader + (rows > 0 ? rows * kPortRow + 8.0f : 0.0f)) * s;
-        inputIndex = 0;
-        outputIndex = 0;
-        for (const auto* shownPort : shown) {
-            const auto& port = *shownPort;
-            const auto row = static_cast<float>(port.input ? inputIndex++ : outputIndex++);
-            auto y = layout.min.y + (kHeader + 4.0f + (row + 0.5f) * kPortRow) * s;
-            if (node.collapsed)
-                y = layout.min.y + layout.headerHeight * 0.5f + row * 3.0f * s;
-            if (port.input)
-                layout.inputs.push_back({ &port, ImVec2(layout.min.x, y) });
-            else
-                layout.outputs.push_back({ &port, ImVec2(layout.max.x, y) });
-        }
-        out.push_back(std::move(layout));
     }
 }
 
@@ -771,8 +628,6 @@ void GraphEditor::drawCanvas(GraphSlot& slot, const std::optional<TrackRef>& tra
 {
     const auto& p = theme::palette();
     auto& graph = slot.graph();
-    auto& io = ImGui::GetIO();
-    cydaw::base::ignoreUnused(track);
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGui::PushStyleColor(ImGuiCol_ChildBg, p.bg0);
@@ -788,445 +643,206 @@ void GraphEditor::drawCanvas(GraphSlot& slot, const std::optional<TrackRef>& tra
     canvasMin_ = ImGui::GetCursorScreenPos();
     const auto size = ImGui::GetContentRegionAvail();
     canvasMax_ = ImVec2(canvasMin_.x + size.x, canvasMin_.y + size.y);
+    const auto sized = size.x > 50.0f && size.y > 50.0f;
     auto* list = ImGui::GetWindowDrawList();
 
-    auto nodes = graph.editorNodes();
-    if (!view_->tidied && size.x > 50.0f && size.y > 50.0f) {
+    readScene(slot);
+    if (!view_->tidied && sized) {
         view_->tidied = true;
-        const auto fit = frameAll(nodes, false);
+        const auto fit = frameAll(false);
         // Cards drawn over one another (a layout made for smaller cards).
+        const auto& cards = scene_.cards();
         auto overlapping = false;
-        for (std::size_t i = 0; i < nodes.size() && !overlapping; ++i)
-            for (std::size_t j = i + 1; j < nodes.size() && !overlapping; ++j) {
-                const auto a = fractionToWorld(nodes[i].position);
-                const auto b = fractionToWorld(nodes[j].position);
-                const auto overlapX = std::min(a.x + graph_layout::width(nodes[i]), b.x + graph_layout::width(nodes[j])) - std::max(a.x, b.x);
-                const auto overlapY = std::min(a.y + graph_layout::height(nodes[i]), b.y + graph_layout::height(nodes[j])) - std::max(a.y, b.y);
+        for (std::size_t i = 0; i < cards.size() && !overlapping; ++i)
+            for (std::size_t j = i + 1; j < cards.size() && !overlapping; ++j) {
+                const auto a = fractionToWorld(cards[i].node->position);
+                const auto b = fractionToWorld(cards[j].node->position);
+                const auto overlapX = std::min(a.x + cards[i].size.x, b.x + cards[j].size.x) - std::max(a.x, b.x);
+                const auto overlapY = std::min(a.y + cards[i].size.y, b.y + cards[j].size.y) - std::max(a.y, b.y);
                 overlapping = overlapX > 12.0f && overlapY > 12.0f;
             }
         // CyDAW 1 stored positions against a canvas of any width: spread
         // that far, the cards would be unreadable. Ctrl+Z restores them.
-        if ((fit < 0.55f || overlapping) && nodes.size() > 1) {
+        if ((fit < 0.55f || overlapping) && cards.size() > 1 && scene_.comments().empty()) {
             graph_layout::arrange(graph);
-            nodes = graph.editorNodes();
+            readScene(slot);
             view_->framed = false;
         }
     }
-    const auto connections = graph.editorConnections();
     const auto sizeChanged = std::abs(size.x - view_->framedSize.x) > 2.0f || std::abs(size.y - view_->framedSize.y) > 2.0f;
-    if ((!view_->framed || (!view_->touched && sizeChanged)) && size.x > 50.0f && size.y > 50.0f) {
-        frameAll(nodes, false);
+    if ((!view_->framed || (!view_->touched && sizeChanged)) && sized) {
+        frameAll(false, view_->whole);
         view_->framed = true;
         view_->framedSize = size;
     }
 
-    // Background: grid, then the canvas's own input under everything.
-    const auto s = scale();
-    {
-        const cyui::CanvasView view {{view_->scroll.x, view_->scroll.y}, s};
-        cyui::drawCanvasGrid({canvasMin_, canvasMax_}, view, kGridStep);
-    }
-    ImGui::SetCursorScreenPos(canvasMin_);
+    // Under everything, the canvas's own input; then the view it moves.
     ImGui::SetNextItemAllowOverlap();
     ImGui::InvisibleButton("##canvas", ImVec2(std::max(1.0f, size.x), std::max(1.0f, size.y)),
                            ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
     const auto canvasHovered = ImGui::IsItemHovered();
     const auto canvasActive = ImGui::IsItemActive();
-    const auto mouse = io.MousePos;
-    // A node type dragged from the workshop's palette lands where it drops.
+    // A node type dragged from the palette lands where it drops, on the cable
+    // under it when it goes on one.
+    std::optional<cydaw::base::Text> dragged;
+    auto dropped = false;
     if (ImGui::BeginDragDropTarget()) {
-        if (const auto* payload = ImGui::AcceptDragDropPayload(nodeTypePayload); payload != nullptr && payload->DataSize > 0) {
-            const auto key = cydaw::base::Text::fromUTF8(static_cast<const char*>(payload->Data), payload->DataSize - 1);
-            if (const auto id = slot.graph().editorAddNode(key, worldToFraction(screenToWorld(mouse))); id != 0)
-                selection_ = { id };
+        if (const auto* payload = ImGui::AcceptDragDropPayload(nodeTypePayload, ImGuiDragDropFlags_AcceptBeforeDelivery);
+            payload != nullptr && payload->DataSize > 0) {
+            dragged = cydaw::base::Text::fromUTF8(static_cast<const char*>(payload->Data), payload->DataSize - 1);
+            dropped = payload->IsDelivery();
         }
         ImGui::EndDragDropTarget();
     }
+    moveView(canvasActive);
+    const auto s = scale();
+    cyui::drawCanvasGrid({ canvasMin_, canvasMax_ }, cyui::CanvasView { { view_->scroll.x, view_->scroll.y }, s }, kGridStep);
+    scene_.place({ canvasMin_, canvasMax_, view_->scroll, s });
 
-    // Zoom around the pointer; pan with the middle button or Space.
-    // The wheel zooms anywhere on the canvas, except over a knob, where it
-    // turns the knob.
-    const auto wheelOverKnob = knobHovered_;
-    knobHovered_ = false;
-    if (ImGui::IsWindowHovered() && !wheelOverKnob && io.MouseWheel != 0.0f) {
-        const auto before = screenToWorld(mouse);
-        view_->zoom = std::clamp(view_->zoom * (io.MouseWheel > 0.0f ? 1.12f : 1.0f / 1.12f), 0.25f, 2.5f);
-        view_->touched = true;
-        const auto after = screenToWorld(mouse);
-        view_->scroll.x += before.x - after.x;
-        view_->scroll.y += before.y - after.y;
-    }
-    // The hand: a left drag begun on the empty canvas, a right drag (a
-    // right click that does not move still opens the search), the middle
-    // button, or Space held.
-    if (grabbing_ && !ImGui::IsMouseDown(ImGuiMouseButton_Left))
-        grabbing_ = false;
-    const auto spacePan = ImGui::IsKeyDown(ImGuiKey_Space) && canvasActive && ImGui::IsMouseDown(ImGuiMouseButton_Left);
-    const auto rightPan = canvasActive && ImGui::IsMouseDragging(ImGuiMouseButton_Right, 4.0f);
-    const auto grabPan = grabbing_ && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 2.0f);
-    if ((canvasActive && ImGui::IsMouseDown(ImGuiMouseButton_Middle)) || spacePan || rightPan || grabPan) {
-        view_->scroll.x -= io.MouseDelta.x / s;
-        view_->scroll.y -= io.MouseDelta.y / s;
-        panning_ = true;
-        view_->touched = true;
-        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
-    } else {
-        panning_ = false;
-    }
-
-    // What plays through the cards: a track's, not the workshop's (its
-    // cards play nowhere until the device is on a track).
+    // What plays through the cards: a track's, or the workshop's device as
+    // the simulator plays it (not the devices opened inside it).
+    levels_ = true;
     if (track && !showingModulation_)
         signals_.update(*track, slot);
     else if (simulatedHere(slot))
         signals_.updateSimulation(slot);
-    std::vector<NodeLayout> layouts;
-    layoutNodes(nodes, connections, layouts);
-    const auto cards = indexCards(layouts);
-    const auto cabled = cabledSockets(connections);
-    cardRects_.clear();
-    for (const auto& layout : layouts)
-        cardRects_.push_back({ layout.min, layout.max });
+    else
+        levels_ = false;
+    modulated_ = graph.editorModulatedParameters();
 
-    // Wire hover and selection, before the nodes take the pointer.
+    const auto mouse = ImGui::GetIO().MousePos;
+    // Under an open menu the cables neither light up nor say what they do.
+    const auto menuOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+    hoveredWire_ = canvasHovered && !wire_ && !movingNodes_ && !boxSelecting_ && !panning_ && !heldComment_ && !menuOpen
+                       ? scene_.wireAt(mouse, dp(7.0f))
+                       : nullptr;
+    if (movingNodes_ && moved_ && selection_.size() == 1 && pickedComments_.empty()) {
+        findSpliceTarget();
+    } else if (dragged) {
+        spliceTarget_.reset();
+        const auto types = graph.editorNodeTypes();
+        const auto type = std::ranges::find_if(types, [&dragged](const auto& entry) { return entry.key == *dragged; });
+        if (const auto* under = scene_.wireAt(mouse, dp(16.0f)); under != nullptr && type != types.end()) {
+            const auto has = [under](const std::vector<int>& kinds) { return std::ranges::find(kinds, under->cable->kind) != kinds.end(); };
+            if (has(type->inputKinds) && has(type->outputKinds))
+                spliceTarget_ = *under->cable;
+        }
+    } else {
+        spliceTarget_.reset();
+    }
+
     drawComments(graph, list);
-    drawWires(list, connections, layouts);
+    drawWires(graph, list);
 
-    // Cards, the selected ones on top.
-    std::vector<const NodeLayout*> order;
-    for (const auto& layout : layouts)
-        if (!selection_.contains(layout.node->id))
-            order.push_back(&layout);
-    for (const auto& layout : layouts)
-        if (selection_.contains(layout.node->id))
-            order.push_back(&layout);
-    std::optional<std::pair<std::uint64_t, std::uint64_t>> hoveredPort; // node, port
-    for (const auto* layout : order) {
-        // A card being dragged is drawn wherever it goes: off the canvas,
-        // its button gone, the drag would never end (no undo step, cables
-        // left unhovered).
-        const auto dragged = movingNodes_ && selection_.contains(layout->node->id);
-        if (!dragged
-            && (layout->max.x < canvasMin_.x - 40.0f || layout->min.x > canvasMax_.x + 40.0f
-                || layout->max.y < canvasMin_.y - 40.0f || layout->min.y > canvasMax_.y + 40.0f)) {
-            continue;
+    // Cards, the selected ones on top. One being dragged is drawn wherever it
+    // goes: off the canvas, its button gone, the drag would never end.
+    // (Their order is settled first: a click on one changes the selection.)
+    // Off the canvas nothing reaches a card, but the one a cable is drawn from
+    // stays there too.
+    stack_.clear();
+    for (const auto front : { false, true })
+        for (const auto& card : scene_.cards()) {
+            const auto chosen = selection_.contains(card.node->id);
+            if (chosen == front && (card.visible || (movingNodes_ && chosen) || (wire_ && wire_->node == card.node->id)))
+                stack_.push_back(&card);
         }
-        drawNode(graph, *layout, list);
+    for (const auto* card : stack_) {
+        drawNode(graph, *card, list);
+        drawSockets(graph, *card, list);
     }
+    for (const auto* card : stack_)
+        if (const auto& heard = studio_.listening(); heard.slot == &slot && heard.node == card->node->id)
+            drawHeard(*card, list);
+    findWireTarget(graph);
+    if (wire_)
+        drawHeldWire(graph, list);
+    canvasClicks(graph, list, canvasHovered);
 
-    // A lone card dragged over a cable joins it there.
-    if (movingNodes_ && selection_.size() == 1)
-        findSpliceTarget(connections, layouts);
-    else if (!droppedNode_)
-        spliceTarget_.reset();
-    if (droppedNode_) {
-        findSpliceTarget(connections, layouts);
-        splice(graph, layouts);
-        droppedNode_.reset();
-        spliceTarget_.reset();
-    }
-
-    // Sockets: hover target for a cable being drawn, start of a new one.
-    for (const auto& layout : layouts) {
-        // Off the canvas nothing reaches its sockets (but the card in hand's,
-        // and the one a cable is drawn from, stay theirs).
-        const auto keep = (movingNodes_ && selection_.contains(layout.node->id)) || (wire_ && wire_->node == layout.node->id);
-        if (!keep
-            && (layout.max.x < canvasMin_.x - 40.0f || layout.min.x > canvasMax_.x + 40.0f
-                || layout.max.y < canvasMin_.y - 40.0f || layout.min.y > canvasMax_.y + 40.0f))
-            continue;
-        ImGui::PushID(static_cast<int>(layout.node->id));
-        const auto drawSockets = [&](const auto& sockets, const bool inputs) {
-            for (const auto& [port, centre] : sockets) {
-                const auto radius = std::max(3.0f, kSocket * s);
-                const auto hit = std::max(radius * 2.2f, dp(9.0f));
-                ImGui::SetCursorScreenPos(ImVec2(centre.x - hit, centre.y - hit));
-                ImGui::PushID(static_cast<int>(port->id) * 2 + (inputs ? 1 : 0));
-                ImGui::InvisibleButton("##socket", ImVec2(hit * 2.0f, hit * 2.0f));
-                const auto hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
-                if(inputs && ImGui::BeginPopupContextItem("##socketActions")) {
-                    ImGui::TextDisabled("%s",port->name.toRawUTF8());ImGui::Separator();
-                    if(ImGui::MenuItem("Create Input"))promoteValue(graph,layout.node->id,port->id,{},true);
-                    if(port->kind==2 && ImGui::MenuItem("Create Variable"))promoteValue(graph,layout.node->id,port->id,{},false);
-                    ImGui::EndPopup();
-                }
-                const auto colour = kindColour(port->kind);
-                const auto connected = cabled.contains({ layout.node->id, port->id, inputs });
-                const auto compatible = wire_.has_value() && wire_->fromOutput == inputs && wire_->kind == port->kind
-                                        && wire_->node != layout.node->id;
-                if (hovered && wire_ && compatible)
-                    hoveredPort = std::make_pair(layout.node->id, port->id);
-                const auto big = hovered || compatible;
-                list->AddCircleFilled(centre, radius + (big ? 1.5f : 0.0f), connected || big ? colour : p.bg0, 16);
-                list->AddCircle(centre, radius + (big ? 1.5f : 0.0f), colour, 16, std::max(1.0f, 1.4f * s));
-                if (port->channels > 1 && port->kind == 0)
-                    list->AddCircleFilled(centre, radius * 0.38f, p.bg0, 10);
-                if (ImGui::IsItemActivated() && !wire_) {
-                    selectedWire_.reset();
-                    if (!inputs) {
-                        wire_ = PendingWire { layout.node->id, port->id, true, port->kind, centre };
-                    } else {
-                        // Grabbing a fed input picks its cable up from the source.
-                        std::optional<EditorConnection> existing;
-                        for (const auto& connection : connections)
-                            if (connection.destination == layout.node->id && connection.destinationPort == port->id)
-                                existing = connection;
-                        if (existing) {
-                            graph.editorDisconnect(existing->source, existing->sourcePort, existing->destination,
-                                                   existing->destinationPort);
-                            ImVec2 anchor = centre;
-                            for (const auto& other : layouts)
-                                if (other.node->id == existing->source)
-                                    for (const auto& [otherPort, otherCentre] : other.outputs)
-                                        if (otherPort->id == existing->sourcePort)
-                                            anchor = otherCentre;
-                            wire_ = PendingWire { existing->source, existing->sourcePort, true, port->kind, anchor };
-                        } else {
-                            wire_ = PendingWire { layout.node->id, port->id, false, port->kind, centre };
-                        }
-                    }
-                }
-                if (hovered && !wire_) {
-                    ImGui::BeginTooltip();
-                    ImGui::TextColored(theme::vec(colour), "%s", portLabel(*port, layout.node).toRawUTF8());
-                    const char* kinds[] = { "audio", "MIDI", L("contrôle", "control"), "transport" };
-                    ImGui::TextDisabled("%s%s", kinds[std::clamp(port->kind, 0, 3)],
-                                        port->kind == 0 && port->channels > 1 ? (port->channels == 2 ? L(" stéréo", " stereo") : "")
-                                                                               : "");
-                    ImGui::EndTooltip();
-                }
-                // Labels inside the card.
-                if (s > 0.55f && !layout.node->collapsed) {
-                    ImGui::PushFont(nullptr, ui::currentFontBase() * std::clamp(view_->zoom, 0.6f, 1.4f) * 0.8f);
-                    const auto label = portLabel(*port, layout.node);
-                    const auto textSize = ImGui::CalcTextSize(label.toRawUTF8());
-                    const auto x = inputs ? centre.x + radius + dp(4.0f) * view_->zoom
-                                          : centre.x - radius - dp(4.0f) * view_->zoom - textSize.x;
-                    list->AddText(ImVec2(x, centre.y - textSize.y * 0.5f), p.textDim, label.toRawUTF8());
-                    ImGui::PopFont();
-                }
-                ImGui::PopID();
-            }
-        };
-        drawSockets(layout.inputs, true);
-        drawSockets(layout.outputs, false);
-        ImGui::PopID();
-    }
-
-    // A cable in hand is caught by the nearest socket that takes it, within
-    // a reach, or by the card it is over: a free socket of it, else the first.
-    if (wire_ && !hoveredPort) {
-        auto best = dp(24.0f) * std::max(0.7f, view_->zoom);
-        best *= best;
-        std::optional<std::pair<std::uint64_t, std::uint64_t>> onCard;
-        for (const auto& layout : layouts) {
-            if (layout.node->id == wire_->node)
-                continue;
-            const auto inside = mouse.x >= layout.min.x && mouse.x <= layout.max.x && mouse.y >= layout.min.y && mouse.y <= layout.max.y;
-            std::optional<std::pair<std::uint64_t, std::uint64_t>> first;
-            std::optional<std::pair<std::uint64_t, std::uint64_t>> free;
-            for (const auto& [port, centre] : wire_->fromOutput ? layout.inputs : layout.outputs) {
-                if (port->kind != wire_->kind)
-                    continue;
-                const auto distance = ImLengthSqr(ImVec2(centre.x - mouse.x, centre.y - mouse.y));
-                if (distance < best) {
-                    best = distance;
-                    hoveredPort = std::make_pair(layout.node->id, port->id);
-                }
-                if (!first)
-                    first = std::make_pair(layout.node->id, port->id);
-                const auto used = cabled.contains({ layout.node->id, port->id, wire_->fromOutput });
-                if (!free && !used)
-                    free = std::make_pair(layout.node->id, port->id);
-            }
-            if (inside)
-                onCard = free ? free : first;
-        }
-        if (!hoveredPort)
-            hoveredPort = onCard;
-    }
-
-    // A cable being drawn.
-    if (wire_) {
-        const auto colour = kindColour(wire_->kind);
-        ImVec2 end = mouse;
-        if (hoveredPort)
-            for (const auto& layout : layouts)
-                if (layout.node->id == hoveredPort->first)
-                    for (const auto& [port, centre] : wire_->fromOutput ? layout.inputs : layout.outputs)
-                        if (port->id == hoveredPort->second)
-                            end = centre;
-        const auto a = wire_->fromOutput ? wire_->anchor : end;
-        const auto b = wire_->fromOutput ? end : wire_->anchor;
-        const auto dx = std::max(40.0f * s, std::abs(b.x - a.x) * 0.5f);
-        list->AddBezierCubic(a, ImVec2(a.x + dx, a.y), ImVec2(b.x - dx, b.y), b, colour, std::max(1.5f, 2.2f * s));
-        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-            const auto pending = *wire_;
-            wire_.reset();
-            if (hoveredPort) {
-                const auto error = pending.fromOutput
-                                       ? graph.editorConnect(pending.node, pending.port, hoveredPort->first, hoveredPort->second)
-                                       : graph.editorConnect(hoveredPort->first, hoveredPort->second, pending.node, pending.port);
-                if (error.isNotEmpty()) {
-                    lastError_ = error;
-                    lastErrorTime_ = ImGui::GetTime();
-                }
-            } else if (mouse.x > canvasMin_.x && mouse.x < canvasMax_.x && mouse.y > canvasMin_.y && mouse.y < canvasMax_.y) {
-                // Dropped on the canvas: search what accepts it, connect it.
-                openSearch(mouse, pending);
-            }
-        }
-    }
-
-    // Canvas clicks: box selection, search.
-    if (canvasHovered && !wire_ && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::IsKeyDown(ImGuiKey_Space)) {
-        if (!io.KeyCtrl && !io.KeyShift)
-            selection_.clear();
-        selectedWire_.reset();
-        // A click on a cable selects it.
-        for (const auto& connection : connections) {
-            ImVec2 a {};
-            ImVec2 b {};
-            if (!wireEnds(cards, connection, a, b))
-                continue;
-            const auto dx = std::max(40.0f * s, std::abs(b.x - a.x) * 0.5f);
-            const auto closest = ImBezierCubicClosestPointCasteljau(a, ImVec2(a.x + dx, a.y), ImVec2(b.x - dx, b.y), b, mouse,
-                                                                     ImGui::GetStyle().CurveTessellationMaxError);
-            if (ImLengthSqr(ImVec2(closest.x - mouse.x, closest.y - mouse.y)) < dp(6.0f) * dp(6.0f)) {
-                selectedWire_ = connection;
-                if (io.KeyAlt) {
-                    graph.editorDisconnect(connection.source, connection.sourcePort, connection.destination,
-                                           connection.destinationPort);
-                    selectedWire_.reset();
-                }
-                break;
-            }
-        }
-        // On the empty canvas the hand takes the view; with Ctrl or Shift a
-        // box selects.
-        if (!selectedWire_) {
-            if (io.KeyCtrl || io.KeyShift) {
-                boxSelecting_ = true;
-                boxStart_ = mouse;
-            } else {
-                grabbing_ = true;
-            }
-        }
-    }
-    if (canvasHovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
-        openSearch(mouse, std::nullopt);
-    if (canvasHovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) {
-        const auto moved = ImGui::GetMouseDragDelta(ImGuiMouseButton_Right, 0.0f);
-        if (moved.x * moved.x + moved.y * moved.y < 16.0f) {
-            // On a cable, the cable's menu; elsewhere, the node search.
-            if (const auto wire = wireAt(connections, layouts, mouse)) {
-                cableMenuWire_ = *wire;
-                cableAmount_ = wire->amount;
-                selectedWire_ = *wire;
-                pendingPopup_ = cableMenuId_;
-            } else {
-                openSearch(mouse, std::nullopt);
-            }
-        }
-    }
-    if (boxSelecting_) {
-        const ImVec2 a(std::min(boxStart_.x, mouse.x), std::min(boxStart_.y, mouse.y));
-        const ImVec2 b(std::max(boxStart_.x, mouse.x), std::max(boxStart_.y, mouse.y));
-        list->AddRectFilled(a, b, theme::alpha(p.accent, 0.08f));
-        list->AddRect(a, b, theme::alpha(p.accent, 0.7f));
-        if (b.x - a.x > 4.0f || b.y - a.y > 4.0f)
-            for (const auto& layout : layouts) {
-                const auto inside = layout.max.x >= a.x && layout.min.x <= b.x && layout.max.y >= a.y && layout.min.y <= b.y;
-                if (inside)
-                    selection_.insert(layout.node->id);
-                else if (!io.KeyCtrl && !io.KeyShift)
-                    selection_.erase(layout.node->id);
-            }
-        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left))
-            boxSelecting_ = false;
+    if (dropped && dragged) {
+        if (spliceTarget_)
+            insertOnCable(graph, *dragged, *spliceTarget_, screenToWorld(mouse));
+        else if (const auto id = graph.editorAddNode(*dragged, worldToFraction(screenToWorld(mouse))); id != 0)
+            selection_ = { id };
     }
 
     if (showMinimap_)
-        drawMinimap(list, layouts);
+        drawMinimap(list);
 
     // Empty graph: how to start.
-    if (nodes.empty())
+    if (scene_.nodes().empty())
         ui::emptyState(L("Graphe vide", "Empty graph"), L("Tab ou double-clic pour ajouter un nœud.", "Tab or double click to add a node."));
 
     ImGui::EndChild();
 }
 
-void GraphEditor::drawWires(ImDrawList* list, const std::vector<EditorConnection>& connections,
-                            const std::vector<NodeLayout>& layouts)
+void GraphEditor::drawWires(app::GraphDocument& graph, ImDrawList* list)
 {
     const auto& p = theme::palette();
     const auto s = scale();
-    const auto mouse = ImGui::GetIO().MousePos;
+    // Far away, cables are only lines.
+    const auto far = s < 0.35f;
     const auto playing = studio_.engine().isPlaying();
     const auto now = static_cast<float>(ImGui::GetTime());
+    auto flowing = false;
     auto flowIndex = 0;
-    // Under an open menu the cables neither light up nor say what they do.
-    const auto menuOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
-    const auto cards = indexCards(layouts);
-    for (const auto& connection : connections) {
-        ImVec2 a {};
-        ImVec2 b {};
-        if (!wireEnds(cards, connection, a, b))
+    for (const auto& wire : scene_.wires()) {
+        const auto& cable = *wire.cable;
+        if (cable.kind == 0)
+            ++flowIndex;
+        if (!wire.visible)
             continue;
-        const auto dx = std::max(50.0f * s, std::abs(b.x - a.x) * 0.5f);
-        const ImVec2 c1(a.x + dx, a.y);
-        const ImVec2 c2(b.x - dx, b.y);
-        // Wholly off the canvas (a curve stays inside its four points).
-        if (std::max({ a.x, b.x, c1.x, c2.x }) < canvasMin_.x || std::min({ a.x, b.x, c1.x, c2.x }) > canvasMax_.x
-            || std::max(a.y, b.y) < canvasMin_.y || std::min(a.y, b.y) > canvasMax_.y) {
-            if (playing && connection.kind == 0)
-                ++flowIndex;
+        // In hand: drawn from where it is held.
+        if (wire_ && wire_->taken && wire_->taken->sameEnds(cable))
             continue;
-        }
-        const auto selected = selectedWire_ && selectedWire_->source == connection.source
-                              && selectedWire_->destination == connection.destination
-                              && selectedWire_->sourcePort == connection.sourcePort
-                              && selectedWire_->destinationPort == connection.destinationPort;
-        auto hovered = false;
-        if (!wire_ && !movingNodes_ && !menuOpen) {
-            const auto closest = ImBezierCubicClosestPointCasteljau(a, c1, c2, b, mouse, ImGui::GetStyle().CurveTessellationMaxError);
-            hovered = ImLengthSqr(ImVec2(closest.x - mouse.x, closest.y - mouse.y)) < dp(6.0f) * dp(6.0f);
-        }
-        const auto selectedFlow = selection_.contains(connection.source) || selection_.contains(connection.destination);
-        auto colour = kindColour(connection.kind);
-        const auto emphasised = selected || hovered || selectedFlow;
-        if (!emphasised)
-            colour = theme::alpha(colour, 0.8f);
-        const auto thickness = std::max(1.2f, (connection.kind == 0 ? 2.8f : 2.0f) * s) + (selected || hovered ? 1.2f : 0.0f);
+        if (wire_ && wire_->all
+            && *wire_->all == (wire_->fromOutput ? SocketRef { cable.destination, cable.destinationPort } : SocketRef { cable.source, cable.sourcePort }))
+            continue;
+        const auto selected = selectedWire_ && selectedWire_->sameEnds(cable);
+        const auto hovered = hoveredWire_ == &wire;
+        const auto linked = selection_.contains(cable.source) || selection_.contains(cable.destination);
+        const auto emphasised = selected || hovered || linked;
+        const auto base = kindColour(cable.kind);
+        auto colour = emphasised ? base : theme::alpha(base, 0.8f);
+        // A sound's cable shows how loud it is: from -60 dB to full.
+        const auto level = cable.kind == 0 && levels_ ? signals_.outputLevel(cable.source) : std::nullopt;
+        const auto decibels = level ? 20.0f * std::log10(std::max({ level->left, level->right, 1.0e-6f })) : -120.0f;
+        const auto loud = std::clamp((decibels + 60.0f) / 60.0f, 0.0f, 1.0f);
+        if (level && !emphasised)
+            colour = theme::brighter(theme::alpha(base, 0.55f + 0.45f * loud), 0.25f * loud);
+        const auto thickness = std::max(1.2f, (cable.kind == 0 ? 2.8f : 2.0f) * s) + (selected || hovered ? 1.2f : 0.0f);
+        const auto draw = [&wire, list](const ImU32 with, const float width) {
+            for (const auto& part : wire.curves)
+                list->AddBezierCubic(part.a, part.c1, part.c2, part.b, with, width);
+        };
         // A dark edge under each cable, so it reads over the cards' shadows.
-        list->AddBezierCubic(a, c1, c2, b, IM_COL32(0, 0, 0, 120), thickness + std::max(2.0f, 2.5f * s));
+        if (!far)
+            draw(IM_COL32(0, 0, 0, 120), thickness + std::max(2.0f, 2.5f * s));
         if (selected)
-            list->AddBezierCubic(a, c1, c2, b, theme::alpha(p.text, 0.30f), thickness + 4.0f);
-        const auto spliceHere = spliceTarget_ && spliceTarget_->source == connection.source
-                                && spliceTarget_->destination == connection.destination
-                                && spliceTarget_->sourcePort == connection.sourcePort
-                                && spliceTarget_->destinationPort == connection.destinationPort;
-        if (spliceHere)
-            list->AddBezierCubic(a, c1, c2, b, theme::alpha(p.accent, 0.55f), thickness + 7.0f);
-        if (connection.kind == 2) {
+            draw(theme::alpha(p.text, 0.30f), thickness + 4.0f);
+        if (spliceTarget_ && spliceTarget_->sameEnds(cable))
+            draw(theme::alpha(p.accent, 0.55f), thickness + 7.0f);
+        if (cable.kind == 2 && !far) {
             // Control cables dashed: they carry values, not sound.
-            constexpr auto segments = 40;
-            ImVec2 previous = a;
-            for (auto segment = 1; segment <= segments; ++segment) {
-                const auto point = ImBezierCubicCalc(a, c1, c2, b, static_cast<float>(segment) / segments);
-                if (segment % 2 == 1)
-                    list->AddLine(previous, point, colour, thickness);
-                previous = point;
+            for (const auto& part : wire.curves) {
+                const auto reach = std::abs(part.b.x - part.a.x) + std::abs(part.b.y - part.a.y);
+                const auto segments = std::clamp(static_cast<int>(reach / dp(9.0f)) | 1, 5, 61);
+                auto previous = part.a;
+                for (auto segment = 1; segment <= segments; ++segment) {
+                    const auto point = ImBezierCubicCalc(part.a, part.c1, part.c2, part.b, static_cast<float>(segment) / static_cast<float>(segments));
+                    if (segment % 2 == 1)
+                        list->AddLine(previous, point, colour, thickness);
+                    previous = point;
+                }
             }
         } else {
-            list->AddBezierCubic(a, c1, c2, b, colour, thickness);
+            draw(colour, thickness);
         }
-        if (connection.kind == 2 && connection.drivesParameter && s > 0.45f) {
-            const auto mid = ImBezierCubicCalc(a, c1, c2, b, 0.5f);
+        if (cable.kind == 2 && cable.drivesParameter && s > 0.45f) {
+            const auto mid = wire.at(0.5f);
             const auto r = std::max(5.0f, 7.0f * s);
             list->AddCircleFilled(mid, r, p.bg0, 16);
             list->AddCircle(mid, r, colour, 16, 1.3f);
-            if (connection.mode == 1) {
+            if (cable.mode == 1) {
                 ImVec2 wave[11];
                 for (auto index = 0; index < 11; ++index) {
                     const auto t = static_cast<float>(index) / 10.0f;
@@ -1241,32 +857,403 @@ void GraphEditor::drawWires(ImDrawList* list, const std::vector<EditorConnection
                               1.5f);
             }
         }
-        // The sound moving along the audio cables while playing.
-        if (playing && connection.kind == 0) {
+        // The sound moving along: where there is some, or, where its level is
+        // not known (inside an instrument's voices), while the song plays.
+        if (cable.kind == 0 && !far && (level ? loud > 0.0f : playing)) {
+            flowing = true;
+            const auto dot = theme::alpha(theme::brighter(base, 0.45f), level ? 0.35f + 0.65f * loud : 1.0f);
             for (auto pulse = 0; pulse < 3; ++pulse) {
                 const auto t = std::fmod(now * 0.55f + static_cast<float>(pulse) / 3.0f + static_cast<float>(flowIndex) * 0.17f, 1.0f);
-                list->AddCircleFilled(ImBezierCubicCalc(a, c1, c2, b, t), std::max(1.6f, 2.4f * s), theme::brighter(colour, 0.45f), 10);
+                list->AddCircleFilled(wire.at(t), std::max(1.6f, 2.4f * s), dot, 10);
             }
-            ++flowIndex;
         }
-        if (hovered && connection.kind == 2 && connection.drivesParameter) {
-            const auto what = connection.mode == 1
-                                  ? ui::Ls("Module le bouton autour de sa valeur, profondeur ", "Modulates the knob around its value, depth ")
-                                        + cydaw::base::Text(cydaw::base::roundToInt(connection.amount * 100.0f)) + " %"
-                                  : ui::Ls("Règle la valeur du bouton", "Sets the knob's value");
-            ImGui::SetTooltip("%s\n%s", what.toRawUTF8(),
-                              L("Clic droit : régler ou moduler, profondeur. Alt+clic : couper",
-                                "Right click: set or modulate, depth. Alt+click: cut"));
-        } else if (hovered) {
-            ImGui::SetTooltip("%s", L("Clic : sélectionner, Alt+clic : couper, Suppr : supprimer",
-                                      "Click: select, Alt+click: cut, Del: delete"));
+        if (!far)
+            drawCablePoints(graph, wire, colour, list);
+        // What goes through it now, on the cable pointed at and those of the
+        // cards picked.
+        if (emphasised && s > 0.45f) {
+            char text[48] {};
+            if (level && (loud > 0.0f || hovered || selected))
+                std::snprintf(text, sizeof(text), decibels > -99.0f ? "%.1f dB" : "-inf dB", static_cast<double>(decibels));
+            else if (const auto value = !level && cable.kind == 2 ? graph.editorControlValue(cable.source) : std::nullopt)
+                std::snprintf(text, sizeof(text), "%.3g", static_cast<double>(*value));
+            if (text[0] != 0) {
+                ImGui::PushFont(nullptr, ui::currentFontBase() * 0.8f);
+                const auto extent = ImGui::CalcTextSize(text);
+                const auto mid = wire.at(0.5f);
+                const ImVec2 at(mid.x - extent.x * 0.5f, mid.y - extent.y - dp(10.0f));
+                list->AddRectFilled(ImVec2(at.x - dp(4.0f), at.y - dp(1.0f)), ImVec2(at.x + extent.x + dp(4.0f), at.y + extent.y + dp(1.0f)),
+                                    theme::alpha(p.bg0, 0.85f), dp(3.0f));
+                list->AddText(at, base, text);
+                ImGui::PopFont();
+            }
+        }
+        if (hovered) {
+            const auto what = cable.kind != 2 || !cable.drivesParameter
+                                  ? cydaw::base::Text()
+                                  : (cable.mode == 1 ? ui::Ls("Module le bouton autour de sa valeur, profondeur ",
+                                                              "Modulates the knob around its value, depth ")
+                                                           + cydaw::base::Text(cydaw::base::roundToInt(cable.amount * 100.0f)) + " %"
+                                                     : ui::Ls("Règle la valeur du bouton", "Sets the knob's value"))
+                                        + "\n";
+            ImGui::SetTooltip("%s%s", what.toRawUTF8(),
+                              L("Glisser : le courber. Double-clic : ajouter un point. Alt+clic : couper. Clic droit : le menu",
+                                "Drag: bend it. Double click: add a point. Alt+click: cut. Right click: its menu"));
         }
     }
-    if (playing)
+    if (flowing)
         host_.wake(2);
 }
 
-void GraphEditor::drawNode(app::GraphDocument& graph, const NodeLayout& layout, ImDrawList* list)
+void GraphEditor::drawCablePoints(app::GraphDocument& graph, const GraphScene::Wire& wire, const ImU32 colour, ImDrawList* list)
+{
+    if (wire.path.size() < 3)
+        return;
+    const auto& p = theme::palette();
+    const auto s = scale();
+    const auto& cable = *wire.cable;
+    for (std::size_t at = 1; at + 1 < wire.path.size(); ++at) {
+        const auto centre = wire.path[at];
+        const auto hit = dp(8.0f);
+        ImGui::PushID(static_cast<int>(cable.source * 31u + cable.destination));
+        ImGui::PushID(static_cast<int>(cable.sourcePort * 31u + cable.destinationPort));
+        ImGui::PushID(static_cast<int>(at));
+        ImGui::SetCursorScreenPos(ImVec2(centre.x - hit, centre.y - hit));
+        ImGui::SetNextItemAllowOverlap();
+        ImGui::InvisibleButton("##point", ImVec2(hit * 2.0f, hit * 2.0f));
+        const auto hovered = ImGui::IsItemHovered();
+        const auto held = heldPoint_ && heldPoint_->index == at - 1 && heldPoint_->cable.sameEnds(cable);
+        if (ImGui::IsItemActivated()) {
+            selectedWire_ = cable;
+            if (ImGui::GetIO().KeyAlt || ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                auto points = cable.points;
+                points.erase(points.begin() + static_cast<std::ptrdiff_t>(at - 1));
+                (void) graph.editorSetCablePoints(cable, points, true);
+            } else {
+                heldPoint_ = HeldPoint { cable, at - 1, false };
+                moved_ = false;
+            }
+        }
+        if (hovered && !held)
+            ImGui::SetTooltip("%s", L("Glisser : déplacer ce point. Double-clic : l'enlever", "Drag: move this point. Double click: remove it"));
+        const auto r = std::max(3.0f, 4.5f * s) + (hovered || held ? 1.5f : 0.0f);
+        list->AddCircleFilled(centre, r + 1.5f, IM_COL32(0, 0, 0, 140), 16);
+        list->AddCircleFilled(centre, r, hovered || held ? p.text : colour, 16);
+        ImGui::PopID();
+        ImGui::PopID();
+        ImGui::PopID();
+    }
+}
+
+int GraphEditor::wireFits(const Card& card, const EditorPort& port) const
+{
+    // 0 no, 1 yes, 2 through a card that makes one signal of the other.
+    if (!wire_ || wire_->fromOutput != port.input || wire_->node == card.node->id)
+        return 0;
+    if (wire_->kind == port.kind)
+        return 1;
+    const auto sound = wire_->fromOutput ? wire_->kind : port.kind;
+    const auto value = wire_->fromOutput ? port.kind : wire_->kind;
+    return sound == 0 && value == 2 && !wire_->taken && !wire_->all ? 2 : 0;
+}
+
+float GraphEditor::socketReach() const { return std::max(kSocket * 2.2f * scale(), scale() < 0.35f ? dp(5.0f) : dp(9.0f)); }
+
+void GraphEditor::drawSockets(app::GraphDocument& graph, const Card& card, ImDrawList* list)
+{
+    const auto& p = theme::palette();
+    const auto s = scale();
+    auto& io = ImGui::GetIO();
+    const auto id = card.node->id;
+    const auto radius = std::max(s < 0.35f ? 2.0f : 3.0f, kSocket * s);
+    const auto hit = socketReach();
+    ImGui::PushID(static_cast<int>(id));
+    for (const auto inputs : { true, false })
+        for (const auto& socket : inputs ? card.inputs : card.outputs) {
+            const auto* port = socket.port;
+            const auto centre = socket.centre;
+            ImGui::SetCursorScreenPos(ImVec2(centre.x - hit, centre.y - hit));
+            ImGui::PushID(static_cast<int>(port->id) * 2 + (inputs ? 1 : 0));
+            // (A card laid over it takes the pointer.)
+            ImGui::SetNextItemAllowOverlap();
+            ImGui::InvisibleButton("##socket", ImVec2(hit * 2.0f, hit * 2.0f));
+            if (ui::spotRecordingOn())
+                ui::recordSpot("socket:" + std::to_string(id) + ":" + std::to_string(port->id) + (inputs ? ":in" : ":out"));
+            const auto hovered = ImGui::IsItemHovered();
+            if (inputs && ImGui::BeginPopupContextItem("##socketActions")) {
+                ImGui::TextDisabled("%s", port->name.toRawUTF8());
+                ImGui::Separator();
+                if (ImGui::MenuItem("Create Input"))
+                    promoteValue(graph, id, port->id, {}, true);
+                if (port->kind == 2 && ImGui::MenuItem("Create Variable"))
+                    promoteValue(graph, id, port->id, {}, false);
+                if (socket.cabled && ImGui::MenuItem(L("Couper ses câbles", "Cut its cables"), L("Alt+clic", "Alt+click")))
+                    (void) graph.editorCutSocketCables(id, port->id, true);
+                ImGui::EndPopup();
+            }
+            const auto fit = wireFits(card, *port);
+            const auto big = wire_ ? fit == 1 || (wireTarget_ && *wireTarget_ == SocketRef { id, port->id }) : hovered;
+            // Nothing for the cable in hand here: it steps back.
+            const auto colour = wire_ && fit == 0 ? theme::alpha(kindColour(port->kind), 0.35f) : kindColour(port->kind);
+            list->AddCircleFilled(centre, radius + (big ? 1.5f : 0.0f), socket.cabled || big ? colour : p.bg0, 16);
+            list->AddCircle(centre, radius + (big ? 1.5f : 0.0f), colour, 16, std::max(1.0f, 1.4f * s));
+            if (port->channels > 1 && port->kind == 0)
+                list->AddCircleFilled(centre, radius * 0.38f, p.bg0, 10);
+            if (ImGui::IsItemActivated() && !wire_) {
+                selectedWire_.reset();
+                // A fed input gives its cable; Ctrl takes all of a socket's,
+                // Alt cuts them.
+                std::optional<EditorConnection> held;
+                for (const auto& cable : scene_.cables())
+                    if (inputs ? cable.destination == id && cable.destinationPort == port->id
+                               : cable.source == id && cable.sourcePort == port->id)
+                        held = cable;
+                if (io.KeyAlt) {
+                    (void) graph.editorCutSocketCables(id, port->id, inputs);
+                } else if (io.KeyCtrl && held) {
+                    wire_ = PendingWire { inputs ? held->source : held->destination, inputs ? held->sourcePort : held->destinationPort,
+                                          inputs, port->kind, std::nullopt, SocketRef { id, port->id } };
+                } else if (inputs && held) {
+                    wire_ = PendingWire { held->source, held->sourcePort, true, port->kind, *held, std::nullopt };
+                } else {
+                    wire_ = PendingWire { id, port->id, !inputs, port->kind, std::nullopt, std::nullopt };
+                }
+                wireTarget_.reset();
+                wireProblem_ = {};
+            }
+            if (hovered && !wire_) {
+                ImGui::BeginTooltip();
+                ImGui::TextColored(theme::vec(kindColour(port->kind)), "%s", socket.label.c_str());
+                const char* kinds[] = { "audio", "MIDI", L("contrôle", "control"), "transport" };
+                ImGui::TextDisabled("%s%s", kinds[std::clamp(port->kind, 0, 3)],
+                                    port->kind == 0 && port->channels > 1 ? (port->channels == 2 ? L(" stéréo", " stereo") : "") : "");
+                if (socket.cabled)
+                    ImGui::TextDisabled("%s", L("Ctrl+glisser : déplacer ses câbles. Alt+clic : les couper",
+                                                "Ctrl+drag: move its cables. Alt+click: cut them"));
+                ImGui::EndTooltip();
+            }
+            // Labels inside the card.
+            if (s > 0.55f && !card.node->collapsed) {
+                ImGui::PushFont(nullptr, ui::currentFontBase() * std::clamp(view_->zoom, 0.6f, 1.4f) * 0.8f);
+                const auto textSize = ImGui::CalcTextSize(socket.label.c_str());
+                const auto x = inputs ? centre.x + radius + dp(4.0f) * view_->zoom
+                                      : centre.x - radius - dp(4.0f) * view_->zoom - textSize.x;
+                list->AddText(ImVec2(x, centre.y - textSize.y * 0.5f), p.textDim, socket.label.c_str());
+                ImGui::PopFont();
+            }
+            ImGui::PopID();
+        }
+    ImGui::PopID();
+}
+
+void GraphEditor::findWireTarget(app::GraphDocument& graph)
+{
+    if (!wire_) {
+        wireTarget_.reset();
+        return;
+    }
+    // A cable in hand is caught by the nearest socket that takes it, within
+    // a reach, or by the card it is over: a free socket of it, else the
+    // first. What a card hides is not there.
+    const auto mouse = ImGui::GetIO().MousePos;
+    std::optional<SocketRef> target;
+    auto best = std::max(socketReach(), dp(24.0f) * std::max(0.7f, view_->zoom));
+    best *= best;
+    const auto touch = socketReach() * socketReach();
+    std::optional<SocketRef> onCard;
+    for (auto at = stack_.size(); at-- > 0;) {
+        const auto& card = *stack_[at];
+        const auto hidden = [this, at](const ImVec2 point) {
+            for (auto above = at + 1; above < stack_.size(); ++above)
+                if (stack_[above]->holds(point))
+                    return true;
+            return false;
+        };
+        std::optional<SocketRef> first;
+        std::optional<SocketRef> free;
+        for (const auto& socket : wire_->fromOutput ? card.inputs : card.outputs) {
+            const auto fit = wireFits(card, *socket.port);
+            if (fit == 0)
+                continue;
+            const SocketRef here { card.node->id, socket.port->id };
+            const auto distance = ImLengthSqr(ImVec2(socket.centre.x - mouse.x, socket.centre.y - mouse.y));
+            if (distance < best && (fit == 1 || distance < touch) && !hidden(socket.centre)) {
+                best = distance;
+                target = here;
+            }
+            if (fit != 1)
+                continue;
+            if (!first)
+                first = here;
+            if (!free && !socket.cabled)
+                free = here;
+        }
+        if (!onCard && card.holds(mouse) && !hidden(mouse))
+            onCard = free ? free : first;
+    }
+    if (!target)
+        target = onCard;
+    // Whether it would hold there, asked once a socket.
+    if (!target) {
+        wireProblem_ = {};
+        wireConverted_ = false;
+    } else if (target != wireTarget_ || wireAsked_ != graph.editorSerial()) {
+        wireAsked_ = graph.editorSerial();
+        wireProblem_ = wire_->fromOutput
+                           ? graph.editorConnectProblem(wire_->node, wire_->port, target->node, target->port,
+                                                        wire_->taken ? &*wire_->taken : nullptr, &wireConverted_)
+                           : graph.editorConnectProblem(target->node, target->port, wire_->node, wire_->port, nullptr, &wireConverted_);
+    }
+    wireTarget_ = target;
+}
+
+void GraphEditor::drawHeldWire(app::GraphDocument& graph, ImDrawList* list)
+{
+    const auto& p = theme::palette();
+    const auto s = scale();
+    const auto mouse = ImGui::GetIO().MousePos;
+    const auto centreOf = [this](const std::uint64_t node, const std::uint64_t port, const bool input) -> std::optional<ImVec2> {
+        if (const auto* card = scene_.card(node))
+            for (const auto& socket : input ? card->inputs : card->outputs)
+                if (socket.port->id == port)
+                    return socket.centre;
+        return std::nullopt;
+    };
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        wire_.reset();
+        return;
+    }
+    const auto refused = wireTarget_ && wireProblem_.isNotEmpty();
+    const auto colour = refused ? p.record : kindColour(wire_->kind);
+    auto end = mouse;
+    if (wireTarget_ && !refused)
+        if (const auto centre = centreOf(wireTarget_->node, wireTarget_->port, wire_->fromOutput))
+            end = *centre;
+    const auto draw = [&](const ImVec2 anchor) {
+        const auto part = GraphScene::curve(wire_->fromOutput ? anchor : end, wire_->fromOutput ? end : anchor, s);
+        list->AddBezierCubic(part.a, part.c1, part.c2, part.b, IM_COL32(0, 0, 0, 120), std::max(1.5f, 2.2f * s) + 2.5f);
+        list->AddBezierCubic(part.a, part.c1, part.c2, part.b, colour, std::max(1.5f, 2.2f * s));
+    };
+    if (wire_->all) {
+        for (const auto& cable : scene_.cables())
+            if (wire_->fromOutput ? SocketRef { cable.destination, cable.destinationPort } == *wire_->all
+                                  : SocketRef { cable.source, cable.sourcePort } == *wire_->all)
+                if (const auto anchor = wire_->fromOutput ? centreOf(cable.source, cable.sourcePort, false)
+                                                          : centreOf(cable.destination, cable.destinationPort, true))
+                    draw(*anchor);
+    } else if (const auto anchor = centreOf(wire_->node, wire_->port, !wire_->fromOutput)) {
+        draw(*anchor);
+    } else {
+        // Its card is gone.
+        wire_.reset();
+        return;
+    }
+    if (refused)
+        ImGui::SetTooltip("%s", wireProblem_.toRawUTF8());
+    else if (wireTarget_ && wireConverted_)
+        ImGui::SetTooltip("%s", L("Un convertisseur se met entre les deux", "A converter goes between the two"));
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        const auto wire = *std::exchange(wire_, std::nullopt);
+        dropWire(graph, wire, wireTarget_);
+        wireTarget_.reset();
+    }
+}
+
+void GraphEditor::canvasClicks(app::GraphDocument& graph, ImDrawList* list, const bool canvasHovered)
+{
+    const auto& p = theme::palette();
+    auto& io = ImGui::GetIO();
+    const auto mouse = io.MousePos;
+    if (canvasHovered && !wire_ && !heldPoint_ && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::IsKeyDown(ImGuiKey_Space)) {
+        if (!io.KeyCtrl && !io.KeyShift) {
+            selection_.clear();
+            pickedComments_.clear();
+        }
+        selectedWire_.reset();
+        if (hoveredWire_ != nullptr) {
+            // A click on a cable selects it, a double click gives it a point,
+            // a drag bends it.
+            const auto cable = *hoveredWire_->cable;
+            if (io.KeyAlt) {
+                (void) graph.editorDisconnect(cable.source, cable.sourcePort, cable.destination, cable.destinationPort);
+            } else {
+                selectedWire_ = cable;
+                bendStart_ = mouse;
+                const auto segment = GraphScene::segmentAt(*hoveredWire_, mouse);
+                heldPoint_ = HeldPoint { cable, segment, true };
+                moved_ = false;
+                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                    auto points = cable.points;
+                    points.insert(points.begin() + static_cast<std::ptrdiff_t>(segment), worldToFraction(snapped(screenToWorld(mouse))));
+                    (void) graph.editorSetCablePoints(cable, points, true);
+                    heldPoint_.reset();
+                }
+            }
+        } else if (io.KeyCtrl || io.KeyShift) {
+            // On the empty canvas the hand takes the view; with Ctrl or Shift
+            // a box selects.
+            boxSelecting_ = true;
+            boxStart_ = screenToWorld(mouse);
+            boxBefore_ = selection_;
+        } else {
+            grabbing_ = true;
+        }
+    }
+    if (canvasHovered && hoveredWire_ == nullptr && !heldPoint_ && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+        openSearch(mouse, std::nullopt);
+    if (canvasHovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) {
+        const auto moved = ImGui::GetMouseDragDelta(ImGuiMouseButton_Right, 0.0f);
+        if (moved.x * moved.x + moved.y * moved.y < 16.0f) {
+            // On a cable, the cable's menu; elsewhere, the node search.
+            if (const auto* wire = scene_.wireAt(mouse, dp(7.0f))) {
+                cableMenuWire_ = *wire->cable;
+                cableAmount_ = wire->cable->amount;
+                selectedWire_ = *wire->cable;
+                pendingPopup_ = cableMenuId_;
+            } else {
+                openSearch(mouse, std::nullopt);
+            }
+        }
+    }
+    moveHeld(graph);
+    if (boxSelecting_) {
+        const auto start = worldToScreen(boxStart_);
+        const ImVec2 a(std::min(start.x, mouse.x), std::min(start.y, mouse.y));
+        const ImVec2 b(std::max(start.x, mouse.x), std::max(start.y, mouse.y));
+        list->AddRectFilled(a, b, theme::alpha(p.accent, 0.08f));
+        list->AddRect(a, b, theme::alpha(p.accent, 0.7f));
+        if (b.x - a.x > 4.0f || b.y - a.y > 4.0f) {
+            selection_ = boxBefore_;
+            for (const auto& card : scene_.cards())
+                if (card.max.x >= a.x && card.min.x <= b.x && card.max.y >= a.y && card.min.y <= b.y)
+                    selection_.insert(card.node->id);
+        }
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left))
+            boxSelecting_ = false;
+    }
+}
+
+void GraphEditor::drawHeard(const Card& card, ImDrawList* list)
+{
+    // Heard alone: said over the card, in the interface's language; a click
+    // ends it. On the right, a comment's title being on the left.
+    const auto& p = theme::palette();
+    ImGui::PushFont(nullptr, ui::currentFontBase() * 0.85f);
+    const auto label = cydaw::base::Text::fromUTF8(icon::headphone) + "  " + ui::Ls("Écoutée seule", "Heard alone");
+    const auto extent = ImGui::CalcTextSize(label.toRawUTF8());
+    const ImVec2 at(card.max.x - extent.x - dp(14.0f), card.min.y - extent.y - dp(9.0f));
+    const ImVec2 to(card.max.x, at.y + extent.y + dp(5.0f));
+    ImGui::SetCursorScreenPos(at);
+    if (ImGui::InvisibleButton("##heard", ImVec2(to.x - at.x, to.y - at.y)))
+        studio_.stopListening();
+    ui::tooltip(L("Seul le son de cette carte sort. Cliquer pour réentendre tout le graphe (S)",
+                  "Only this card's sound comes out. Click to hear the whole graph again (S)"));
+    list->AddRectFilled(at, to, p.play, dp(4.0f));
+    list->AddText(ImVec2(at.x + dp(7.0f), at.y + dp(2.0f)), p.bg0, label.toRawUTF8());
+    ImGui::PopFont();
+}
+
+void GraphEditor::drawNode(app::GraphDocument& graph, const Card& layout, ImDrawList* list)
 {
     // Inside a module: English, whatever the language.
     const ui::ModuleText english;
@@ -1277,24 +1264,36 @@ void GraphEditor::drawNode(app::GraphDocument& graph, const NodeLayout& layout, 
     const auto selected = selection_.contains(node.id);
     const auto colour = node.boundary ? p.bg5 : toImColour(node.colour);
     const auto rounding = 7.0f * s;
+    const auto far = s < 0.35f;
+    // What keeps the graph from being heard, when it comes from this card.
+    const auto* slot = static_cast<const GraphSlot*>(currentGraph_);
+    const auto& found = slot->problem();
+    const auto here = found.kind != GraphSlot::Problem::Kind::none && found.node == node.id;
+    const auto broken = node.invalid || (here && found.kind == GraphSlot::Problem::Kind::broken);
+    const auto silent = here && !broken;
+    const auto listened = studio_.listening().slot == slot && studio_.listening().node == node.id;
 
     // A soft shadow, the body, the header tinted with the card's colour.
-    list->AddRectFilled(ImVec2(layout.min.x + 1.0f * s, layout.min.y + 4.0f * s), ImVec2(layout.max.x + 3.0f * s, layout.max.y + 7.0f * s),
-                        IM_COL32(0, 0, 0, 45), rounding + 3.0f * s);
-    list->AddRectFilled(ImVec2(layout.min.x + 1.0f * s, layout.min.y + 2.0f * s), ImVec2(layout.max.x + 1.5f * s, layout.max.y + 3.5f * s),
-                        IM_COL32(0, 0, 0, 70), rounding);
-    if (selected)
+    if (!far) {
+        list->AddRectFilled(ImVec2(layout.min.x + 1.0f * s, layout.min.y + 4.0f * s), ImVec2(layout.max.x + 3.0f * s, layout.max.y + 7.0f * s),
+                            IM_COL32(0, 0, 0, 45), rounding + 3.0f * s);
+        list->AddRectFilled(ImVec2(layout.min.x + 1.0f * s, layout.min.y + 2.0f * s), ImVec2(layout.max.x + 1.5f * s, layout.max.y + 3.5f * s),
+                            IM_COL32(0, 0, 0, 70), rounding);
+    }
+    if (selected || broken || silent || listened)
         list->AddRect(ImVec2(layout.min.x - 3.0f * s, layout.min.y - 3.0f * s), ImVec2(layout.max.x + 3.0f * s, layout.max.y + 3.0f * s),
-                      theme::alpha(p.accent, 0.35f), rounding + 3.0f * s, std::max(2.0f, 3.0f * s));
-    list->AddRectFilled(layout.min, layout.max, node.boundary ? p.bg3 : p.bg2, rounding);
+                      theme::alpha(broken ? p.record : silent ? p.warn : listened ? p.play : p.accent, 0.45f), rounding + 3.0f * s,
+                      std::max(2.0f, 3.0f * s));
+    const auto body = node.boundary ? p.bg3 : p.bg2;
+    list->AddRectFilled(layout.min, layout.max, body, rounding);
     list->AddRectFilled(layout.min, ImVec2(layout.max.x, layout.min.y + layout.headerHeight),
-                        theme::mix(colour, (node.boundary ? p.bg3 : p.bg2) | 0xff000000u, node.boundary ? 0.3f : 0.55f), rounding,
+                        theme::mix(node.bypassed ? p.bg5 : colour, body | 0xff000000u, node.boundary ? 0.3f : 0.55f), rounding,
                         ImDrawFlags_RoundCornersTop);
     // The card's colour, as a band along the header's foot.
     list->AddRectFilled(ImVec2(layout.min.x, layout.min.y + layout.headerHeight - 2.5f * s),
-                        ImVec2(layout.max.x, layout.min.y + layout.headerHeight), colour);
-    const auto border = node.invalid ? p.record : selected ? p.accent : theme::alpha(p.lineStrong, 0.9f);
-    list->AddRect(layout.min, layout.max, border, rounding, selected || node.invalid ? 1.8f : 1.0f);
+                        ImVec2(layout.max.x, layout.min.y + layout.headerHeight), node.bypassed ? p.bg5 : colour);
+    const auto border = broken ? p.record : silent ? p.warn : selected ? p.accent : theme::alpha(p.lineStrong, 0.9f);
+    list->AddRect(layout.min, layout.max, border, rounding, selected || broken || silent ? 1.8f : 1.0f);
 
     ImGui::PushID(static_cast<int>(node.id));
     // The card itself: select, drag, double-click to rename. The controls
@@ -1303,6 +1302,10 @@ void GraphEditor::drawNode(app::GraphDocument& graph, const NodeLayout& layout, 
     ImGui::SetNextItemAllowOverlap();
     ImGui::InvisibleButton("##card", ImVec2(std::max(1.0f, layout.max.x - layout.min.x), std::max(1.0f, layout.max.y - layout.min.y)),
                            ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+    if (ui::spotRecordingOn())
+        ui::recordSpot("card:" + std::to_string(node.id));
+    const auto cardHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenOverlappedByItem);
+    const auto onHeader = io.MousePos.y < layout.min.y + layout.headerHeight;
     if (ImGui::IsItemActivated() && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
         if (io.KeyCtrl || io.KeyShift) {
             if (selection_.contains(node.id))
@@ -1311,62 +1314,44 @@ void GraphEditor::drawNode(app::GraphDocument& graph, const NodeLayout& layout, 
                 selection_.insert(node.id);
         } else if (!selection_.contains(node.id)) {
             selection_ = { node.id };
+            pickedComments_.clear();
         }
         selectedWire_.reset();
-        movingNodes_ = true;
-        moveStartMouse_ = io.MousePos;
-        moveOrigins_.clear();
-        for (const auto& other : graph.editorNodes())
-            if (selection_.contains(other.id))
-                moveOrigins_[other.id] = fractionToWorld(other.position);
-    }
-    if (ImGui::IsItemActive() && movingNodes_ && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 2.0f)) {
-        const ImVec2 delta((io.MousePos.x - moveStartMouse_.x) / s, (io.MousePos.y - moveStartMouse_.y) / s);
-        std::vector<std::pair<std::uint64_t, cydaw::base::Point<float>>> positions;
-        for (const auto& [id, origin] : moveOrigins_) {
-            auto world = ImVec2(origin.x + delta.x, origin.y + delta.y);
-            if (!io.KeyAlt) {
-                world.x = std::round(world.x / (kGridStep * 0.5f)) * kGridStep * 0.5f;
-                world.y = std::round(world.y / (kGridStep * 0.5f)) * kGridStep * 0.5f;
-            }
-            positions.push_back({ id, worldToFraction(world) });
-        }
-        graph.editorMoveNodes(positions, false);
+        beginMove(graph);
     }
     if (ImGui::IsItemDeactivated() && movingNodes_) {
+        if (moved_)
+            endMove(graph);
+        else if (!io.KeyCtrl && !io.KeyShift && ImGui::IsItemHovered())
+            // A plain click on one of several cards picks it alone.
+            selection_ = { node.id };
         movingNodes_ = false;
-        if (ImGui::GetMouseDragDelta(ImGuiMouseButton_Left, 2.0f).x != 0.0f
-            || ImGui::GetMouseDragDelta(ImGuiMouseButton_Left, 2.0f).y != 0.0f) {
-            graph.editorMoveNodes({}, true);
-            if (selection_.size() == 1)
-                droppedNode_ = node.id;
-        }
     }
-    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)
-        && io.MousePos.y < layout.min.y + layout.headerHeight && !node.boundary) {
-        if (node.composite) {
+    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && onHeader && !node.boundary) {
+        if (node.composite)
             pendingEnter_ = node.id;
-        } else {
-            renaming_ = node.id;
-            focusRename_ = true;
-            std::snprintf(renameBuffer_, sizeof(renameBuffer_), "%s", node.title.toRawUTF8());
-        }
+        else
+            startRename(node);
     }
-    if (ImGui::IsItemClicked(ImGuiMouseButton_Right)
-        && io.MousePos.y < layout.min.y+layout.headerHeight
-        && io.MousePos.x > layout.min.x+dp(12) && io.MousePos.x < layout.max.x-dp(12)) {
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Right) && onHeader
+        && io.MousePos.x > layout.min.x + dp(12) && io.MousePos.x < layout.max.x - dp(12)) {
         if (!selection_.contains(node.id))
             selection_ = { node.id };
         contextNode_ = node.id;
         pendingPopup_ = nodeMenuId_;
     }
-    if (ImGui::IsItemHovered() && !node.description.isEmpty()
-        && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)
-        && io.MousePos.y < layout.min.y + layout.headerHeight)
-        ImGui::SetTooltip("%s", node.description.toRawUTF8());
+    if (ImGui::IsItemHovered() && onHeader && !movingNodes_) {
+        if (broken || silent)
+            ImGui::SetTooltip("%s", (here ? found.message : node.problem).toRawUTF8());
+        else if (!node.description.isEmpty()
+                 && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay))
+            ImGui::SetTooltip("%s", node.description.toRawUTF8());
+    }
 
     // Title, and under it what the card is (a module, its class).
     const auto fontScale = std::clamp(view_->zoom, 0.55f, 1.5f);
+    // Its switch: with the pointer on the card, or while it is off.
+    const auto showSwitch = !node.boundary && s > 0.45f && (node.bypassed || (cardHovered && !movingNodes_ && !wire_));
     if (renaming_ && *renaming_ == node.id) {
         ImGui::SetCursorScreenPos(ImVec2(layout.min.x + 4.0f * s, layout.min.y + 3.0f * s));
         ImGui::SetNextItemWidth(layout.max.x - layout.min.x - 8.0f * s);
@@ -1381,8 +1366,8 @@ void GraphEditor::drawNode(app::GraphDocument& graph, const NodeLayout& layout, 
         } else if (ImGui::IsItemDeactivated()) {
             renaming_.reset();
         }
-    } else if (s > 0.3f) {
-        ImGui::PushFont(theme::boldFont(), ui::currentFontBase() * 0.92f * fontScale);
+    } else if (s > 0.24f) {
+        ImGui::PushFont(theme::boldFont(), ui::currentFontBase() * 0.92f * std::clamp(view_->zoom, 0.3f, 1.5f));
         // A graph's own ends, said shortly: the card is narrow.
         auto title = node.boundary ? node.title.toUpperCase() : node.title;
         if (node.boundary) {
@@ -1397,6 +1382,13 @@ void GraphEditor::drawNode(app::GraphDocument& graph, const NodeLayout& layout, 
         }
         const auto textTop = layout.min.y + (layout.headerHeight - ImGui::GetFontSize()) * 0.5f - 1.0f * s;
         auto textLeft = layout.min.x + 9.0f * s;
+        if (broken || silent) {
+            const auto r = ImGui::GetFontSize() * 0.5f;
+            const ImVec2 centre(textLeft + r, layout.min.y + layout.headerHeight * 0.5f - 1.0f * s);
+            list->AddCircleFilled(centre, r, broken ? p.record : p.warn, 20);
+            ui::centredText(list, ImVec2(centre.x - r, centre.y - r), ImVec2(centre.x + r, centre.y + r), p.bg0, "!");
+            textLeft += 2.0f * r + 5.0f * s;
+        }
         if (node.composite && !node.boundary) {
             // A module: a small stack before its name.
             const auto icon = ImVec2(textLeft, textTop + ImGui::GetFontSize() * 0.15f);
@@ -1407,14 +1399,22 @@ void GraphEditor::drawNode(app::GraphDocument& graph, const NodeLayout& layout, 
                                 1.5f * s);
             textLeft += box + 7.0f * s;
         }
-        ui::clippedText(list, ImVec2(textLeft, textTop), layout.max.x - textLeft - 28.0f * s, p.text, title.toRawUTF8());
+        ui::clippedText(list, ImVec2(textLeft, textTop), layout.max.x - textLeft - (showSwitch ? 52.0f : 28.0f) * s,
+                        node.bypassed ? p.textDim : p.text, title.toRawUTF8());
         ImGui::PopFont();
     }
-    // Collapse toggle.
+    // Its switch, then the fold.
     if (!node.boundary && s > 0.45f) {
         const auto buttonSize = layout.headerHeight * 0.72f;
-        ImGui::SetCursorScreenPos(ImVec2(layout.max.x - buttonSize - 4.0f * s, layout.min.y + (layout.headerHeight - buttonSize) * 0.5f));
+        const auto top = layout.min.y + (layout.headerHeight - buttonSize) * 0.5f;
         ImGui::PushFont(nullptr, ui::currentFontBase() * 0.8f * fontScale);
+        if (showSwitch) {
+            ImGui::SetCursorScreenPos(ImVec2(layout.max.x - buttonSize * 2.0f - 6.0f * s, top));
+            if (ui::iconButton(icon::power, node.bypassed ? L("Rallumer (B)", "Switch back on (B)") : L("Éteindre : le son passe sans elle (B)", "Switch off: the sound goes through untouched (B)"),
+                               node.bypassed, p.record, ImVec2(buttonSize, buttonSize)))
+                graph.editorSetBypassed(node.id, !node.bypassed);
+        }
+        ImGui::SetCursorScreenPos(ImVec2(layout.max.x - buttonSize - 4.0f * s, top));
         if (ui::iconButton(node.collapsed ? icon::chevronDown : icon::chevronUp,
                            node.collapsed ? L("Déplier", "Expand") : L("Replier", "Collapse"), false, 0,
                            ImVec2(buttonSize, buttonSize)))
@@ -1431,23 +1431,23 @@ void GraphEditor::drawNode(app::GraphDocument& graph, const NodeLayout& layout, 
                             p.modulation);
         host_.wake(2);
     }
-    if (node.collapsed || node.boundary || s <= 0.35f) {
+    if (node.collapsed || node.boundary || far) {
         ImGui::PopID();
         return;
     }
 
     // The card's display, then its knobs.
-    auto card = graph_layout::content(node);
-    const auto setParameter = [&graph, this](const visual::Param& parameter, const double value) {
+    auto& card = *layout.content;
+    const auto setParameter = [&graph, &node, this](const visual::Param& parameter, const double value) {
         (void) graph.editorSetParameter(parameter.binding, value);
+        scene_.refresh(node.id);
         state_.focused = panel();
     };
     auto top = layout.bodyTop;
     if (card.pane) {
         DeviceSignals::Histories histories;
-        auto live = (inWorkshop() && !simulated_) || showingModulation_ ? visual::Live {} : signals_.live(node.id, histories);
-        const auto cables = graph.editorModulatedParameters();
-        live.modulated = &cables;
+        auto live = levels_ ? signals_.live(node.id, histories) : visual::Live {};
+        live.modulated = &modulated_;
         if (liveValue) {
             live.hasControl = true;
             live.control = *liveValue;
@@ -1470,16 +1470,15 @@ void GraphEditor::drawNode(app::GraphDocument& graph, const NodeLayout& layout, 
         ImGui::PopFont();
         top += (graph_layout::paneHeight + 8.0f) * s;
     }
-    const auto modulated = graph.editorModulatedParameters();
     if (!card.knobs.empty() && s > 0.4f) {
         const auto cardWidth = layout.max.x - layout.min.x;
         const auto gridWidth = static_cast<float>(card.columns) * kKnobCellW * s;
         const auto left = layout.min.x + (cardWidth - gridWidth) * 0.5f;
         ImGui::PushFont(nullptr, ui::currentFontBase() * fontScale);
-        for (std::size_t slot = 0; slot < card.knobs.size(); ++slot) {
-            const auto& parameter = node.parameters[static_cast<std::size_t>(card.knobs[slot])];
-            const auto column = static_cast<int>(slot) % card.columns;
-            const auto row = static_cast<int>(slot) / card.columns;
+        for (std::size_t knob = 0; knob < card.knobs.size(); ++knob) {
+            const auto& parameter = node.parameters[static_cast<std::size_t>(card.knobs[knob])];
+            const auto column = static_cast<int>(knob) % card.columns;
+            const auto row = static_cast<int>(knob) / card.columns;
             ImGui::SetCursorScreenPos(ImVec2(left + column * kKnobCellW * s, top + row * kKnobCellH * s));
             auto value = static_cast<float>(parameter.value);
             ui::KnobStyle style;
@@ -1491,7 +1490,7 @@ void GraphEditor::drawNode(app::GraphDocument& graph, const NodeLayout& layout, 
             style.format = format.c_str();
             const auto unit = parameter.unit.toStdString();
             style.unit = unit.c_str();
-            style.colour = colour;
+            style.colour = node.bypassed ? p.bg5 : colour;
             if (isLogUnit(parameter.unit, parameter.minimum))
                 style.flags |= ui::knobLogarithmic;
             if (parameter.minimum < 0.0 && parameter.maximum > 0.0 && std::abs(parameter.minimum + parameter.maximum) < 1.0e-6)
@@ -1499,12 +1498,12 @@ void GraphEditor::drawNode(app::GraphDocument& graph, const NodeLayout& layout, 
             if (s < 0.62f)
                 style.flags |= ui::knobNoLabel;
             // Where a cable puts the knob now.
-            if (const auto found = modulated.find(parameter.binding); found != modulated.end() && parameter.maximum > parameter.minimum) {
+            if (const auto moved = modulated_.find(parameter.binding); moved != modulated_.end() && parameter.maximum > parameter.minimum) {
                 const auto low = static_cast<float>(parameter.minimum);
                 const auto high = static_cast<float>(parameter.maximum);
                 style.modulation = (style.flags & ui::knobLogarithmic) != 0 && low > 0.0f
-                                       ? std::log(std::max(low, found->second) / low) / std::log(high / low)
-                                       : (found->second - low) / (high - low);
+                                       ? std::log(std::max(low, moved->second) / low) / std::log(high / low)
+                                       : (moved->second - low) / (high - low);
             }
             ImGui::PushID(parameter.binding.toRawUTF8());
             if (ui::knob("##p", &value, static_cast<float>(parameter.minimum), static_cast<float>(parameter.maximum),
@@ -1512,7 +1511,7 @@ void GraphEditor::drawNode(app::GraphDocument& graph, const NodeLayout& layout, 
                 (void) graph.editorSetParameter(parameter.binding, value);
                 state_.focused = panel();
             }
-            valueActions(graph,node,parameter);
+            valueActions(graph, node, parameter);
             if (ImGui::IsItemHovered()) {
                 knobHovered_ = true;
                 ImGui::SetTooltip("%s", parameter.label.toRawUTF8());
@@ -1526,55 +1525,36 @@ void GraphEditor::drawNode(app::GraphDocument& graph, const NodeLayout& layout, 
             list->AddText(ImVec2(layout.max.x - 24.0f * s, layout.max.y - 17.0f * s), p.textFaint, more);
         }
     }
+    // Switched off: its settings stay within reach, under a veil.
+    if (node.bypassed)
+        list->AddRectFilled(ImVec2(layout.min.x, layout.min.y + layout.headerHeight), layout.max, theme::alpha(p.bg1, 0.5f), rounding,
+                            ImDrawFlags_RoundCornersBottom);
     ImGui::PopID();
 }
 
-void GraphEditor::drawComments(app::GraphDocument& graph, ImDrawList* list)
+void GraphEditor::drawMinimap(ImDrawList* list)
 {
-    const auto& p = theme::palette();
-    const auto s = scale();
-    for (const auto& comment : graph.editorComments()) {
-        const auto min = worldToScreen(fractionToWorld(comment.position));
-        const auto max = worldToScreen(fractionToWorld({ comment.position.x + comment.size.x, comment.position.y + comment.size.y }));
-        const auto colour = toImColour(comment.colour);
-        list->AddRectFilled(min, max, theme::alpha(colour, 0.10f), 8.0f * s);
-        list->AddRect(min, max, theme::alpha(colour, 0.45f), 8.0f * s);
-        ImGui::PushFont(theme::boldFont(), ui::currentFontBase() * std::clamp(view_->zoom, 0.6f, 1.6f));
-        list->AddText(ImVec2(min.x + 8.0f * s, min.y + 6.0f * s), theme::alpha(colour, 0.95f), comment.title.toRawUTF8());
-        ImGui::PopFont();
-        cydaw::base::ignoreUnused(p);
-    }
-}
-
-void GraphEditor::drawMinimap(ImDrawList* list, const std::vector<NodeLayout>& layouts)
-{
-    if (layouts.empty())
-        return;
-    const auto& p = theme::palette();
+    const auto& cards = scene_.cards();
     // Only when something is out of view.
-    auto outside = false;
-    for (const auto& layout : layouts)
-        if (layout.min.x < canvasMin_.x || layout.max.x > canvasMax_.x || layout.min.y < canvasMin_.y
-            || layout.max.y > canvasMax_.y)
-            outside = true;
-    if (!outside)
+    if (std::ranges::none_of(cards, [this](const Card& card) {
+            return card.min.x < canvasMin_.x || card.max.x > canvasMax_.x || card.min.y < canvasMin_.y || card.max.y > canvasMax_.y;
+        }))
         return;
+    const auto& p = theme::palette();
     const ImVec2 size(dp(140.0f), dp(84.0f));
     const ImVec2 max(canvasMax_.x - dp(10.0f), canvasMax_.y - dp(10.0f));
     const ImVec2 min(max.x - size.x, max.y - size.y);
     // World bounds of the cards and of the view.
-    auto worldMin = ImVec2(1.0e9f, 1.0e9f);
-    auto worldMax = ImVec2(-1.0e9f, -1.0e9f);
-    for (const auto& layout : layouts) {
-        const auto a = screenToWorld(layout.min);
-        const auto b = screenToWorld(layout.max);
-        worldMin = ImVec2(std::min(worldMin.x, a.x), std::min(worldMin.y, a.y));
-        worldMax = ImVec2(std::max(worldMax.x, b.x), std::max(worldMax.y, b.y));
-    }
     const auto viewMin = screenToWorld(canvasMin_);
     const auto viewMax = screenToWorld(canvasMax_);
-    worldMin = ImVec2(std::min(worldMin.x, viewMin.x), std::min(worldMin.y, viewMin.y));
-    worldMax = ImVec2(std::max(worldMax.x, viewMax.x), std::max(worldMax.y, viewMax.y));
+    auto worldMin = viewMin;
+    auto worldMax = viewMax;
+    const auto cover = [&worldMin, &worldMax](const ImVec2 low, const ImVec2 high) {
+        worldMin = ImVec2(std::min(worldMin.x, low.x), std::min(worldMin.y, low.y));
+        worldMax = ImVec2(std::max(worldMax.x, high.x), std::max(worldMax.y, high.y));
+    };
+    for (const auto& card : cards)
+        cover(screenToWorld(card.min), screenToWorld(card.max));
     const auto extent = ImVec2(std::max(1.0f, worldMax.x - worldMin.x), std::max(1.0f, worldMax.y - worldMin.y));
     const auto mapScale = std::min((size.x - dp(8.0f)) / extent.x, (size.y - dp(8.0f)) / extent.y);
     const auto map = [&](const ImVec2 world) {
@@ -1582,9 +1562,13 @@ void GraphEditor::drawMinimap(ImDrawList* list, const std::vector<NodeLayout>& l
     };
     list->AddRectFilled(min, max, theme::alpha(p.bg1, 0.80f), dp(5.0f));
     list->AddRect(min, max, p.lineStrong, dp(5.0f));
-    for (const auto& layout : layouts)
-        list->AddRectFilled(map(screenToWorld(layout.min)), map(screenToWorld(layout.max)),
-                            selection_.contains(layout.node->id) ? p.accent : toImColour(layout.node->colour), dp(1.5f));
+    for (const auto& comment : scene_.comments())
+        list->AddRectFilled(map(fractionToWorld(comment.position)),
+                            map(fractionToWorld({ comment.position.x + comment.size.x, comment.position.y + comment.size.y })),
+                            theme::alpha(toImColour(comment.colour), 0.25f), dp(1.5f));
+    for (const auto& card : cards)
+        list->AddRectFilled(map(screenToWorld(card.min)), map(screenToWorld(card.max)),
+                            selection_.contains(card.node->id) ? p.accent : toImColour(card.node->colour), dp(1.5f));
     list->AddRect(map(viewMin), map(viewMax), p.text, 0.0f, 1.0f);
     // Click or drag to move the view.
     ImGui::SetCursorScreenPos(min);
@@ -1594,22 +1578,23 @@ void GraphEditor::drawMinimap(ImDrawList* list, const std::vector<NodeLayout>& l
         const ImVec2 world(worldMin.x + (mouse.x - min.x - dp(4.0f)) / mapScale, worldMin.y + (mouse.y - min.y - dp(4.0f)) / mapScale);
         const auto s = scale();
         view_->scroll = ImVec2(world.x - (canvasMax_.x - canvasMin_.x) * 0.5f / s, world.y - (canvasMax_.y - canvasMin_.y) * 0.5f / s);
+        view_->zoomTarget = 0.0f;
         view_->touched = true;
     }
 }
 
-float GraphEditor::frameAll(const std::vector<EditorNode>& nodes, const bool selectionOnly)
+float GraphEditor::frameAll(const bool selectionOnly, const bool whole)
 {
     auto worldMin = ImVec2(1.0e9f, 1.0e9f);
     auto worldMax = ImVec2(-1.0e9f, -1.0e9f);
     auto count = 0;
-    for (const auto& node : nodes) {
-        if (selectionOnly && !selection_.contains(node.id))
+    view_->zoomTarget = 0.0f;
+    for (const auto& card : scene_.cards()) {
+        if (selectionOnly && !selection_.contains(card.node->id))
             continue;
-        const auto world = fractionToWorld(node.position);
+        const auto world = fractionToWorld(card.node->position);
         worldMin = ImVec2(std::min(worldMin.x, world.x), std::min(worldMin.y, world.y));
-        worldMax = ImVec2(std::max(worldMax.x, world.x + graph_layout::width(node)),
-                          std::max(worldMax.y, world.y + graph_layout::height(node)));
+        worldMax = ImVec2(std::max(worldMax.x, world.x + card.size.x), std::max(worldMax.y, world.y + card.size.y));
         ++count;
     }
     if (count == 0) {
@@ -1624,8 +1609,8 @@ float GraphEditor::frameAll(const std::vector<EditorNode>& nodes, const bool sel
     const auto fit = std::min((width - margin * 2.0f) / std::max(1.0f, worldMax.x - worldMin.x),
                               (height - margin * 2.0f) / std::max(1.0f, worldMax.y - worldMin.y));
     // Never so small the cards cannot be read: a wide graph starts at its
-    // inputs and scrolls (the minimap shows the rest).
-    const auto readable = 0.72f;
+    // inputs and scrolls (the minimap shows the rest). F again shows it whole.
+    const auto readable = whole ? 0.1f : 0.72f;
     const auto zoom = std::clamp(fit, readable, 1.2f);
     view_->zoom = zoom;
     const auto centre = ImVec2((worldMin.x + worldMax.x) * 0.5f, (worldMin.y + worldMax.y) * 0.5f);
@@ -1638,99 +1623,6 @@ float GraphEditor::frameAll(const std::vector<EditorNode>& nodes, const bool sel
     return fit;
 }
 
-// ---- Splicing ------------------------------------------------------------------------------------
-
-namespace {
-
-// An audio input and an audio output, both free: a card that can go in a cable.
-bool freeAudioEnds(const app::GraphDocument::EditorNode& node, const std::vector<app::GraphDocument::EditorConnection>& connections,
-                   std::uint64_t& input, std::uint64_t& output)
-{
-    input = output = 0;
-    for (const auto& port : node.ports) {
-        if (port.kind != 0)
-            continue;
-        if (port.input && input == 0)
-            input = port.id;
-        else if (!port.input && output == 0)
-            output = port.id;
-    }
-    if (input == 0 || output == 0)
-        return false;
-    for (const auto& connection : connections)
-        if ((connection.destination == node.id && connection.destinationPort == input)
-            || (connection.source == node.id && connection.sourcePort == output))
-            return false;
-    return true;
-}
-
-} // namespace
-
-void GraphEditor::findSpliceTarget(const std::vector<EditorConnection>& connections, const std::vector<NodeLayout>& layouts)
-{
-    spliceTarget_.reset();
-    const auto id = droppedNode_ ? *droppedNode_ : *selection_.begin();
-    const NodeLayout* card = nullptr;
-    for (const auto& layout : layouts)
-        if (layout.node->id == id)
-            card = &layout;
-    std::uint64_t input = 0;
-    std::uint64_t output = 0;
-    if (card == nullptr || card->node->boundary || !freeAudioEnds(*card->node, connections, input, output))
-        return;
-    const ImVec2 centre((card->min.x + card->max.x) * 0.5f, card->min.y + card->headerHeight * 0.5f);
-    const auto s = scale();
-    auto best = std::max(dp(26.0f), 40.0f * s);
-    const auto cards = indexCards(layouts);
-    for (const auto& connection : connections) {
-        if (connection.kind != 0 || connection.source == id || connection.destination == id)
-            continue;
-        ImVec2 a {};
-        ImVec2 b {};
-        if (!wireEnds(cards, connection, a, b))
-            continue;
-        const auto dx = std::max(50.0f * s, std::abs(b.x - a.x) * 0.5f);
-        const auto closest = ImBezierCubicClosestPointCasteljau(a, ImVec2(a.x + dx, a.y), ImVec2(b.x - dx, b.y), b, centre,
-                                                                 ImGui::GetStyle().CurveTessellationMaxError);
-        const auto distance = std::sqrt(ImLengthSqr(ImVec2(closest.x - centre.x, closest.y - centre.y)));
-        if (distance < best) {
-            best = distance;
-            spliceTarget_ = connection;
-        }
-    }
-}
-
-void GraphEditor::splice(app::GraphDocument& graph, const std::vector<NodeLayout>& layouts)
-{
-    if (!spliceTarget_ || !droppedNode_)
-        return;
-    const auto connections = graph.editorConnections();
-    for (const auto& layout : layouts) {
-        if (layout.node->id != *droppedNode_)
-            continue;
-        std::uint64_t input = 0;
-        std::uint64_t output = 0;
-        if (!freeAudioEnds(*layout.node, connections, input, output))
-            return;
-        const auto target = *spliceTarget_;
-        // The steps the history records: a connect through a converter makes
-        // two (and two when it fails), so they are counted, not assumed.
-        const auto before = graph.editorHistorySteps();
-        graph.editorDisconnect(target.source, target.sourcePort, target.destination, target.destinationPort);
-        auto error = graph.editorConnect(target.source, target.sourcePort, layout.node->id, input);
-        if (error.isEmpty())
-            error = graph.editorConnect(layout.node->id, output, target.destination, target.destinationPort);
-        if (error.isNotEmpty()) {
-            // Put the cable back as it was: exactly the steps taken.
-            for (auto step = graph.editorHistorySteps(); step > before; --step)
-                (void) graph.editorUndo();
-            lastError_ = error;
-            lastErrorTime_ = ImGui::GetTime();
-        }
-        return;
-    }
-}
-
 // ---- Search --------------------------------------------------------------------------------
 
 void GraphEditor::openSearch(const ImVec2 screenPosition, std::optional<PendingWire> wire)
@@ -1738,6 +1630,8 @@ void GraphEditor::openSearch(const ImVec2 screenPosition, std::optional<PendingW
     searchScreen_ = screenPosition;
     searchWorld_ = screenToWorld(screenPosition);
     searchWire_ = wire;
+    searchCable_.reset();
+    searchTypes_.clear();
     searchText_[0] = 0;
     searchHighlight_ = 0;
     focusSearch_ = true;
@@ -1750,9 +1644,14 @@ void GraphEditor::searchPopup(GraphSlot& slot, const std::optional<TrackRef>& tr
     cydaw::base::ignoreUnused(track);
     ImGui::SetNextWindowPos(searchScreen_, ImGuiCond_Appearing);
     ImGui::SetNextWindowSize(ImVec2(dp(360.0f), dp(440.0f)), ImGuiCond_Appearing);
-    if (!ImGui::BeginPopup("##nodeSearch"))
+    if (!ImGui::BeginPopup("##nodeSearch")) {
+        if (pendingPopup_ != searchMenuId_)
+            searchWire_.reset();
         return;
+    }
     auto& graph = slot.graph();
+    if (searchTypes_.empty())
+        searchTypes_ = graph.editorNodeTypes();
     if (searchWire_) {
         const char* kinds[] = { "audio", "MIDI", L("contrôle", "control"), "transport" };
         ImGui::TextColored(theme::vec(kindColour(searchWire_->kind)), "%s %s", L("Nœuds qui acceptent :", "Nodes that accept:"),
@@ -1772,10 +1671,8 @@ void GraphEditor::searchPopup(GraphSlot& slot, const std::optional<TrackRef>& tr
         const EditorNodeType* type;
         int score;
     };
-    static std::vector<EditorNodeType> types;
-    types = graph.editorNodeTypes();
     std::vector<Candidate> candidates;
-    for (const auto& type : types) {
+    for (const auto& type : searchTypes_) {
         if (type.hidden)
             continue;
         // A modulation graph takes values only: no audio, no MIDI.
@@ -1789,6 +1686,13 @@ void GraphEditor::searchPopup(GraphSlot& slot, const std::optional<TrackRef>& tr
         if (searchWire_) {
             const auto& kinds = searchWire_->fromOutput ? type.inputKinds : type.outputKinds;
             if (std::find(kinds.begin(), kinds.end(), searchWire_->kind) == kinds.end())
+                continue;
+        }
+        if (searchCable_) {
+            const auto has = [this](const std::vector<int>& kinds) {
+                return std::find(kinds.begin(), kinds.end(), searchCable_->kind) != kinds.end();
+            };
+            if (!has(type.inputKinds) || !has(type.outputKinds))
                 continue;
         }
         auto score = 1;
@@ -1903,26 +1807,33 @@ void GraphEditor::searchPopup(GraphSlot& slot, const std::optional<TrackRef>& tr
 
     if (chosen != nullptr) {
         const auto key = chosen->key;
-        const auto id = graph.editorAddNode(key, worldToFraction(searchWorld_));
-        if (id != 0) {
-            selection_ = { id };
-            if (searchWire_) {
-                // Connect the new card to the cable that asked for it.
-                for (const auto& node : graph.editorNodes()) {
-                    if (node.id != id)
-                        continue;
-                    for (const auto& port : node.ports) {
-                        if (port.kind != searchWire_->kind || port.input != searchWire_->fromOutput)
-                            continue;
-                        const auto error = searchWire_->fromOutput
-                                               ? graph.editorConnect(searchWire_->node, searchWire_->port, id, port.id)
-                                               : graph.editorConnect(id, port.id, searchWire_->node, searchWire_->port);
-                        if (error.isEmpty())
-                            break;
-                        lastError_ = error;
-                        lastErrorTime_ = ImGui::GetTime();
-                    }
-                }
+        if (searchCable_) {
+            insertOnCable(graph, key, *searchCable_, searchWorld_);
+        } else {
+            // The card and its cable, one edit; its socket where the cable
+            // was dropped.
+            const app::GraphDocument::EditorGroup one(graph);
+            auto at = searchWorld_;
+            if (searchWire_)
+                at = ImVec2(searchWire_->fromOutput ? at.x : at.x - graph_layout::cardWidth, at.y - kHeader - kPortRow * 0.5f - 4.0f);
+            const auto id = graph.editorAddNode(key, worldToFraction(at));
+            if (id != 0)
+                selection_ = { id };
+            if (id != 0 && searchWire_) {
+                // Its first socket that takes the cable.
+                cydaw::base::Text error;
+                for (const auto& node : graph.editorNodes())
+                    if (node.id == id)
+                        for (const auto& port : node.ports) {
+                            if (port.kind != searchWire_->kind || port.input != searchWire_->fromOutput)
+                                continue;
+                            error = searchWire_->fromOutput ? graph.editorConnect(searchWire_->node, searchWire_->port, id, port.id)
+                                                            : graph.editorConnect(id, port.id, searchWire_->node, searchWire_->port);
+                            if (error.isEmpty())
+                                break;
+                        }
+                if (error.isNotEmpty())
+                    refuse(error);
             }
         }
         searchWire_.reset();
@@ -1932,95 +1843,6 @@ void GraphEditor::searchPopup(GraphSlot& slot, const std::optional<TrackRef>& tr
         ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
 }
-
-void GraphEditor::nodeContextMenu(GraphSlot& slot)
-{
-    if (!ImGui::BeginPopup("##nodeMenu"))
-        return;
-    auto& graph = slot.graph();
-    if (contextNode_) {
-        const auto nodes = graph.editorNodes();
-        const auto found = std::find_if(nodes.begin(), nodes.end(), [this](const auto& n) { return n.id == *contextNode_; });
-        if (found != nodes.end()) {
-            ImGui::TextDisabled("%s", found->title.toRawUTF8());
-            ImGui::Separator();
-            if (found->composite
-                && ImGui::MenuItem(inWorkshop() ? L("Ouvrir (éditer son graphe)", "Open (edit its graph)")
-                                                : L("Éditer dans l'atelier", "Edit in the workshop"),
-                                   L("Double-clic", "Double click")))
-                pendingEnter_ = found->id;
-            if (!found->boundary && ImGui::MenuItem(L("Réunir en un périphérique", "Make one device of them"), "Ctrl+G"))
-                groupSelection(slot);
-            if (!found->boundary && ImGui::MenuItem(L("Renommer", "Rename"), found->composite ? nullptr : L("Double-clic", "Double click"))) {
-                renaming_ = found->id;
-                focusRename_ = true;
-                std::snprintf(renameBuffer_, sizeof(renameBuffer_), "%s", found->title.toRawUTF8());
-            }
-            if (!found->boundary && ImGui::MenuItem(L("Dupliquer", "Duplicate"), "Ctrl+D")) {
-                const auto copies = graph.editorDuplicate({ selection_.begin(), selection_.end() });
-                selection_ = { copies.begin(), copies.end() };
-            }
-            if (!found->boundary && ImGui::MenuItem(found->collapsed ? L("Déplier", "Expand") : L("Replier", "Collapse")))
-                graph.editorSetCollapsed(found->id, !found->collapsed);
-            if (found->alias.isNotEmpty() && ImGui::MenuItem(L("Nom d'origine", "Original name")))
-                graph.editorSetAlias(found->id, {});
-            ImGui::Separator();
-            if (!found->boundary && ImGui::MenuItem(L("Supprimer", "Delete"), L("Suppr", "Del"))) {
-                graph.editorRemoveNodes({ selection_.begin(), selection_.end() });
-                selection_.clear();
-            }
-            if (found->boundary)
-                ImGui::TextDisabled("%s", L("Entrée ou sortie de la piste : toujours présente.", "Track input or output: always present."));
-        }
-    }
-    ImGui::EndPopup();
-}
-
-void GraphEditor::handleKeys(GraphSlot& slot)
-{
-    auto& io = ImGui::GetIO();
-    if (io.WantTextInput || renaming_)
-        return;
-    auto& graph = slot.graph();
-    if (ImGui::IsKeyPressed(ImGuiKey_Tab, false))
-        openSearch(ImGui::IsMousePosValid() ? io.MousePos : ImVec2((canvasMin_.x + canvasMax_.x) * 0.5f, canvasMin_.y + dp(60.0f)),
-                   std::nullopt);
-    if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) {
-        if (selectedWire_) {
-            graph.editorDisconnect(selectedWire_->source, selectedWire_->sourcePort, selectedWire_->destination,
-                                   selectedWire_->destinationPort);
-            selectedWire_.reset();
-        } else if (!selection_.empty()) {
-            graph.editorRemoveNodes({ selection_.begin(), selection_.end() });
-            selection_.clear();
-        }
-    }
-    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_D, false) && !selection_.empty()) {
-        const auto copies = graph.editorDuplicate({ selection_.begin(), selection_.end() });
-        selection_ = { copies.begin(), copies.end() };
-    }
-    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_A, false))
-        for (const auto& node : graph.editorNodes())
-            selection_.insert(node.id);
-    if (!io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_F, false)) {
-        frameAll(graph.editorNodes(), !selection_.empty());
-        view_->touched = !selection_.empty();
-    }
-    if (!io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_A, false)) {
-        graph_layout::arrange(graph);
-        view_->framed = false;
-    }
-    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_G, false))
-        groupSelection(slot);
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-        // Nothing picked: out of the device open, one level up.
-        if (selection_.empty() && !selectedWire_ && inWorkshop())
-            studio_.leaveWorkshopDevice();
-        selection_.clear();
-        selectedWire_.reset();
-    }
-}
-
 
 void GraphEditor::promoteValue(app::GraphDocument& graph, std::uint64_t node, std::uint64_t port,
     const cydaw::base::Text& binding, bool input)
@@ -2050,7 +1872,8 @@ void GraphEditor::drawDetails()
     auto* slot = inWorkshop() ? studio_.workshopGraph() : (state_.selectedTrack ? trackSlot(*state_.selectedTrack) : nullptr);
     if (!slot || currentGraph_ != slot) { ImGui::TextDisabled("%s",L("Choisissez un nœud.","Pick a node.")); return; }
     auto& graph = slot->graph();
-    const auto nodes = graph.editorNodes();
+    readScene(*slot);
+    const auto& nodes = scene_.nodes();
     auto chosen = std::find_if(nodes.begin(),nodes.end(),[this](const auto& n){return selection_.contains(n.id);});
     if (chosen == nodes.end()) {
         ui::sectionTitle(L("Sélection","Selection"));
@@ -2162,7 +1985,8 @@ void GraphEditor::drawPorts()
         }
     }
     ImGui::Separator();
-    for(const auto& n:slot->graph().editorNodes()) if(n.boundary) {
+    readScene(*slot);
+    for(const auto& n:scene_.nodes()) if(n.boundary) {
         ImGui::PushID(static_cast<int>(n.id));
         if(ImGui::Selectable(n.title.toRawUTF8(),selection_.contains(n.id))) selection_={n.id};
         for(const auto& p:n.ports) if(p.category.isNotEmpty()) ImGui::TextDisabled("%s",p.category.toRawUTF8());

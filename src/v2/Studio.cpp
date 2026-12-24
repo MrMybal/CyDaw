@@ -606,13 +606,18 @@ void Studio::graphChanged(GraphSlot& slot, const bool structural)
         virtualIoChanged();
     else
         dirty_ = true;
+    // Cards moved, folded or commented: the same sound.
+    const auto heard = slot.soundChanged() || !structural;
     if (const auto track = owner) {
         // The instrument the workshop edits is this track's graph.
         if (workshop_ && workshop_->own == nullptr && workshop_->track && *workshop_->track == *track)
             workshop_->unsaved = true;
-        (void) publishGraph(*track, structural);
+        if (heard)
+            (void) publishGraph(*track, structural);
         return;
     }
+    if (!heard)
+        return;
     for (auto& [id, bus] : buses_)
         if (bus.graph.get() == &slot)
             (void) engine_.setVirtualBusGraph(id, slot.graph().nativeDspGraph());
@@ -1008,6 +1013,8 @@ base::Result Studio::renderArrangement(const std::shared_ptr<app::ArrangementRen
         return Result::fail(ui::Ls("Un enregistrement ou un rendu est en cours", "Recording or rendering is in progress"));
     if (job->ranges.empty() || job->ranges.size() > 64 || job->destination == base::File {})
         return Result::fail(ui::Ls("Sélectionnez une plage à rendre", "Select a range to render"));
+    // A render is the whole sound, whatever card is listened to.
+    stopListening();
     if (!job->stems)
         job->format = app::ArrangementRender::formatOf(job->destination);
     if (job->sourceJobId.isNotEmpty())
@@ -1505,10 +1512,20 @@ cydaw::base::Result Studio::publishGraph(const TrackRef& track, const bool struc
         return cydaw::base::Result::fail(ui::Ls("Piste introuvable", "No such track"));
     auto& graph = slot->graph();
     auto result = cydaw::base::Result::ok();
+    // An edit that does not compile: what played goes on, the reason shown.
+    const auto keepSound = [slot, &graph] {
+        const auto refused = cydaw::base::Result::fail(slot->problem().message);
+        graph.setDspCompilationStatus(refused, 0);
+        slot->setLastCompileError(refused.getErrorMessage());
+        return refused;
+    };
     if (track.isBus()) {
         // A virtual input's or output's effects.
         auto native = graph.nativeDspGraph();
+        if (!slot->plays(graph.nativeDspProblem()))
+            return keepSound();
         attachReplacerInstruments(track, native);
+        (void) applyListening(*slot, native);
         result = engine_.updateVirtualBusGraphParameters(track.bus, native);
         if (result.failed())
             result = engine_.setVirtualBusGraph(track.bus, native);
@@ -1519,14 +1536,20 @@ cydaw::base::Result Studio::publishGraph(const TrackRef& track, const bool struc
     if (track.master) {
         // Into the master's output, before its fader.
         auto native = graph.nativeDspGraph();
+        if (!slot->plays(graph.nativeDspProblem()))
+            return keepSound();
         attachReplacerInstruments(track, native);
+        (void) applyListening(*slot, native);
         result = engine_.updateMasterNativeDspParameters(native);
         if (result.failed())
             result = engine_.setMasterNativeDspGraph(native);
         graph.setDspCompilationStatus(result, native.nodes.size());
     } else if (!track.midi) {
         auto native = graph.nativeDspGraph();
+        if (!slot->plays(graph.nativeDspProblem()))
+            return keepSound();
         attachReplacerInstruments(track, native);
+        (void) applyListening(*slot, native);
         if (track.audioIndex < audioTracks_.size() && audioTracks_[track.audioIndex].modulationActive)
             modulateNativeGraph(audioTracks_[track.audioIndex], native);
         // Values only when the shape is the same; the engine refuses a
@@ -1543,7 +1566,10 @@ cydaw::base::Result Studio::publishGraph(const TrackRef& track, const bool struc
         engine::PolySynthGraphPlan plan;
         const auto compiled = graph.compilePolySynthGraph(plan);
         auto chain = graph.nativeDspGraph();
+        if (!slot->plays(graph.nativeDspProblem()))
+            return keepSound();
         attachReplacerInstruments(track, chain);
+        (void) applyListening(*slot, chain);
         result = engine_.setMidiTrackRackPad(track.midiId, static_cast<std::size_t>(track.pad), plan, chain);
         if (compiled.failed())
             result = compiled;
@@ -1553,13 +1579,16 @@ cydaw::base::Result Studio::publishGraph(const TrackRef& track, const bool struc
     } else {
         engine::PolySynthGraphPlan plan;
         const auto compiled = graph.compilePolySynthGraph(plan);
+        auto chain = graph.nativeDspGraph();
+        if (!slot->plays(graph.nativeDspProblem()))
+            return keepSound();
         if (compiled.wasOk())
             (void) engine_.setMidiTrackInstrumentGraph(track.midiId, plan);
         // Its pads or layers sound only while its instrument is their container.
         publishPadMixes(track);
         engine_.setMidiTrackVoiceModulations(track.midiId, graph.editorVoiceModulations());
-        auto chain = graph.nativeDspGraph();
         attachReplacerInstruments(track, chain);
+        (void) applyListening(*slot, chain);
         result = engine_.updateMidiTrackEffectParameters(track.midiId, chain);
         if (result.failed())
             result = engine_.setMidiTrackEffectGraph(track.midiId, chain);
@@ -1714,6 +1743,78 @@ cydaw::base::Result Studio::setReplacerInstrument(const TrackRef& owner, const s
                 engine::container::instrumentGenerator);
     dirty_ = true;
     return publishGraph(ref, true);
+}
+
+// Where a card's sound comes out in the engine's graph: itself, the last of
+// what a device is made of, or what comes into the track. 0: nowhere.
+std::uint64_t Studio::listenedNode(const GraphSlot& slot, const engine::NativeDspGraph& native, const std::uint64_t card)
+{
+    const auto spans = slot.graph().nativeSpansOf(native);
+    if (const auto span = spans.find(card); span != spans.end()) {
+        const auto& exits = span->second.exits;
+        return exits.empty() ? 0 : std::ranges::find(exits, card) != exits.end() ? card : exits.front();
+    }
+    const auto cards = slot.graph().editorNodes();
+    const auto input = [](const auto& node) { return node.typeKey.startsWith("graph-audio-input"); };
+    const auto found = std::ranges::find_if(cards, [card](const auto& node) { return node.id == card; });
+    if (found == cards.end() || !input(*found) || std::ranges::count_if(cards, input) != 1)
+        return 0;
+    const auto in = std::ranges::find_if(native.nodes, [](const auto& node) { return node.kind == engine::NativeDspNodeKind::input; });
+    return in != native.nodes.end() ? in->id : 0;
+}
+
+bool Studio::applyListening(const GraphSlot& slot, engine::NativeDspGraph& native) const
+{
+    if (listening_.slot != &slot || listening_.node == 0)
+        return false;
+    const auto from = listenedNode(slot, native, listening_.node);
+    if (from == 0)
+        return false;
+    // The card itself runs under its own number, its sockets under theirs.
+    const auto itself = from == listening_.node;
+    engine::NativeDspConnection wire { from, native.outputNodeId };
+    for (const auto& cable : native.connections) {
+        if (cable.destination == native.outputNodeId)
+            wire.destinationPort = cable.destinationPort;
+        if (cable.source == from && wire.sourcePort == 0)
+            wire.sourcePort = cable.sourcePort;
+    }
+    if (itself && listening_.port != 0)
+        wire.sourcePort = listening_.port;
+    std::erase_if(native.connections, [&native](const auto& cable) { return cable.destination == native.outputNodeId; });
+    native.connections.push_back(wire);
+    return true;
+}
+
+void Studio::republish(const GraphSlot& slot)
+{
+    if (&slot == workshopRoot() && simulatorActive_)
+        publishSimulation(true);
+    if (const auto track = trackOf(slot))
+        (void) publishGraph(*track, true);
+}
+
+bool Studio::listenAt(GraphSlot& slot, const std::uint64_t node, const std::uint64_t port)
+{
+    if (&slot != workshopRoot() && !trackOf(slot))
+        return false;
+    if (engine_.isMasterExporting() || activeRender() != nullptr)
+        return false;
+    if (listening_.slot != nullptr && listening_.slot != &slot)
+        stopListening();
+    if (listenedNode(slot, slot.graph().nativeDspGraph(), node) == 0)
+        return false;
+    listening_ = { &slot, node, port };
+    republish(slot);
+    return true;
+}
+
+void Studio::stopListening()
+{
+    const auto was = std::exchange(listening_, {});
+    // It may have gone with its track.
+    if (was.slot != nullptr && (was.slot == workshopRoot() || trackOf(*was.slot)))
+        republish(*was.slot);
 }
 
 void Studio::attachReplacerInstruments(const TrackRef& track, engine::NativeDspGraph& native)
@@ -4084,18 +4185,27 @@ void Studio::publishSimulation(const bool force)
     auto* root = workshopRoot();
     if (root == nullptr || !simulatorActive_)
         return;
-    if (!force && root == simulatedSlot_ && root->revision() == simulatedRevision_)
+    if (!force && root == simulatedSlot_ && root->graph().editorSoundSerial() == simulatedSerial_)
         return;
     const auto sameDevice = root == simulatedSlot_ && simulatedInstrument_ == workshop_->instrument;
     simulatedSlot_ = root;
-    simulatedRevision_ = root->revision();
+    simulatedSerial_ = root->graph().editorSoundSerial();
     simulatedInstrument_ = workshop_->instrument;
     auto& graph = root->graph();
-    const auto chain = graph.nativeDspGraph();
+    auto chain = graph.nativeDspGraph();
+    engine::PolySynthGraphPlan plan;
+    const auto compiled = workshop_->instrument ? graph.compilePolySynthGraph(plan) : cydaw::base::Result::ok();
+    // As on a track: an edit that does not compile leaves the sound as it was.
+    const auto plays = root->plays(graph.nativeDspProblem());
+    root->setLastCompileError(root->problem().kind == GraphSlot::Problem::Kind::broken ? root->problem().message
+                              : compiled.failed()                                      ? compiled.getErrorMessage()
+                                                                                       : cydaw::base::Text());
+    if (!plays && sameDevice)
+        return;
+    (void) applyListening(*root, chain);
     if (workshop_->instrument) {
-        engine::PolySynthGraphPlan plan;
-        (void) graph.compilePolySynthGraph(plan);
-        (void) engine_.setSimulationInstrument(plan, chain, graph.editorVoiceModulations());
+        if (compiled.wasOk() || !sameDevice)
+            (void) engine_.setSimulationInstrument(plan, chain, graph.editorVoiceModulations());
         return;
     }
     // Values only when the shape held; compiled again otherwise.
@@ -6657,6 +6767,7 @@ bool Studio::moveTrack(const TrackRef& track, const int delta)
 
 void Studio::clearSession()
 {
+    listening_ = {};
     if (engine_.isMasterExporting())
         engine_.cancelMasterExport();
     if (pendingFreeze_)
@@ -7483,6 +7594,9 @@ void Studio::watchSoundCard()
 void Studio::tick()
 {
     GraphSlot::processPending();
+    // The graph listened to went with its track or its device.
+    if (listening_.slot != nullptr && listening_.slot != workshopRoot() && !trackOf(*listening_.slot))
+        listening_ = {};
     engine_.pollPluginWorkers();
     // A knob turned in a plug-in's own window is a change to save. Not what
     // they say of themselves just after a project gave them their settings.

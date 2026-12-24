@@ -240,6 +240,7 @@ private:
 // calls recordSpot() the item just drawn, in the main window's coordinates
 // (those ui_input takes); the latest drawing wins.
 void setSpotRecording(bool on);
+[[nodiscard]] bool spotRecordingOn();
 void recordSpot(const std::string& key);
 [[nodiscard]] std::vector<LearnSpot> recordedSpots();
 // The frame's spots, for the overlay (taken: the next frame starts empty).

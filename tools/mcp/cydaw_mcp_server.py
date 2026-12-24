@@ -1739,6 +1739,45 @@ TOOLS = [
                         "required": ["track", "key"]},
     },
     {
+        "name": "graph_edit",
+        "description": ("Les gestes de l'editeur de graphe ; chacun fait un seul pas d'annulation et s'entend sans couper le son. "
+                        "Un cable = source + destination (et sourcePort / destinationPort s'il y en a plusieurs). action : "
+                        "status (ce qui ne va pas et sur quelle carte, commentaires, cartes, carte ecoutee) ; "
+                        "insert (key : une carte neuve sur le cable) ; splice (nodeId : une carte deja posee sur le cable) ; "
+                        "move_cable (node, port, end = source|destination) ; cut (ce cable seul) ; "
+                        "move_socket (nodeId, port, input, node, toPort) et cut_socket (nodeId, port, input) : tous les cables d'une prise ; "
+                        "remove (nodeIds, keepCables : ce qui entrait est relie a ce qui sortait) ; "
+                        "copy / cut_cards (nodeIds, commentIds), paste (x, y ; dans ce graphe ou un autre), duplicate (nodeIds) ; "
+                        "move (nodeIds, dx, dy) ; align (nodeIds, how) ; bypass (nodeIds, on) ; "
+                        "comment (commentId ou rien pour un nouveau, title, x, y, width, height, colour #rrggbb) ; "
+                        "points (points = [[x, y], ...] par ou passe le cable) ; "
+                        "listen (nodeId : cette carte seule ; 0 : tout le graphe)."),
+        "inputSchema": {"type": "object",
+                        "properties": {"track": TRACK,
+                                       "action": {"type": "string",
+                                                  "enum": ["status", "insert", "splice", "move_cable", "cut", "move_socket",
+                                                           "cut_socket", "remove", "copy", "cut_cards", "paste", "duplicate",
+                                                           "move", "align", "bypass", "comment", "points", "listen"]},
+                                       "source": {"type": "integer"}, "destination": {"type": "integer"},
+                                       "sourcePort": {"type": "integer"}, "destinationPort": {"type": "integer"},
+                                       "key": {"type": "string"},
+                                       "nodeId": {"type": "integer"},
+                                       "nodeIds": {"type": "array", "items": {"type": "integer"}},
+                                       "commentId": {"type": "string"},
+                                       "commentIds": {"type": "array", "items": {"type": "string"}},
+                                       "node": {"type": "integer"}, "port": {"type": "integer"}, "toPort": {"type": "integer"},
+                                       "input": {"type": "boolean"}, "end": {"type": "string", "enum": ["source", "destination"]},
+                                       "keepCables": {"type": "boolean"}, "on": {"type": "boolean"},
+                                       "how": {"type": "string", "enum": ["left", "right", "top", "bottom", "column", "row",
+                                                                          "spread_across", "spread_down", "level"]},
+                                       "title": {"type": "string"}, "colour": {"type": "string"},
+                                       "x": {"type": "number"}, "y": {"type": "number"},
+                                       "dx": {"type": "number"}, "dy": {"type": "number"},
+                                       "width": {"type": "number"}, "height": {"type": "number"},
+                                       "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}}},
+                        "required": ["track", "action"]},
+    },
+    {
         "name": "add_comment",
         "description": "Pose un commentaire dans le graphe (title, text, x, y, width, height en 0..1).",
         "inputSchema": {"type": "object",
@@ -2390,7 +2429,7 @@ class DawUnavailable(Exception):
 # The graph commands edit a track's modulation graph with "graph": "modulation".
 for _tool in TOOLS:
     if _tool["name"] in ("get_track_graph", "add_node", "connect", "disconnect", "set_node_parameter", "describe_node",
-                         "remove_node", "set_node"):
+                         "remove_node", "set_node", "graph_edit"):
         _tool["inputSchema"]["properties"]["graph"] = {
             "type": "string", "description": "modulation : le graphe de modulation de la piste (LFO, macros, calculs)"}
 

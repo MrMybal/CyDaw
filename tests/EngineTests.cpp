@@ -693,14 +693,18 @@ void cardsGoOnInANewGraph()
     {
         // An id given out for one graph alone may be another card's in the
         // next: what it held is not handed on. Nor to another kind.
+        // The one that goes is heard until it has faded, then nothing is.
+        constexpr int fading = 8;
         NativeDspRuntime runtime;
         start(runtime, chain({ delay }, 3));
-        expect(runtime.setGraph(chain({ delay }, 4)).wasOk() && loudest(play(runtime, 60, false)) == 0.0f,
-               "new graph: a generated id keeps nothing");
+        expect(runtime.setGraph(chain({ delay }, 4)).wasOk(), "new graph: a generated id compiles");
+        (void) play(runtime, fading, false);
+        expect(loudest(play(runtime, 60, false)) == 0.0f, "new graph: a generated id keeps nothing");
         (void) play(runtime, 40, true);
         auto other = node(3, Kind::pingPongDelay);
-        expect(runtime.setGraph(chain({ other })).wasOk() && loudest(play(runtime, 60, false)) == 0.0f,
-               "new graph: another kind keeps nothing");
+        expect(runtime.setGraph(chain({ other })).wasOk(), "new graph: another kind compiles");
+        (void) play(runtime, fading, false);
+        expect(loudest(play(runtime, 60, false)) == 0.0f, "new graph: another kind keeps nothing");
     }
     {
         // Its knobs are the new graph's, even those a cable moved before.

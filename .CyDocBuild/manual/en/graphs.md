@@ -8,7 +8,7 @@ kind: guide
 previous: workshop
 next: interface-design
 section: Manual / Create devices
-revision: b27d3c38e31b8282
+revision: 9188764fdccc41dc
 ---
 
 ## Overview {#overview}
@@ -24,9 +24,30 @@ Graph shows how audio, notes and control values travel through a device. Stable 
 
 
 ## Build and navigate {#editing}
-Add nodes from the tree, Tab/search or a double-click. Compatible-node search can open when a cable is released in empty space. Connect output to input of the correct type. Audio, MIDI, Value, Trigger, Transport and Analysis carry different data; inspect channel count and control meaning, not only socket colour. Use explicit conversion nodes where required. Delete mistaken connections rather than piling compensating routes on top.
+Add nodes from the tree, Tab/search or a double-click. Connect output to input of the correct type: the wire is caught by the nearest socket that takes it, and one dropped on a card finds its socket. An input holds a single cable: a new one replaces it. Audio, MIDI, Value, Trigger, Transport and Analysis carry different data; inspect channel count and control meaning, not only socket colour. A sound drawn to a control socket is given the node that converts it. Delete mistaken connections rather than piling compensating routes on top.
+
+| Gesture | Result |
+| --- | --- |
+| Drop a cable in empty space | Search among the nodes that take it; the one picked is connected. |
+| Drag a card onto a cable | It goes in there. |
+| Right click a cable | Insert a node, listen there, straighten or cut it. |
+| Drag a cable / double-click it | Bend it through a point / add a point; double-click a point to remove it. |
+| Drag a connected input | Take the end of its cable back. |
+| Ctrl+drag a socket / Alt+click | Move all its cables / cut them. |
+| Shift+Del | Delete the card and keep the link. |
+| Ctrl+C, X, V, D | Copy, cut, paste (into another graph too), duplicate. |
+| Shift+W, S, A, D / Q | Align top, bottom, left, right / straighten cables. |
+| C | Comment around the cards picked; dragging its title takes them along. |
+| B / S / F2 | Switch the card off / hear it alone / rename it. |
+
+The keyboard button of the graph's bar lists all these gestures. Each is undone in one step with Ctrl+Z.
 
 Pan/zoom the canvas, frame content and arrange selected structures using the graph tools. Selection Details follows the node. Enter a nested graph with its open action and use breadcrumb/back or Escape to return. Ctrl+G groups selected cards into a device; inspect the boundary ports this creates.
+
+## Edit while it plays {#live}
+The graph can be changed without stopping the sound. A cable added, cut or moved fades over 20 ms; whatever did not change carries on, with its echoes, envelopes and held notes. If a change leaves the graph impossible to play, the sound from before goes on: the card at fault is outlined in red and the bar says why. A card outlined in orange is not an error, but nothing reaches the output any more.
+
+The level shows on the cable under the pointer and on those of the cards picked. Hear alone (S) lets one card's sound out; an export always holds the whole graph.
 
 ## Create a graph interface {#exposure}
 In Details, Expose controls whether a parameter/port is presented on the device boundary. Add your own typed graph inputs/outputs in E/S; name and categorise them rather than exposing every internal value. Create Input promotes a value to a typed external input and connects it. Create Variable creates a named local constant preserving value, unit and range. Disconnect an occupied input before promoting it.

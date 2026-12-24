@@ -11,6 +11,7 @@
 #include "SoundModelFile.h"
 #include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <cmath>
 #include <cydaw/base/Character.h>
 #include <cydaw/base/Properties.h>
@@ -26,6 +27,7 @@
 #include <cydaw/integration/AudioFiles.h>
 #include <iterator>
 #include <limits>
+#include <string_view>
 #include <tuple>
 #include <unordered_set>
 namespace cydaw::app {
@@ -3071,6 +3073,24 @@ GraphDocument::nativeSpansOf(
   for (const auto &node : native.nodes)
     if (!isControlOnlyNativeKind(node.kind))
       audioNodes.emplace(node.id, node.kind);
+  // The nodes a card's settings ("node.N.") turn, each setting read once.
+  std::map<std::uint64_t, std::set<std::uint64_t>> turned;
+  if (exportCache_.has_value())
+    for (const auto &parameter : exportCache_->publishedParameters) {
+      constexpr std::string_view prefix = "node.";
+      const std::string_view key = parameter.key;
+      if (!key.starts_with(prefix))
+        continue;
+      std::uint64_t card{};
+      const auto *const end = key.data() + key.size();
+      const auto read = std::from_chars(key.data() + prefix.size(), end, card);
+      if (read.ec != std::errc{} || read.ptr == end || *read.ptr != '.')
+        continue;
+      if (const auto node = audioNodes.find(parameter.targetNodeId);
+          node != audioNodes.end() && node->second != Kind::input &&
+          node->second != Kind::output)
+        turned[card].insert(parameter.targetNodeId);
+    }
   for (const auto &card : nodes_) {
     // The graph's own inputs and outputs are not devices; the ids the
     // compiler generates for them can even be a boundary card's.
@@ -3086,16 +3106,8 @@ GraphDocument::nativeSpansOf(
       instrument = found->second == Kind::input;
       members.insert(card.id);
     }
-    if (exportCache_.has_value()) {
-      const auto prefix =
-          "node." + cydaw::base::Text(static_cast<std::int64_t>(card.id)) + ".";
-      for (const auto &parameter : exportCache_->publishedParameters)
-        if (cydaw::base::Text(parameter.key).startsWith(prefix) &&
-            audioNodes.contains(parameter.targetNodeId) &&
-            audioNodes.at(parameter.targetNodeId) != Kind::input &&
-            audioNodes.at(parameter.targetNodeId) != Kind::output)
-          members.insert(parameter.targetNodeId);
-    }
+    if (const auto found = turned.find(card.id); found != turned.end())
+      members.insert(found->second.begin(), found->second.end());
     if (members.empty())
       continue;
     EditorNativeSpan span;
@@ -3130,12 +3142,16 @@ GraphDocument::nativeSpansOf(
   }
   return spans;
 }
+GraphDocument::GraphProblem GraphDocument::nativeDspProblem() const {
+  return exportCache_.has_value() ? exportCache_->problem : GraphProblem{};
+}
 cydaw::engine::NativeDspGraph GraphDocument::exportedNativeGraph() const {
   const auto signature = structuralSignature();
   if (exportCache_.has_value() && exportCacheSignature_ == signature) {
     auto graph = exportCache_->nativeGraph;
     if (patchNativeGraphParameters(graph)) {
       exportCache_->nativeGraph = graph;
+      exportCacheSound_ = editorSoundSerial();
       exportCacheProfile_ = "hit";
       return graph;
     }
@@ -3145,6 +3161,7 @@ cydaw::engine::NativeDspGraph GraphDocument::exportedNativeGraph() const {
   }
   exportCache_ = runtimeGraphExport();
   exportCacheSignature_ = signature;
+  exportCacheSound_ = editorSoundSerial();
   ++exportRebuilds_;
   return exportCache_->nativeGraph;
 }
@@ -3329,7 +3346,12 @@ GraphDocument::RuntimeGraphExport GraphDocument::runtimeGraphExport() const {
     rootParameters = root.parameters;
   }
   const auto exportDefinitions = exportSince();
-  result.compilationResult = compilePolySynthGraph(result.instrumentPlan);
+  result.compilationResult =
+      compilePolySynthGraph(result.instrumentPlan, definitions);
+  if (result.compilationResult.failed() &&
+      rootRole == cydaw::graph::GraphRole::instrument)
+    result.problem =
+        instrumentProblem(result.compilationResult.getErrorMessage());
   const auto exportPoly = exportSince();
   if (result.compilationResult.wasOk() && result.instrumentPlan.enabled) {
     // The polyphonic renderer owns the MIDI -> audio portion. Represent
@@ -3361,7 +3383,8 @@ GraphDocument::RuntimeGraphExport GraphDocument::runtimeGraphExport() const {
     const auto reportsAudioCompilation =
         rootRole != cydaw::graph::GraphRole::instrument && rootHasAudioOutput;
     const auto reportTypedFailure =
-        [&result, reportsAudioCompilation](const auto &validation) {
+        [&result, reportsAudioCompilation](const auto &validation,
+                                           const std::uint64_t card) {
           if (!reportsAudioCompilation || validation.ok())
             return;
           const auto message =
@@ -3369,10 +3392,33 @@ GraphDocument::RuntimeGraphExport GraphDocument::runtimeGraphExport() const {
                   ? cydaw::base::Text("Typed Graph compilation failed")
                   : cydaw::base::Text(validation.issues.front().message);
           result.compilationResult = cydaw::base::Result::fail(message);
+          result.problem = {GraphProblem::Kind::broken, message, card};
+          // An output nothing reaches is a graph that says nothing: the one
+          // failure that is also an answer.
+          const auto unplugged = [](const auto &issue) {
+            return issue.code ==
+                       cydaw::graph::ValidationCode::invalidConnection &&
+                   !issue.nodeId.has_value() && issue.portId.has_value();
+          };
+          if (!validation.issues.empty() &&
+              std::ranges::all_of(validation.issues, unplugged))
+            result.problem = silentProblem(*validation.issues.front().portId);
         };
     if (!definitions.empty()) {
       cydaw::graph::GraphLibrary library;
-      const auto installed = library.installBatch(std::move(definitions));
+      cydaw::graph::ValidationResult installed;
+      // Checked just before, if nothing at all differs.
+      auto checked = std::exchange(checkedLibrary_, std::nullopt);
+      if (checked.has_value() &&
+          std::ranges::equal(definitions, checked->second,
+                             [&checked](const auto &definition,
+                                        const auto &reference) {
+                               return definition.reference == reference &&
+                                      checked->first.holds(definition);
+                             }))
+        library = std::move(checked->first);
+      else
+        installed = library.installBatch(std::move(definitions));
       if (installed.ok()) {
         auto compiled = cydaw::engine::compileGraphDefinitionToNativeDsp(
             library, rootReference);
@@ -3389,10 +3435,10 @@ GraphDocument::RuntimeGraphExport GraphDocument::runtimeGraphExport() const {
               std::move(compiled.controlTelemetryTargets);
           compiledTypedGraph = true;
         } else {
-          reportTypedFailure(compiled.validation);
+          reportTypedFailure(compiled.validation, compiled.failedCard);
         }
       } else {
-        reportTypedFailure(installed);
+        reportTypedFailure(installed, 0);
       }
     }
     // Keep project playback recoverable while legacy or third-party
@@ -3556,22 +3602,28 @@ cydaw::engine::NativeDspGraph GraphDocument::buildNativeDspGraph(
             graph.connections.push_back(
                 {sourceId, destinationId, sourcePort, destinationPort});
       };
-  const auto addPassthrough = [&graph, &generatedId]() {
+  // The key of a card inside the one whose key is `inside`: the same at each
+  // compilation (NativeDspNode::key), as the typed compiler gives it.
+  using cydaw::engine::nativeDspNodeKey;
+  const auto addPassthrough = [&graph, &generatedId](const std::uint64_t key) {
     const auto id = generatedId++;
     graph.nodes.push_back({id, Kind::passthrough, {}});
+    graph.nodes.back().key = key;
     return Expansion{{id}, {id}, {}};
   };
 
-  std::function<Expansion(const SavedModule &, cydaw::base::TextList &)>
+  std::function<Expansion(const SavedModule &, cydaw::base::TextList &,
+                          std::uint64_t)>
       expandModule;
   expandModule = [this, &graph, &generatedId, &kindForType, &connectExpansions,
                   &addPassthrough, &expandModule](
                      const SavedModule &module,
-                     cydaw::base::TextList &expansionStack) -> Expansion {
+                     cydaw::base::TextList &expansionStack,
+                     const std::uint64_t inside) -> Expansion {
     // A cycle, or devices inside devices past what any real graph holds
     // (a crafted file multiplying them): passed through.
     if (expansionStack.contains(module.key) || graph.nodes.size() >= 65'536)
-      return addPassthrough();
+      return addPassthrough(inside);
     expansionStack.add(module.key);
 
     std::unordered_map<NodeId, Expansion> expandedChildren;
@@ -3589,11 +3641,13 @@ cydaw::engine::NativeDspGraph GraphDocument::buildNativeDspGraph(
       audioChildren.insert(child.id);
       // Switched off inside the device: its sound goes through as is.
       if (child.bypassed && hasAudioInput && hasAudioOutput) {
-        expandedChildren.emplace(child.id, addPassthrough());
+        expandedChildren.emplace(
+            child.id, addPassthrough(nativeDspNodeKey(inside, child.id)));
         continue;
       }
       if (const auto *nested = findModule(child.typeKey)) {
-        auto nestedExpansion = expandModule(*nested, expansionStack);
+        auto nestedExpansion = expandModule(
+            *nested, expansionStack, nativeDspNodeKey(inside, child.id));
         const auto prefix = nodeParameterBinding(child.id, {});
         for (auto &[key, ignored] : nestedExpansion.parameterTargets) {
           base::ignoreUnused(ignored);
@@ -3609,6 +3663,7 @@ cydaw::engine::NativeDspGraph GraphDocument::buildNativeDspGraph(
         if (kind == Kind::input || kind == Kind::output)
           kind = Kind::passthrough;
         graph.nodes.push_back({id, kind, child.parameters});
+        graph.nodes.back().key = nativeDspNodeKey(inside, child.id);
         graph.nodes.back().wavetable = child.wavetableBank;
         graph.nodes.back().impulse = child.impulse;
         Expansion expansion{{id}, {id}, {}};
@@ -3657,7 +3712,7 @@ cydaw::engine::NativeDspGraph GraphDocument::buildNativeDspGraph(
     }
     expansionStack.removeString(module.key);
     if (boundary.entries.empty() || boundary.exits.empty())
-      return addPassthrough();
+      return addPassthrough(inside);
     return boundary;
   };
 
@@ -3665,6 +3720,7 @@ cydaw::engine::NativeDspGraph GraphDocument::buildNativeDspGraph(
   for (const auto &node : nodes_) {
     if (node.id == renderedInstrumentNodeId) {
       graph.nodes.push_back({node.id, Kind::input, {}});
+      graph.nodes.back().key = nativeDspNodeKey(0, node.id);
       expandedNodes.emplace(node.id, Expansion{{node.id}, {node.id}, {}});
       continue;
     }
@@ -3689,6 +3745,7 @@ cydaw::engine::NativeDspGraph GraphDocument::buildNativeDspGraph(
       if (!kind.has_value() || !isControlOnlyNativeKind(*kind))
         continue;
       graph.nodes.push_back({node.id, *kind, node.parameters});
+      graph.nodes.back().key = nativeDspNodeKey(0, node.id);
       expandedNodes.emplace(node.id, Expansion{{node.id}, {node.id}, {}});
       if (parameterTargets != nullptr)
         for (const auto &parameter : node.interfaceState.parameters)
@@ -3697,7 +3754,8 @@ cydaw::engine::NativeDspGraph GraphDocument::buildNativeDspGraph(
     }
     if (const auto *module = findModule(node.typeKey)) {
       cydaw::base::TextList expansionStack;
-      auto expansion = expandModule(*module, expansionStack);
+      auto expansion = expandModule(*module, expansionStack,
+                                    nativeDspNodeKey(0, node.id));
       // The children were built with the class's values; the knobs
       // turned on this instance go over them, as the typed compiler
       // applies its overrides. Without this a module in an instrument's
@@ -3723,6 +3781,7 @@ cydaw::engine::NativeDspGraph GraphDocument::buildNativeDspGraph(
     } else {
       graph.nodes.push_back({node.id, kindForType(node.typeKey),
                              node.parameters, node.wavetableBank});
+      graph.nodes.back().key = nativeDspNodeKey(0, node.id);
       graph.nodes.back().impulse = node.impulse;
       expandedNodes.emplace(node.id, Expansion{{node.id}, {node.id}, {}});
       if (parameterTargets != nullptr)
@@ -3852,6 +3911,11 @@ GraphDocument::audioInputBuses(
 }
 cydaw::base::Result GraphDocument::compilePolySynthGraph(
     cydaw::engine::PolySynthGraphPlan &destination) const {
+  return compilePolySynthGraph(destination, graphDefinitions());
+}
+cydaw::base::Result GraphDocument::compilePolySynthGraph(
+    cydaw::engine::PolySynthGraphPlan &destination,
+    const std::vector<cydaw::graph::GraphDefinition> &typedDefinitions) const {
   // The versioned Graph contract is the primary instrument compiler. The
   // legacy UI-node traversal below remains only as a migration path for old
   // projects containing the pre-Graph `poly-synth` device.
@@ -3864,7 +3928,6 @@ cydaw::base::Result GraphDocument::compilePolySynthGraph(
     polyMark = now;
     return cydaw::base::Text(ms, 2);
   };
-  const auto typedDefinitions = graphDefinitions();
   const auto profileDefinitions = polySince();
   if (!typedDefinitions.empty() &&
       typedDefinitions.back().role == cydaw::graph::GraphRole::instrument) {
@@ -4511,6 +4574,8 @@ cydaw::engine::WavetableBankRef GraphDocument::voiceWavetableBank() const {
       "wavetable", [](const auto &card) { return card.wavetableBank; });
 }
 void GraphDocument::restore(const cydaw::base::Value &state) {
+  ++editorSerial_;
+  ++editorShapeSerial_;
   editorInvalidateParameterGesture();
   const auto profileEntry = cydaw::base::Time::getHighResolutionTicks();
   // Counted for this restore, not for the session: sitting next to the
@@ -7931,23 +7996,31 @@ void GraphDocument::synchroniseGraphInterface() {
                 [&validKeys](const auto &parameter) {
                   return !validKeys.contains(parameter.key);
                 });
+  // Each parameter's place by its key: every one compared with every other
+  // was most of what an edit of a large graph took.
+  std::map<cydaw::base::Text, std::size_t> places;
+  for (std::size_t at = 0; at < graphInterfaceState_.parameters.size(); ++at)
+    places.emplace(graphInterfaceState_.parameters[at].key, at);
   for (const auto &currentParameter : current.parameters) {
-    const auto found =
-        std::find_if(graphInterfaceState_.parameters.begin(),
-                     graphInterfaceState_.parameters.end(),
-                     [&currentParameter](const auto &parameter) {
-                       return parameter.key == currentParameter.key;
-                     });
-    if (found == graphInterfaceState_.parameters.end())
+    const auto place = places.find(currentParameter.key);
+    if (place == places.end()) {
+      places.emplace(currentParameter.key,
+                     graphInterfaceState_.parameters.size());
       graphInterfaceState_.parameters.push_back(currentParameter);
-    else {
+    } else {
+      auto *const found = &graphInterfaceState_.parameters[place->second];
       const auto showInDevice = found->showInDevice;
       const auto hostParameterId = found->hostParameterId;
       const auto publishToHost = found->publishToHost;
       const auto automatable = found->automatable;
       const auto modulatable = found->modulatable;
       const auto description = found->description;
+      // (Kept with the signature that says whether it still holds.)
+      auto serialised = std::move(found->serialised);
+      const auto serialisedSignature = found->serialisedSignature;
       *found = currentParameter;
+      found->serialised = std::move(serialised);
+      found->serialisedSignature = serialisedSignature;
       found->showInDevice = showInDevice;
       found->hostParameterId = hostParameterId != 0
                                    ? hostParameterId
@@ -8232,48 +8305,96 @@ GraphDocument::graphDefinitions() const {
                                       graph::GraphDefinition &definition,
                                       const ModuleInterfaceState &state) {
     std::unordered_map<std::string, graph::ParameterId> parameterIds;
+    // A setting's card: the first that has it, among the one its key names
+    // ("node.N.") and the instances of a class that publishes the key as it
+    // is. Trying every card for every setting was most of a large graph.
+    struct InstancedClass {
+      const graph::GraphReference *reference{};
+      std::unordered_set<std::string_view> keys;
+      std::vector<std::size_t> nodes;
+    };
+    constexpr auto nowhere = std::numeric_limits<std::size_t>::max();
+    std::vector<InstancedClass> classes;
+    std::vector<std::size_t> classOf(definition.nodes.size(), nowhere);
+    std::unordered_map<graph::NodeId, std::size_t> places;
+    for (std::size_t at = 0; at < definition.nodes.size(); ++at) {
+      const auto &node = definition.nodes[at];
+      places.emplace(node.id, at);
+      if (!node.graph.has_value())
+        continue;
+      auto held = std::ranges::find_if(classes, [&node](const auto &entry) {
+        return *entry.reference == *node.graph;
+      });
+      if (held == classes.end()) {
+        InstancedClass added{&*node.graph, {}, {}};
+        const auto nested = std::ranges::find_if(
+            definitions, [&node](const graph::GraphDefinition &candidate) {
+              return candidate.reference == *node.graph;
+            });
+        if (nested != definitions.end())
+          for (const auto &candidate : nested->parameters)
+            added.keys.insert(candidate.key);
+        classes.push_back(std::move(added));
+        held = std::prev(classes.end());
+      }
+      held->nodes.push_back(at);
+      classOf[at] = static_cast<std::size_t>(held - classes.begin());
+    }
+    const auto namedCard = [&places](const std::string &key,
+                                     std::size_t &rest) {
+      constexpr std::string_view prefix = "node.";
+      if (!key.starts_with(prefix) || key.size() <= prefix.size() ||
+          key[prefix.size()] == '0')
+        return nowhere;
+      graph::NodeId id{};
+      const auto *const end = key.data() + key.size();
+      const auto read = std::from_chars(key.data() + prefix.size(), end, id);
+      if (read.ec != std::errc{} || read.ptr == end || *read.ptr != '.')
+        return nowhere;
+      rest = static_cast<std::size_t>(read.ptr - key.data()) + 1;
+      const auto place = places.find(id);
+      return place != places.end() ? place->second : nowhere;
+    };
     for (const auto &parameter : state.parameters) {
       const auto key = parameter.key.toStdString();
       const graph::GraphNode *target{};
       std::string targetParameterKey;
-      for (const auto &node : definition.nodes) {
-        if (node.graph.has_value()) {
-          const auto nested = std::ranges::find_if(
-              definitions, [&node](const graph::GraphDefinition &candidate) {
-                return candidate.reference == *node.graph;
-              });
-          const auto prefix = "node." + std::to_string(node.id) + ".";
-          const auto nestedKey =
-              key.starts_with(prefix) ? key.substr(prefix.size()) : key;
-          if (nested != definitions.end() &&
+      std::size_t rest{};
+      const auto own = namedCard(key, rest);
+      auto at = nowhere;
+      for (const auto &entry : classes)
+        if (entry.keys.contains(key))
+          for (const auto candidate : entry.nodes)
+            if (candidate != own) {
+              at = std::min(at, candidate);
+              break;
+            }
+      if (at != nowhere) {
+        target = &definition.nodes[at];
+        targetParameterKey = key;
+      }
+      if (own < at) {
+        const auto &node = definition.nodes[own];
+        if (classOf[own] != nowhere) {
+          auto nestedKey = key.substr(rest);
+          if (classes[classOf[own]].keys.contains(nestedKey)) {
+            target = &node;
+            targetParameterKey = std::move(nestedKey);
+          }
+        } else {
+          auto primitiveKey = primitiveParameterKeyForBinding(
+                                  cydaw::base::Text(key.substr(rest)))
+                                  .toStdString();
+          if (!primitiveKey.empty() &&
               std::ranges::any_of(
-                  nested->parameters,
-                  [&nestedKey](const graph::PublishedParameter &candidate) {
-                    return candidate.key == nestedKey;
+                  node.parameters,
+                  [&primitiveKey](const graph::NodeParameter &candidate) {
+                    return candidate.key == primitiveKey;
                   })) {
             target = &node;
-            targetParameterKey = nestedKey;
-            break;
+            targetParameterKey = std::move(primitiveKey);
           }
-          continue;
         }
-        const auto prefix = "node." + std::to_string(node.id) + ".";
-        if (!key.starts_with(prefix))
-          continue;
-        const auto primitiveKey =
-            primitiveParameterKeyForBinding(
-                cydaw::base::Text(key.substr(prefix.size())))
-                .toStdString();
-        if (primitiveKey.empty() ||
-            !std::ranges::any_of(
-                node.parameters,
-                [&primitiveKey](const graph::NodeParameter &candidate) {
-                  return candidate.key == primitiveKey;
-                }))
-          continue;
-        target = &node;
-        targetParameterKey = primitiveKey;
-        break;
       }
       if (target == nullptr)
         continue;
@@ -8322,16 +8443,15 @@ GraphDocument::graphDefinitions() const {
                     source.quaternaryParameterBinding.toStdString());
                 found != parameterIds.end())
               control.quaternaryParameterBinding = found->second;
-            for (const auto &port : definition.ports) {
-              const auto idText =
-                  cydaw::base::Text(static_cast<std::int64_t>(port.id));
-              if (source.parameterBinding.contains("node." + idText + ".") &&
-                  (source.kind == ModuleControlKind::inputPort ||
-                   source.kind == ModuleControlKind::outputPort)) {
-                control.portBinding = port.id;
-                break;
+            if (isPortControl(source.kind))
+              for (const auto &port : definition.ports) {
+                const auto idText =
+                    cydaw::base::Text(static_cast<std::int64_t>(port.id));
+                if (source.parameterBinding.contains("node." + idText + ".")) {
+                  control.portBinding = port.id;
+                  break;
+                }
               }
-            }
             control.x = base::limit(0.0f, std::max(0.0f, width - 1.0f),
                                     base::limit(0.0f, 1.0f, source.x) * width);
             control.y = base::limit(0.0f, std::max(0.0f, height - 1.0f),
@@ -9111,9 +9231,16 @@ cydaw::graph::ValidationResult GraphDocument::validateGraphAsset() const {
           std::make_move_iterator(primitiveResult.issues.end()));
     }
   cydaw::graph::GraphLibrary library;
+  std::vector<cydaw::graph::GraphReference> batch;
+  batch.reserve(definitions.size());
+  for (const auto &definition : definitions)
+    batch.push_back(definition.reference);
   auto result = library.installBatch(std::move(definitions));
+  checkedLibrary_.reset();
   if (!result.ok())
     return result;
+  // The export that follows an edit asks for the same.
+  checkedLibrary_.emplace(std::move(library), std::move(batch));
   result.issues.insert(result.issues.end(),
                        std::make_move_iterator(primitiveIssues.begin()),
                        std::make_move_iterator(primitiveIssues.end()));
@@ -10154,6 +10281,8 @@ void GraphDocument::resetNodeLayout() {
   notifyLayoutChanged();
 }
 void GraphDocument::dispatchParameterNotification() {
+  ++editorSerial_;
+  ++editorValueSerial_;
   if (parametersChangedHandler_)
     parametersChangedHandler_();
   else if (layoutChangedHandler_)
@@ -10180,7 +10309,7 @@ void GraphDocument::resetEditHistory(const cydaw::base::Value *knownState) {
   ;
 }
 void GraphDocument::commitEditHistory(const bool parameterChange) {
-  if (restoringHistory_)
+  if (restoringHistory_ || editorGroupDepth_ > 0)
     return;
   if (!parameterGesture_.empty())
     editorInvalidateParameterGesture();
@@ -10773,6 +10902,8 @@ bool GraphDocument::updateGraphMemberParameterVisibility(
 }
 void GraphDocument::refreshGraphAssetValidation() {
   const auto result = validateGraphAsset();
+  if (!graphAssetValid_ || !result.ok())
+    ++editorSerial_;
   graphAssetValid_ = result.ok();
   graphAssetValidationMessage_.clear();
   invalidGraphNodes_.clear();
@@ -11706,8 +11837,7 @@ std::uint64_t GraphDocument::addCommentForRemote(
   if (size.x > 0.0f && size.y > 0.0f)
     comment.size = size;
   comments_.push_back(comment);
-  ;
-  notifyLayoutChanged("remote");
+  notifyLayoutChanged("v2-comment");
   return comment.id;
 }
 bool GraphDocument::removeCommentForRemote(const std::uint64_t id) {
@@ -11718,14 +11848,14 @@ bool GraphDocument::removeCommentForRemote(const std::uint64_t id) {
     return false;
   if (selectedCommentId_ == id)
     selectedCommentId_ = 0;
-  ;
-  notifyLayoutChanged("remote");
+  notifyLayoutChanged("v2-comment");
   return true;
 }
 
 void GraphDocument::processPendingChanges() {
   if (std::exchange(pendingChanges_, false))
     rebuildPendingWavetableBanks();
+  checkedLibrary_.reset();
   if (std::exchange(validationPending_, false))
     refreshGraphAssetValidation();
   if (std::exchange(parameterNotificationPending_, false))
@@ -11746,6 +11876,7 @@ GraphDocument::GraphDocument() {
   resetEditHistory();
 }
 void GraphDocument::refreshTranslations() {
+  ++editorSerial_;
   factoryModulesInstalled_ = false;
   for (auto &type : catalog_)
     if (type.translationKey.isNotEmpty())
@@ -11759,6 +11890,19 @@ void GraphDocument::refreshTranslations() {
 void GraphDocument::notifyLayoutChanged(const char *origin) {
   ++layoutChangeCalls_;
   layoutChangeOrigins_ = origin;
+  ++editorSerial_;
+  // What only changes the drawing leaves the sound alone (a group is as its
+  // edits were).
+  static constexpr std::string_view drawn[] = {
+      "v2-move", "v2-comment", "v2-cable-points", "v2-collapse",
+      "v2-group"};
+  if (std::ranges::find(drawn, std::string_view(origin)) == std::end(drawn))
+    ++editorShapeSerial_;
+  // Told once, when the group of edits closes.
+  if (editorGroupDepth_ > 0) {
+    editorGroupChanged_ = true;
+    return;
+  }
   activeFactoryPresetKey_.clear();
   scheduleGraphAssetValidation();
   commitEditHistory(false);

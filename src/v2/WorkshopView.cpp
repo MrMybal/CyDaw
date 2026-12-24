@@ -756,10 +756,7 @@ void WorkshopView::drawSimulator()
 
     // Its other audio inputs (a sidechain), when it has some.
     if (const auto* device = studio_.workshopRoot()) {
-        auto inputs = 0;
-        for (const auto& node : device->graph().editorNodes())
-            if (node.typeKey.startsWith("graph-audio-input-"))
-                ++inputs;
+        const auto inputs = device->graph().editorCountOfType("graph-audio-input-");
         if (inputs > (instrument ? 0 : 1)) {
             ImGui::SameLine();
             ImGui::AlignTextToFramePadding();
@@ -979,6 +976,7 @@ void WorkshopView::drawPalette()
         nodeTypes_ = slot->graph().editorNodeTypes();
         nodeTypesSlot_ = slot;
         nodeTypesLanguage_ = ui::languageRevision();
+        nodeTreeQuery_.reset();
         std::stable_sort(nodeTypes_.begin(), nodeTypes_.end(), [](const auto& a, const auto& b) {
             if (a.category != b.category)
                 return a.category.compareNatural(b.category) < 0;
@@ -989,24 +987,28 @@ void WorkshopView::drawPalette()
     ImGui::InputTextWithHint("##nodeSearch", L("Chercher un nœud", "Search a node"), nodeSearch_.data(), nodeSearch_.size());
     const auto query = textOf(nodeSearch_).trim();
     ImGui::TextDisabled("%s", L("Clic : au centre. Glisser : où il tombe.", "Click: in the middle. Drag: where it drops."));
-    std::vector<const node_tree::Type*> kept;
-    for (const auto& type : nodeTypes_) {
-        // A device's own inputs and outputs are part of what it is made of.
-        const auto boundary = type.key.startsWith("graph-audio-") || type.key.startsWith("graph-midi-")
-                              || type.key.startsWith("graph-value-");
-        if (type.hidden && !boundary)
-            continue;
-        if (query.isNotEmpty() && !type.title.containsIgnoreCase(query) && !type.category.containsIgnoreCase(query)
-            && !type.key.containsIgnoreCase(query) && !type.description.containsIgnoreCase(query)
-            && !node_tree::pathText(type).containsIgnoreCase(query))
-            continue;
-        kept.push_back(&type);
+    if (nodeTreeQuery_ != query) {
+        std::vector<const node_tree::Type*> kept;
+        for (const auto& type : nodeTypes_) {
+            // A device's own inputs and outputs are part of what it is made of.
+            const auto boundary = type.key.startsWith("graph-audio-") || type.key.startsWith("graph-midi-")
+                                  || type.key.startsWith("graph-value-");
+            if (type.hidden && !boundary)
+                continue;
+            if (query.isNotEmpty() && !type.title.containsIgnoreCase(query) && !type.category.containsIgnoreCase(query)
+                && !type.key.containsIgnoreCase(query) && !type.description.containsIgnoreCase(query)
+                && !node_tree::pathText(type).containsIgnoreCase(query))
+                continue;
+            kept.push_back(&type);
+        }
+        nodeTree_ = node_tree::build(kept);
+        nodeTreeEmpty_ = kept.empty();
+        nodeTreeQuery_ = query;
     }
-    const auto tree = node_tree::build(kept);
     ImGui::BeginChild("##nodePalette", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
-    if (kept.empty())
+    if (nodeTreeEmpty_)
         ImGui::TextDisabled("%s", L("Aucun nœud ne correspond.", "No node matches."));
-    node_tree::draw(tree, query.isNotEmpty(), [this, &p](const node_tree::Type& type) {
+    node_tree::draw(nodeTree_, query.isNotEmpty(), [this, &p](const node_tree::Type& type) {
         const auto start = ImGui::GetCursorScreenPos();
         const auto line = ImGui::GetTextLineHeight() + dp(4.0f);
         if (ImGui::Selectable("##node", false, ImGuiSelectableFlags_SpanAvailWidth, ImVec2(0.0f, line)))

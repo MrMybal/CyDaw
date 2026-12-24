@@ -29,6 +29,7 @@
 #include "KeyLatencyProbe.h"
 
 #include "GraphLayout.h"
+#include "GraphScene.h"
 #include "Localization.h"
 #include "Widgets.h"
 #include "ProjectImport.h"
@@ -46,6 +47,7 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <map>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -1067,6 +1069,7 @@ private:
     cydaw::base::Value onModulator();
     cydaw::base::Value onContainer();
     cydaw::base::Value onNodes();
+    cydaw::base::Value onGraphEdit();
     cydaw::base::Value onListPlugins();
     cydaw::base::Value onPlugins();
     cydaw::base::Value onEditAudioClip();
@@ -1334,6 +1337,8 @@ cydaw::base::Value Commands::run()
             return fail(error);
         return ok(status());
     }
+    if (command == "frame_times")
+        return ok(ui_.frameTimes());
     if (command == "snapshot")
         return onSnapshot();
     if (command == "export_mix")
@@ -1427,6 +1432,8 @@ cydaw::base::Value Commands::run()
         || command == "set_node" || command == "set_node_parameter" || command == "expose_parameter"
         || command == "add_comment" || command == "remove_comment" || command == "move_device")
         return onNodes();
+    if (command == "graph_edit")
+        return onGraphEdit();
     if (command == "list_plugins")
         return onListPlugins();
     if (command == "add_plugin" || command == "remove_plugin" || command == "move_plugin" || command == "instrument_returns"
@@ -2675,6 +2682,7 @@ cydaw::base::Value Commands::onExportMix()
     if (!file.getParentDirectory().createDirectory())
         return fail("no folder for " + file.getFullPathName());
     // Rendered in real time through the master; Studio::tick finishes it.
+    studio_.stopListening();
     if (const auto started = engine_.startMasterExport(file); started.failed())
         return fail(started.getErrorMessage());
     auto result = object();
@@ -6001,6 +6009,285 @@ cydaw::base::Value Commands::onNodes()
     auto result = object();
     set(result, "removed", true);
     return ok(result);
+}
+
+cydaw::base::Value Commands::onGraphEdit()
+{
+    // {track ("workshop"), action, ...}: the gestures of the graph editor. A
+    // cable is {source, destination} and, when several join the two cards,
+    // {sourcePort, destinationPort}; positions are canvas fractions, as
+    // set_node's.
+    //   status: what is wrong with the graph (which card, whether the sound
+    //     from before goes on), its comments, the points of its cables, the
+    //     card listened to;
+    //   insert {key, cable, x, y}: a new card in the way of a cable;
+    //   splice {nodeId, cable}: a card already there, not cabled yet;
+    //   move_cable {cable, node, port, end ("source" | "destination")};
+    //   move_socket {nodeId, port, input, node, toPort} / cut_socket {nodeId, port, input};
+    //   cut {cable}: that cable alone;
+    //   remove {nodeIds, keepCables}: what fed them joined to what they fed;
+    //   copy {nodeIds, commentIds} / cut_cards / paste {x, y} / duplicate {nodeIds};
+    //   move {nodeIds, dx, dy}; align {nodeIds, how: left | right | top |
+    //     bottom | column | row | spread_across | spread_down | level};
+    //   bypass {nodeIds, on};
+    //   comment {commentId (0: a new one), title, x, y, width, height, colour "#rrggbb"};
+    //   points {cable, points: [[x, y], ...]};
+    //   listen {nodeId, port} (0: the whole graph again).
+    std::optional<GraphTarget> target;
+    if (auto error = targetOrFail(target); !error.isVoid())
+        return error;
+    auto& graph = target->graph();
+    const auto action = text("action").trim().toLowerCase();
+    const auto nodeId = static_cast<std::uint64_t>(number("nodeId", 0.0));
+    const auto idsOf = [this](const char* name) {
+        std::vector<std::uint64_t> ids;
+        if (const auto* list = request_.getProperty(name, cydaw::base::Value()).getArray())
+            for (const auto& item : *list)
+                ids.push_back(idFrom(item));
+        return ids;
+    };
+    auto nodeIds = idsOf("nodeIds");
+    if (nodeIds.empty() && nodeId != 0)
+        nodeIds.push_back(nodeId);
+    const auto position = [this](const float x, const float y) {
+        return cydaw::base::Point<float>(static_cast<float>(number("x", x)), static_cast<float>(number("y", y)));
+    };
+    const auto cable = [this, &graph]() -> std::optional<app::GraphDocument::EditorConnection> {
+        const auto source = static_cast<std::uint64_t>(number("source", 0.0));
+        const auto destination = static_cast<std::uint64_t>(number("destination", 0.0));
+        const auto sourcePort = static_cast<std::uint64_t>(number("sourcePort", 0.0));
+        const auto destinationPort = static_cast<std::uint64_t>(number("destinationPort", 0.0));
+        for (const auto& item : graph.editorConnections())
+            if (item.source == source && item.destination == destination && (sourcePort == 0 || item.sourcePort == sourcePort)
+                && (destinationPort == 0 || item.destinationPort == destinationPort))
+                return item;
+        return std::nullopt;
+    };
+    const auto noCable = "no cable between those cards (get_track_graph lists them)";
+    const auto cards = [this](const std::vector<std::uint64_t>& ids) {
+        cydaw::base::Array<cydaw::base::Value> list;
+        for (const auto id : ids)
+            list.add(static_cast<std::int64_t>(id));
+        auto result = object();
+        set(result, "nodeIds", list);
+        return result;
+    };
+    // The sound changed: told as the other graph commands do.
+    const auto edited = [&](cydaw::base::Value result) {
+        commitGraph(*target, true);
+        set(result, "graph", graphSummary(*target));
+        return ok(result);
+    };
+    if (action == "status") {
+        auto result = object();
+        // As the graph is now, whether or not it was played since.
+        (void) graph.nativeDspGraph();
+        const auto problem = graph.nativeDspProblem();
+        using Kind = GraphSlot::Problem::Kind;
+        set(result, "problem", problem.kind == Kind::broken ? "broken" : problem.kind == Kind::silent ? "silent" : "none");
+        if (problem.kind != Kind::none) {
+            set(result, "message", problem.message);
+            set(result, "problemNode", static_cast<std::int64_t>(problem.node));
+        }
+        set(result, "soundHeld", target->slot->held());
+        const auto listening = studio_.listening();
+        set(result, "listening", static_cast<std::int64_t>(listening.slot == target->slot ? listening.node : 0));
+        cydaw::base::Array<cydaw::base::Value> comments;
+        for (const auto& comment : graph.editorComments()) {
+            auto entry = object();
+            set(entry, "commentId", idOf(comment.id));
+            set(entry, "title", comment.title);
+            set(entry, "x", comment.position.x);
+            set(entry, "y", comment.position.y);
+            set(entry, "width", comment.size.x);
+            set(entry, "height", comment.size.y);
+            comments.add(entry);
+        }
+        set(result, "comments", comments);
+        cydaw::base::Array<cydaw::base::Value> places;
+        for (const auto& node : graph.editorNodes()) {
+            auto entry = object();
+            set(entry, "id", static_cast<std::int64_t>(node.id));
+            set(entry, "x", node.position.x);
+            set(entry, "y", node.position.y);
+            set(entry, "bypassed", node.bypassed);
+            if (node.problem.isNotEmpty())
+                set(entry, "problem", node.problem);
+            places.add(entry);
+        }
+        set(result, "cards", places);
+        cydaw::base::Array<cydaw::base::Value> led;
+        for (const auto& item : graph.editorConnections()) {
+            if (item.points.empty())
+                continue;
+            auto entry = object();
+            set(entry, "source", static_cast<std::int64_t>(item.source));
+            set(entry, "destination", static_cast<std::int64_t>(item.destination));
+            cydaw::base::Array<cydaw::base::Value> points;
+            for (const auto& point : item.points) {
+                cydaw::base::Array<cydaw::base::Value> pair;
+                pair.add(point.x);
+                pair.add(point.y);
+                points.add(pair);
+            }
+            set(entry, "points", points);
+            led.add(entry);
+        }
+        set(result, "ledCables", led);
+        return ok(result);
+    }
+    if (action == "insert" || action == "splice" || action == "move_cable" || action == "cut" || action == "points") {
+        const auto wire = cable();
+        if (!wire)
+            return fail(noCable);
+        if (action == "insert") {
+            cydaw::base::Text error;
+            const auto id = graph.editorInsertOnCable(text("key").trim(), position(0.5f, 0.5f), *wire, error);
+            if (id == 0)
+                return fail(error.isNotEmpty() ? error : "no node type \"" + text("key") + "\"; list_devices gives the keys");
+            return edited(cards({ id }));
+        }
+        if (action == "splice") {
+            if (const auto error = graph.editorSplice(nodeId, *wire); error.isNotEmpty())
+                return fail(error);
+            return edited(cards({ nodeId }));
+        }
+        if (action == "move_cable") {
+            const auto node = static_cast<std::uint64_t>(number("node", 0.0));
+            const auto port = static_cast<std::uint64_t>(number("port", 0.0));
+            const auto error = text("end").equalsIgnoreCase("source")
+                                   ? graph.editorMoveCable(*wire, node, port, wire->destination, wire->destinationPort)
+                                   : graph.editorMoveCable(*wire, wire->source, wire->sourcePort, node, port);
+            if (error.isNotEmpty())
+                return fail(error);
+            return edited(object());
+        }
+        if (action == "cut") {
+            (void) graph.editorDisconnect(wire->source, wire->sourcePort, wire->destination, wire->destinationPort);
+            return edited(object());
+        }
+        std::vector<cydaw::base::Point<float>> points;
+        if (const auto* list = request_.getProperty("points", cydaw::base::Value()).getArray())
+            for (const auto& item : *list)
+                if (const auto* pair = item.getArray(); pair != nullptr && pair->size() == 2)
+                    points.push_back({ static_cast<float>(static_cast<double>((*pair)[0])), static_cast<float>(static_cast<double>((*pair)[1])) });
+        if (!graph.editorSetCablePoints(*wire, points, true))
+            return fail("the cable already goes that way");
+        return ok(object());
+    }
+    if (action == "move_socket" || action == "cut_socket") {
+        const auto port = static_cast<std::uint64_t>(number("port", 0.0));
+        const auto input = flag("input", true);
+        cydaw::base::Text error;
+        const auto count = action == "cut_socket"
+                               ? graph.editorCutSocketCables(nodeId, port, input)
+                               : graph.editorMoveSocketCables(nodeId, port, input, static_cast<std::uint64_t>(number("node", 0.0)),
+                                                              static_cast<std::uint64_t>(number("toPort", 0.0)), error);
+        if (count == 0)
+            return fail(error.isNotEmpty() ? error : "no cable on that socket");
+        auto result = object();
+        set(result, "cables", count);
+        return edited(result);
+    }
+    if (action == "remove") {
+        const auto count = graph.editorNodes().size();
+        if (flag("keepCables", false))
+            (void) graph.editorRemoveKeepingCables(nodeIds);
+        else
+            graph.editorRemoveNodes(nodeIds);
+        if (graph.editorNodes().size() == count)
+            return fail("no such cards, or the track's own input or output");
+        return edited(object());
+    }
+    if (action == "copy" || action == "cut_cards") {
+        auto copied = graph.editorCopy(nodeIds, idsOf("commentIds"));
+        if (copied.isVoid())
+            return fail("nothing to copy among those cards");
+        studio_.graphClipboard() = std::move(copied);
+        if (action == "copy")
+            return ok(cards(nodeIds));
+        graph.editorRemoveNodes(nodeIds);
+        return edited(object());
+    }
+    if (action == "paste" || action == "duplicate") {
+        const auto made = action == "duplicate" ? graph.editorDuplicate(nodeIds) : graph.editorPaste(studio_.graphClipboard(), position(0.5f, 0.5f));
+        if (made.empty())
+            return fail(action == "paste" ? "nothing copied, or these cards cannot live in that graph" : "no card to duplicate");
+        return edited(cards(made));
+    }
+    if (action == "move") {
+        const auto dx = static_cast<float>(number("dx", 0.0));
+        const auto dy = static_cast<float>(number("dy", 0.0));
+        std::vector<std::pair<std::uint64_t, cydaw::base::Point<float>>> positions;
+        for (const auto& node : graph.editorNodes())
+            if (std::ranges::find(nodeIds, node.id) != nodeIds.end())
+                positions.push_back({ node.id, { node.position.x + dx, node.position.y + dy } });
+        if (positions.empty())
+            return fail("no such cards");
+        graph.editorMoveNodes(positions, true);
+        return ok(cards(nodeIds));
+    }
+    if (action == "align") {
+        using Align = GraphScene::Align;
+        static const std::map<std::string, Align> hows { { "left", Align::left }, { "right", Align::right }, { "top", Align::top },
+            { "bottom", Align::bottom }, { "column", Align::column }, { "row", Align::row }, { "spread_across", Align::spreadAcross },
+            { "spread_down", Align::spreadDown }, { "level", Align::level } };
+        const auto how = hows.find(text("how").trim().toLowerCase().toStdString());
+        if (how == hows.end())
+            return fail("how: left, right, top, bottom, column, row, spread_across, spread_down or level");
+        GraphScene scene;
+        scene.read(*target->slot, false);
+        scene.place({});
+        const auto positions = scene.aligned(nodeIds, how->second);
+        if (positions.empty())
+            return fail("nothing to line up among those cards");
+        graph.editorMoveNodes(positions, true);
+        return ok(cards(nodeIds));
+    }
+    if (action == "bypass") {
+        const auto on = flag("on", true);
+        {
+            const app::GraphDocument::EditorGroup one(graph);
+            for (const auto id : nodeIds)
+                (void) graph.editorSetBypassed(id, on);
+        }
+        return edited(cards(nodeIds));
+    }
+    if (action == "comment") {
+        auto id = idFrom(request_.getProperty("commentId", cydaw::base::Value()));
+        const app::GraphDocument::EditorGroup one(graph);
+        if (id == 0) {
+            id = graph.editorAddComment(has("title") ? text("title") : cydaw::base::Text("Comment"), position(0.1f, 0.1f),
+                                        { static_cast<float>(number("width", 0.15)), static_cast<float>(number("height", 0.2)) });
+        } else {
+            const auto comments = graph.editorComments();
+            const auto found = std::ranges::find_if(comments, [id](const auto& comment) { return comment.id == id; });
+            if (found == comments.end())
+                return fail("no comment with that id");
+            (void) graph.editorSetComment(id, has("title") ? text("title") : found->title, position(found->position.x, found->position.y),
+                                          { static_cast<float>(number("width", found->size.x)),
+                                            static_cast<float>(number("height", found->size.y)) },
+                                          true);
+        }
+        if (has("colour"))
+            (void) graph.editorSetCommentColour(
+                id, cydaw::base::Colour(0xff000000u
+                                        | static_cast<std::uint32_t>(text("colour").trim().trimCharactersAtStart("#").getHexValue32())));
+        auto result = object();
+        set(result, "commentId", idOf(id));
+        return ok(result);
+    }
+    if (action == "listen") {
+        if (nodeId == 0)
+            studio_.stopListening();
+        else if (!studio_.listenAt(*target->slot, nodeId, static_cast<std::uint64_t>(number("port", 0.0))))
+            return fail("that card cannot be heard alone: it plays inside the instrument's voices, it gives no sound, or the graph is "
+                        "inside a device");
+        auto result = object();
+        set(result, "listening", static_cast<std::int64_t>(studio_.listening().node));
+        return ok(result);
+    }
+    return fail("unknown graph_edit action \"" + action + "\"");
 }
 
 // ---- Audio clips and automation ------------------------------------------------------------------

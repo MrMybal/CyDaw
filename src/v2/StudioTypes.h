@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <utility>
 
 // What the views of the devices share with the session without needing it
 // whole: a track as the interface names it, the graph a track plays, a
@@ -82,6 +83,20 @@ public:
     [[nodiscard]] cydaw::base::Value serialise() const;
     [[nodiscard]] cydaw::base::Text lastCompileError() const { return lastError_; }
     void setLastCompileError(cydaw::base::Text error) { lastError_ = std::move(error); }
+    // What keeps the graph drawn from being the one heard, with the card it
+    // comes from. Once a graph has been heard as drawn, an edit that does not
+    // compile is not heard: the sound before it goes on (`held`).
+    using Problem = app::GraphDocument::GraphProblem;
+    [[nodiscard]] const Problem& problem() const noexcept { return problem_; }
+    [[nodiscard]] bool held() const noexcept { return held_; }
+    // Whether the graph just compiled is to be played; keeps what it says.
+    [[nodiscard]] bool plays(const Problem& found);
+    // Whether its sound may have changed since the last time this was asked
+    // (a card moved, a comment written do not change it).
+    [[nodiscard]] bool soundChanged() noexcept
+    {
+        return std::exchange(soundSerial_, graph_->editorSoundSerial()) != graph_->editorSoundSerial();
+    }
 
 private:
     Owner owner_;
@@ -89,6 +104,10 @@ private:
     std::uint64_t revision_ { 1 };
     bool restoring_ {};
     cydaw::base::Text lastError_;
+    Problem problem_;
+    bool heard_ {};
+    bool held_ {};
+    std::uint64_t soundSerial_ {};
 };
 
 // What has settings, as a preset holds it and puts it back:

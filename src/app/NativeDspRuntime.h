@@ -36,6 +36,9 @@ class NativeDspRuntime final : public cydaw::native::NativeDspRuntime
             return true;
         }
         resting_.store(false, std::memory_order_relaxed);
+        // A render plays the graph as it is, from its first sample.
+        if (OfflineRender::current != nullptr)
+            Base::finishChange();
         const auto done = Base::process(view, start, frames, seconds);
         extraCount_ = 0;
         quietFrames_ = quiet && silent(buffer, start, frames) && Base::quietInside() ? quietFrames_ + frames : 0;

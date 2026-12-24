@@ -96,6 +96,17 @@ public:
   nodeImpulse(std::uint64_t nodeId) const;
   [[nodiscard]] cydaw::engine::WavetableShape
   nodeWavetable(const cydaw::base::Text &nodeTypeKey) const;
+  // What keeps the graph as drawn from being the graph as heard.
+  struct GraphProblem {
+    enum class Kind {
+      none,
+      silent, // its output has nothing plugged into it: it compiles to silence
+      broken  // it does not compile
+    };
+    Kind kind{Kind::none};
+    cydaw::base::Text message;
+    std::uint64_t node{}; // the card it comes from, when it is one
+  };
   struct RuntimeGraphExport {
     cydaw::engine::NativeDspGraph nativeGraph;
     std::vector<cydaw::graph::PublishedParameter> publishedParameters;
@@ -103,9 +114,12 @@ public:
         controlTelemetryTargets;
     cydaw::engine::PolySynthGraphPlan instrumentPlan;
     cydaw::base::Result compilationResult{cydaw::base::Result::ok()};
+    GraphProblem problem;
   };
   [[nodiscard]] cydaw::base::Value serialise() const;
   [[nodiscard]] cydaw::engine::NativeDspGraph nativeDspGraph() const;
+  // Of the graph nativeDspGraph() gave last.
+  [[nodiscard]] GraphProblem nativeDspProblem() const;
   [[nodiscard]] cydaw::engine::NativeDspGraph
   withCardBypasses(cydaw::engine::NativeDspGraph graph) const;
   [[nodiscard]] int exportRebuilds() const noexcept { return exportRebuilds_; }
@@ -270,6 +284,7 @@ public:
     bool hasInterface{};
     bool boundary{};
     bool invalid{};
+    cydaw::base::Text problem; // why it is not
     std::vector<EditorPort> ports;
     std::vector<EditorParameter> parameters;
   };
@@ -284,6 +299,15 @@ public:
     float amount{0.5f};
     bool drivesParameter{}; // a control cable onto a parameter (not onto a
                             // control node)
+    // Where the cable is led through, from its source to its destination
+    // (canvas fractions, as the cards' positions).
+    std::vector<base::Point<float>> points;
+
+    [[nodiscard]] bool sameEnds(const EditorConnection &other) const noexcept {
+      return source == other.source && destination == other.destination &&
+             sourcePort == other.sourcePort &&
+             destinationPort == other.destinationPort;
+    }
   };
   struct EditorComment {
     std::uint64_t id{};
@@ -311,6 +335,32 @@ public:
     std::vector<int> outputKinds;
   };
   [[nodiscard]] std::vector<EditorNode> editorNodes() const;
+  // Bumped by whatever changes what editorNodes(), editorConnections() or
+  // editorComments() answer: a view keeps its copy until then.
+  [[nodiscard]] std::uint64_t editorSerial() const noexcept {
+    return editorSerial_;
+  }
+  // Bumped by whatever may change the sound: not by a card moved, folded or
+  // described, nor by a comment.
+  [[nodiscard]] std::uint64_t editorSoundSerial() const noexcept {
+    return editorShapeSerial_ + editorValueSerial_;
+  }
+  // The part of it that is not settings turned: cards and cables.
+  [[nodiscard]] std::uint64_t editorShapeSerial() const noexcept {
+    return editorShapeSerial_;
+  }
+  // The same for a card, a comment or a cable's points moved by the hand: a
+  // copy only has its positions to read again.
+  [[nodiscard]] std::uint64_t editorPositionSerial() const noexcept {
+    return editorPositionSerial_;
+  }
+  void editorReadPositions(std::vector<EditorNode> &nodes,
+                           std::vector<EditorConnection> &connections,
+                           std::vector<EditorComment> &comments) const;
+  // How many cards are of a type whose key begins so.
+  [[nodiscard]] int editorCountOfType(std::string_view prefix) const;
+  // The cards neither folded nor the graph's own ends, from left to right.
+  [[nodiscard]] std::vector<std::uint64_t> editorOpenCards() const;
   [[nodiscard]] cydaw::base::Text editorNodeTypeKey(std::uint64_t id) const;
   [[nodiscard]] cydaw::base::Text editorNodeAlias(std::uint64_t id) const;
   bool editorSetPortExposure(std::uint64_t node, std::uint64_t port,
@@ -388,6 +438,12 @@ public:
   };
   [[nodiscard]] cydaw::base::Text
   connectionProblemText(const cydaw::engine::GraphResult &result) const;
+  // The type of card that makes the one signal of the other; empty when
+  // nothing does.
+  [[nodiscard]] cydaw::base::Text
+  converterBetween(std::uint64_t source, std::uint64_t sourcePort,
+                   std::uint64_t destination,
+                   std::uint64_t destinationPort) const;
   std::uint64_t editorConnectThroughConverter(std::uint64_t source,
                                               std::uint64_t sourcePort,
                                               std::uint64_t destination,
@@ -561,7 +617,76 @@ public:
                         base::Point<float> position, base::Point<float> size,
                         bool commit);
   bool editorRemoveComment(std::uint64_t id);
+  bool editorSetCommentColour(std::uint64_t id, base::Colour colour);
   void editorArrange();
+
+  // Several edits made as one: a single undo step, a single change told to
+  // whoever plays the graph (the sound goes from the graph before to the
+  // graph after, never through what is between). Groups nest; the outermost
+  // one closes.
+  class EditorGroup final {
+  public:
+    explicit EditorGroup(GraphDocument &graph);
+    ~EditorGroup();
+    EditorGroup(const EditorGroup &) = delete;
+    EditorGroup &operator=(const EditorGroup &) = delete;
+    // As if nothing had been done since the group opened.
+    void abandon();
+
+  private:
+    GraphDocument &graph_;
+    cydaw::base::Value before_;
+    bool changedOutside_{};
+    bool open_{true};
+  };
+
+  // Gestures (GraphDocumentGestures.cpp), each one undo step. Those giving a
+  // text say why nothing was done, empty when it was.
+  // A card put in the way of a cable, by its first free input and output of
+  // that kind.
+  cydaw::base::Text editorSplice(std::uint64_t node,
+                                 const EditorConnection &cable);
+  // A new card in the way of a cable; its id, 0 when it does not fit there.
+  std::uint64_t editorInsertOnCable(const cydaw::base::Text &typeKey,
+                                    base::Point<float> position,
+                                    const EditorConnection &cable,
+                                    cydaw::base::Text &error);
+  // Whether a card has a free way through for that kind of signal.
+  [[nodiscard]] bool editorCanSplice(std::uint64_t node, int kind) const;
+  // Why these two sockets would not connect, `without` that cable (the one
+  // being taken elsewhere); empty when they would, a converter between them
+  // if need be (`converted`).
+  [[nodiscard]] cydaw::base::Text
+  editorConnectProblem(std::uint64_t source, std::uint64_t sourcePort,
+                       std::uint64_t destination, std::uint64_t destinationPort,
+                       const EditorConnection *without = nullptr,
+                       bool *converted = nullptr);
+  // One end of a cable taken to another socket.
+  cydaw::base::Text editorMoveCable(const EditorConnection &cable,
+                                    std::uint64_t source,
+                                    std::uint64_t sourcePort,
+                                    std::uint64_t destination,
+                                    std::uint64_t destinationPort);
+  // Every cable of a socket taken to another one, or cut; how many.
+  int editorMoveSocketCables(std::uint64_t node, std::uint64_t port, bool input,
+                             std::uint64_t toNode, std::uint64_t toPort,
+                             cydaw::base::Text &error);
+  int editorCutSocketCables(std::uint64_t node, std::uint64_t port, bool input);
+  // Cards taken out, what fed them joined to what they fed.
+  bool editorRemoveKeepingCables(const std::vector<std::uint64_t> &ids);
+  // Where a cable is led through; `commit` ends the gesture.
+  bool editorSetCablePoints(const EditorConnection &cable,
+                            const std::vector<base::Point<float>> &points,
+                            bool commit);
+  // Cards, their cables, comments and the devices they are made of, to be
+  // pasted in this graph or another; void when there is nothing to copy.
+  [[nodiscard]] cydaw::base::Value
+  editorCopy(const std::vector<std::uint64_t> &ids,
+             const std::vector<std::uint64_t> &comments = {}) const;
+  // Pasted with its middle at `at`; the new cards' ids.
+  std::vector<std::uint64_t> editorPaste(const cydaw::base::Value &copied,
+                                         base::Point<float> at);
+
   struct EditorNativeSpan {
     std::vector<std::uint64_t> entries;
     std::vector<std::uint64_t> exits;
@@ -572,6 +697,9 @@ public:
   [[nodiscard]] std::map<std::uint64_t, EditorNativeSpan>
   nativeSpansOf(const cydaw::engine::NativeDspGraph &native) const;
   [[nodiscard]] cydaw::engine::NativeDspGraph exportedNativeGraph() const;
+  cydaw::base::Result compilePolySynthGraph(
+      cydaw::engine::PolySynthGraphPlan &destination,
+      const std::vector<cydaw::graph::GraphDefinition> &typedDefinitions) const;
   [[nodiscard]] std::vector<cydaw::engine::PolyVoiceModulation>
   editorVoiceModulations() const;
   [[nodiscard]] std::map<cydaw::base::Text, float>
@@ -978,6 +1106,11 @@ private:
   [[nodiscard]] static bool
   isGraphAudioBoundaryKey(const cydaw::base::Text &key, bool *input = nullptr);
   [[nodiscard]] bool isBoundaryNode(const Node &node) const;
+  // What is missing for an instrument's voices to play (its cards do not
+  // compile): the card with nothing on an input it lives from, else one that
+  // leads nowhere.
+  [[nodiscard]] GraphProblem instrumentProblem(const cydaw::base::Text &message) const;
+  [[nodiscard]] static GraphProblem silentProblem(std::uint64_t output);
   [[nodiscard]] cydaw::base::Text displayTitle(const Node &node) const;
   [[nodiscard]] std::uint8_t audioInputChannels(const Node &node) const;
   [[nodiscard]] std::uint8_t audioOutputChannels(const Node &node) const;
@@ -1038,6 +1171,11 @@ private:
   cydaw::base::Text layoutChangeOrigins_;
   mutable cydaw::base::Text polyCompileProfile_;
   mutable cydaw::graph::GraphLibrary instrumentLibrary_;
+  // What the last validation installed, and in what order: for the export
+  // that comes in the same turn, then let go.
+  mutable std::optional<std::pair<cydaw::graph::GraphLibrary,
+                                  std::vector<cydaw::graph::GraphReference>>>
+      checkedLibrary_;
   int layoutChangeDepth_{};
   mutable cydaw::base::Text placementProfile_;
   mutable int paintedCards_{};
@@ -1051,7 +1189,15 @@ private:
   int clipboardPasteCount_{};
   std::vector<SavedModule> savedModules_;
   mutable std::optional<RuntimeGraphExport> exportCache_;
+  std::uint64_t editorSerial_{1};
+  std::uint64_t editorShapeSerial_{1};
+  std::uint64_t editorValueSerial_{};
+  std::uint64_t editorPositionSerial_{1};
+  int editorGroupDepth_{};
+  bool editorGroupChanged_{};
+  [[nodiscard]] Connection *findCable(const EditorConnection &cable);
   mutable std::uint64_t exportCacheSignature_{};
+  mutable std::uint64_t exportCacheSound_{};
   mutable int exportRebuilds_{};
   mutable cydaw::base::Text exportCacheProfile_;
   [[nodiscard]] std::uint64_t structuralSignature() const;

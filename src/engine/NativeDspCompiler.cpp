@@ -335,7 +335,7 @@ bool updateNativeDspProcessorParameters(
 
 bool canKeepNativeDspProcessor(const NativeDspNode& before, const NativeDspNode& after) noexcept
 {
-    if (before.id != after.id || before.kind != after.kind || isControlOnly(after.kind)
+    if (before.kind != after.kind || before.inputBus != after.inputBus || isControlOnly(after.kind)
         || after.kind == NativeDspNodeKind::containerEnd || after.kind == NativeDspNodeKind::containerTap)
         return false;
     if (const auto* effect = effectForKind(after.kind); effect != nullptr && effect->container)
@@ -346,7 +346,8 @@ bool canKeepNativeDspProcessor(const NativeDspNode& before, const NativeDspNode&
 
 RenderPlanResult compileNativeDspGraph(
     const NativeDspGraph& graph, const ProcessSpec spec,
-    const NativeDspProcessorObserver& observer, const NativeDspProcessorKeeper& keeper)
+    const NativeDspProcessorObserver& observer, const NativeDspProcessorKeeper& keeper,
+    const NativeDspPlanFollower& follower)
 {
     if (graph.nodes.empty() || graph.outputNodeId == 0)
         return { RenderPlanError::missingOutput,
@@ -429,6 +430,8 @@ RenderPlanResult compileNativeDspGraph(
             for (auto* end : endsOfIt)
                 end->setBlendOnly(std::ranges::find(lastEnds, end) == lastEnds.end());
     }
+    if (follower)
+        follower(builder);
     return builder.compile(spec, graph.outputNodeId);
 }
 

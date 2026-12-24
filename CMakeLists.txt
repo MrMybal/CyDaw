@@ -342,7 +342,7 @@ if(MSVC)
     target_compile_options(cydaw_instrument_renderer PRIVATE /utf-8)
 endif()
 
-add_library(cydaw_graph_document STATIC src/app/GraphDocument.cpp src/app/GraphDocumentEditorAccess.cpp src/app/GraphDocumentFactoryData.cpp)
+add_library(cydaw_graph_document STATIC src/app/GraphDocument.cpp src/app/GraphDocumentEditorAccess.cpp src/app/GraphDocumentGestures.cpp src/app/GraphDocumentFactoryData.cpp)
 target_link_libraries(cydaw_graph_document PUBLIC cydaw_assets cydaw_localization)
 target_compile_features(cydaw_graph_document PUBLIC cxx_std_20)
 if(MSVC)
@@ -549,6 +549,11 @@ if(CYDAW_BUILD_TESTS)
     target_link_libraries(cydaw_graph_document_tests PRIVATE cydaw_graph_document)
     add_test(NAME cydaw_graph_document_tests COMMAND cydaw_graph_document_tests)
     cydaw_configure_test(cydaw_graph_document_tests 120)
+    # A graph edited while it plays: no click, nothing starts over.
+    add_executable(cydaw_graph_live_edit_tests tests/GraphLiveEditTests.cpp)
+    target_link_libraries(cydaw_graph_live_edit_tests PRIVATE cydaw_graph_document)
+    add_test(NAME cydaw_graph_live_edit_tests COMMAND cydaw_graph_live_edit_tests)
+    cydaw_configure_test(cydaw_graph_live_edit_tests 120)
     add_executable(cydaw_asset_services_tests tests/AssetServicesTests.cpp)
     target_link_libraries(cydaw_asset_services_tests PRIVATE cydaw_assets)
     add_test(NAME cydaw_asset_services_tests COMMAND cydaw_asset_services_tests)
@@ -842,6 +847,8 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                 src/v2/SoundCardView.cpp
                 src/v2/SoundCardView.h
                 src/v2/GraphEditor.cpp
+                src/v2/GraphGestures.cpp
+                src/v2/GraphScene.cpp
                 src/v2/GraphEditor.h
                 src/v2/GraphLayout.cpp
                 src/v2/GraphLayout.h
@@ -1314,6 +1321,11 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_transport_check.py"
                                      --port 47861 --exe "$<TARGET_FILE:CyDAW2>")
                     set_tests_properties(cydaw2_transport_check PROPERTIES TIMEOUT 300)
+                    # A graph edited while a note is held; the graph editor's gestures.
+                    add_test(NAME cydaw2_graph_live_check
+                             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_graph_live_check.py"
+                                     --port 47959 --exe "$<TARGET_FILE:CyDAW2>")
+                    set_tests_properties(cydaw2_graph_live_check PROPERTIES TIMEOUT 300)
                     # Nothing unsaved dropped without a question; clips cut, copied
                     # and pasted across tracks.
                     add_test(NAME cydaw2_unsaved_work_check

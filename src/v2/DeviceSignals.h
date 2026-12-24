@@ -41,8 +41,8 @@ public:
             readTap;
         // What a node's processor shows of its work (a track's chain only).
         std::function<void(const TrackRef& track, std::uint64_t nodeId, std::vector<float>& readings)> readings;
-        // The loudest each node gave out since the last time (a track's chain only).
-        std::function<void(const TrackRef& track, const std::vector<std::uint64_t>& nodes, std::vector<float>& left,
+        // The loudest each node gave out since the last time.
+        std::function<void(bool simulation, const TrackRef& track, const std::vector<std::uint64_t>& nodes, std::vector<float>& left,
                            std::vector<float>& right)>
             peaks;
         std::function<double()> tempo;
@@ -109,9 +109,17 @@ private:
     std::map<std::uint64_t, Card> cards_;
     std::map<std::uint64_t, app::GraphDocument::EditorNativeSpan> spans_;
     const GraphSlot* spansSlot_ {};
-    std::uint64_t spansRevision_ {};
+    std::uint64_t spansShape_ {};
+    std::uint64_t spansSound_ {};
+    double soundSettled_ {};
     std::optional<Target> tapped_;
     std::vector<app::NativeDspRuntime::TapRequest> taps_;
+    // The cards that show something, in signal order; again only when one
+    // was moved, folded, added or taken away.
+    std::vector<std::uint64_t> order_;
+    const GraphSlot* orderSlot_ {};
+    std::uint64_t orderRevision_ {};
+    std::uint64_t orderPositions_ {};
     int updatedFrame_ { -1 };
     // Every card's output level (all of them, folded too: the taps are for
     // the displays, these for the meters), and when they were last taken.

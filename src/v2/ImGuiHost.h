@@ -3,6 +3,7 @@
 #include <cydaw/base/Text.h>
 #pragma once
 
+#include "FrameCost.h"
 #include <cydaw/base/Geometry.h>
 
 #include <functional>
@@ -58,6 +59,9 @@ public:
     void setFrameRateLimit(int framesPerSecond) noexcept;
     [[nodiscard]] int frameRateLimit() const noexcept { return static_cast<int>(frameRateHz_); }
 
+    // What its frames cost: the interface's code and its draw lists.
+    [[nodiscard]] FrameCost& cost() noexcept { return cost_; }
+
     [[nodiscard]] bool isReady() const noexcept;
     [[nodiscard]] float dpiScale() const noexcept;
     [[nodiscard]] cydaw::base::Text rendererDescription() const;
@@ -86,6 +90,7 @@ private:
     void frame();
 
     std::unique_ptr<Native> native_;
+    FrameCost cost_;
     void* parent_{};
     cydaw::base::Rectangle<int> bounds_{0, 0, 1600, 960};
     double frameRateHz_{60};

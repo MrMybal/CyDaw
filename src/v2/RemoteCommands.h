@@ -112,6 +112,9 @@ public:
         cydaw::base::ignoreUnused(command, request);
         return {};
     }
+    // What the frames drawn since the last time cost (the whole interface,
+    // the graph editor in it), in milliseconds.
+    virtual cydaw::base::Value frameTimes() { return {}; }
     // ui_input: mouse events played into the interface, one per frame, in
     // the window's pixels (those of a snapshot), without the system's
     // pointer: {"type": "move"|"down"|"up"|"wheel"|"wait"|"release", "x",

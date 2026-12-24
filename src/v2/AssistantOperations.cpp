@@ -92,7 +92,7 @@ std::string assistantToolName(const std::string& name)
         if (name == "list_tracks" || name == "add_midi_track" || name == "add_bus_track" || name == "set_track_mix") return "tracks";
         if (name == "routing" || name == "sidechain") return "routing";
         if (name == "modulator" || name == "modulate" || name == "remove_modulation" || name == "track_modulation") return "modulation";
-        if (name.find("node") != std::string::npos || name == "connect" || name == "disconnect" || name == "expose_parameter" || name == "add_comment" || name == "remove_comment") return "graph";
+        if (name.find("node") != std::string::npos || name == "connect" || name == "disconnect" || name == "expose_parameter" || name == "add_comment" || name == "remove_comment" || name == "graph_edit") return "graph";
         return "devices";
     }();
     return std::string(category) + "." + name;

@@ -176,6 +176,33 @@ struct NativeDspRuntime::RuntimeState
     std::vector<std::size_t> kept;
     mutable bool keptAreSet{};
 
+    // ---- Taking over from the graph that played ----
+    // `from` plays until the audio thread claims this one, once the change
+    // `from` was itself in is over; the control thread may call it back
+    // before (another edit came) and compile against `from` again.
+    enum Phase : int
+    {
+        waiting,
+        claimed,
+        calledBack
+    };
+    const RuntimeState *from{};
+    mutable std::atomic<int> phase{waiting};
+    // The audio thread's: it plays this one.
+    mutable bool begun{};
+    // Whether a block of it was ever played.
+    mutable std::atomic<bool> played{};
+    // Keeps `from` until its nodes and lines are no longer read. The control
+    // thread's, under configurationLock_.
+    mutable std::shared_ptr<const RuntimeState> owner;
+    // A card's place in the graph, whatever its id (0 is not in it).
+    std::unordered_map<std::uint64_t, std::uint64_t> idOfKey;
+    // Each modulator's place among those of `from` (-1: new), whose phase it
+    // goes on from.
+    std::vector<int> controlsFrom;
+    // The first block of this one: the state of `from`, as it is by then.
+    void begin() const noexcept;
+
     std::unique_ptr<cydaw::engine::AudioRenderPlan> plan;
     // Scratch buffers owned by the audio thread. They are mutable because the
     // callback borrows the runtime as const: the snapshot's topology is frozen,
@@ -195,6 +222,32 @@ struct NativeDspRuntime::RuntimeState
     mutable std::atomic<std::uint64_t> controlSequence{};
     double sampleRate{48'000.0};
 };
+
+void NativeDspRuntime::RuntimeState::begin() const noexcept
+{
+    for (std::size_t index = 0; index < controlsFrom.size(); ++index)
+    {
+        if (controlsFrom[index] < 0)
+            continue;
+        auto &now = *controls[index];
+        const auto &was = *from->controls[static_cast<std::size_t>(controlsFrom[index])];
+        now.held = was.held;
+        now.next = was.next;
+        now.cycle = was.cycle;
+        now.smoothed = was.smoothed;
+        now.started = was.started;
+        now.noteOns = was.noteOns;
+        now.stage = was.stage;
+        now.level = was.level;
+        now.releaseFrom = was.releaseFrom;
+        now.gate = was.gate;
+        now.seed = was.seed;
+        now.phase = was.phase;
+        now.value.store(was.value.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    }
+    plan->takeOver();
+    begun = true;
+}
 
 namespace
 {
@@ -299,21 +352,39 @@ void NativeDspRuntime::applyBypasses(cydaw::engine::AudioRenderPlan &plan, const
 
 Result NativeDspRuntime::setGraph(const cydaw::engine::NativeDspGraph &graph, const bool fromSilence)
 {
+    const std::lock_guard setting(settingLock_);
     std::string error;
+    // What the audio thread plays, or will to the end of its change: the last
+    // graph set, unless it has not started yet and is called back.
     std::shared_ptr<const RuntimeState> before;
-    cydaw::engine::NativeDspGraph beforeGraph;
+    std::shared_ptr<const RuntimeState> recalled;
     if (!fromSilence)
     {
         const std::lock_guard lock(configurationLock_);
         before = runtime_.current();
-        beforeGraph = graph_;
+        if (before != nullptr && before->from != nullptr)
+        {
+            auto expected = static_cast<int>(RuntimeState::waiting);
+            if (before->phase.compare_exchange_strong(expected, RuntimeState::calledBack))
+            {
+                recalled = before;
+                before = recalled->owner;
+            }
+        }
     }
-    auto compiled = compile(graph, error, before.get(), beforeGraph);
+    auto compiled = compile(graph, error, before);
     if (compiled == nullptr)
+    {
+        if (recalled != nullptr)
+            recalled->phase.store(RuntimeState::waiting);
         return Result::fail(!error.empty() ? error : "Cannot compile the bus graph");
+    }
     {
         const std::lock_guard lock(configurationLock_);
         graph_ = graph;
+        // What the graph before took over from is no longer read.
+        if (before != nullptr && before->plan != nullptr && before->plan->settled())
+            before->owner.reset();
         const auto *const published = compiled.get();
         runtime_.store(std::move(compiled));
         // Here too, for what is asked while nothing plays (a latency).
@@ -380,11 +451,80 @@ Result NativeDspRuntime::updateParameters(const cydaw::engine::NativeDspGraph &g
 
 void NativeDspRuntime::resetRealtime() noexcept
 {
-    const auto current=runtime_.read();
-    if(current==nullptr)return;
-    if(current->plan)current->plan->reset();
-    for(const auto& control:current->controls){control->phase=0;control->value.store(0,std::memory_order_relaxed);
-        control->cycle=std::numeric_limits<std::int64_t>::min();control->started=false;control->stage=0;control->level=0;}
+    finishChange();
+    const auto newest = runtime_.read();
+    if (newest == nullptr)
+        return;
+    const auto &current = *audible(*newest, 0);
+    if (current.plan)
+        current.plan->reset();
+    for (const auto &control : current.controls)
+    {
+        control->phase = 0;
+        control->value.store(0, std::memory_order_relaxed);
+        control->cycle = std::numeric_limits<std::int64_t>::min();
+        control->started = false;
+        control->stage = 0;
+        control->level = 0;
+    }
+}
+
+const NativeDspRuntime::RuntimeState *NativeDspRuntime::audible(const RuntimeState &newest,
+                                                                const std::uint32_t frames) const noexcept
+{
+    if (newest.from == nullptr || newest.begun)
+        return &newest;
+    const auto *const was = newest.from;
+    // (An edit came while the graph before had only been promised: that one
+    // is still to take over from its own.)
+    if (frames == 0 || (was->from != nullptr && !was->begun))
+        return audible(*was, frames);
+    if (newest.phase.load(std::memory_order_acquire) != RuntimeState::claimed)
+    {
+        auto expected = static_cast<int>(RuntimeState::waiting);
+        if (!was->plan->settled() || !newest.phase.compare_exchange_strong(expected, RuntimeState::claimed))
+            return was;
+    }
+    if (newest.plan->startsAfterFade() && was->plan->closeFor(*newest.plan, frames))
+        return was;
+    newest.begin();
+    return &newest;
+}
+
+void NativeDspRuntime::finishChange() noexcept
+{
+    const auto newest = runtime_.read();
+    if (newest != nullptr && newest->plan != nullptr)
+        finish(*newest);
+}
+
+void NativeDspRuntime::finish(const RuntimeState &state) noexcept
+{
+    if (state.from != nullptr && !state.begun)
+    {
+        auto expected = static_cast<int>(RuntimeState::waiting);
+        const auto ours = state.phase.load(std::memory_order_acquire) == RuntimeState::claimed ||
+                          state.phase.compare_exchange_strong(expected, RuntimeState::claimed);
+        finish(*state.from);
+        // Called back: another is on its way, and what plays goes on.
+        if (!ours)
+            return;
+        state.begin();
+    }
+    state.plan->settle();
+}
+
+bool NativeDspRuntime::changing() const noexcept
+{
+    try
+    {
+        const auto runtime = runtime_.current();
+        return runtime != nullptr && runtime->plan != nullptr && !runtime->plan->settled();
+    }
+    catch (...)
+    {
+        return false;
+    }
 }
 
 bool NativeDspRuntime::updateNodeParametersRealtime(const cydaw::engine::NativeDspNode &node) noexcept
@@ -446,8 +586,8 @@ int NativeDspRuntime::latencySamples() const noexcept
 
 bool NativeDspRuntime::quietInside() const noexcept
 {
-    const auto runtime = runtime_.read();
-    return runtime == nullptr || runtime->plan == nullptr || runtime->plan->loudestInside() < 1.0e-6f;
+    const auto newest = runtime_.read();
+    return newest == nullptr || newest->plan == nullptr || audible(*newest, 0)->plan->loudestInside() < 1.0e-6f;
 }
 
 int NativeDspRuntime::latencySamplesRealtime() const noexcept
@@ -499,8 +639,8 @@ void NativeDspRuntime::prepare(const double sampleRate, const int maximumBlockSi
 }
 
 std::shared_ptr<NativeDspRuntime::RuntimeState> NativeDspRuntime::compile(
-    const cydaw::engine::NativeDspGraph &graph, std::string &error, const RuntimeState *const before,
-    const cydaw::engine::NativeDspGraph &beforeGraph) const
+    const cydaw::engine::NativeDspGraph &graph, std::string &error,
+    const std::shared_ptr<const RuntimeState> &before) const
 {
     using namespace cydaw::engine;
     if (graph.nodes.empty() || graph.outputNodeId == 0)
@@ -521,28 +661,56 @@ std::shared_ptr<NativeDspRuntime::RuntimeState> NativeDspRuntime::compile(
     auto runtime = std::make_shared<RuntimeState>();
     const ProcessSpec spec{sampleRate, static_cast<std::uint32_t>(maximumBlockSize), static_cast<std::uint32_t>(channelCount)};
     // The cards that go on: their processors are shared with the plan that
-    // plays, and left alone until this one does. The publisher's one reader
-    // finishes the old plan's block before it can see the new plan, and never
-    // comes back to the old: a processor is run by one of them at a time.
+    // plays, and left alone until this one does. The audio thread runs one of
+    // the two in a block and, once in the new plan, never comes back to the
+    // old: a processor is run by one of them at a time.
     std::unordered_set<std::uint64_t> kept;
-    const auto stable = std::min(graph.firstGeneratedId, beforeGraph.firstGeneratedId);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> same;
+    {
+        // A key found twice says nothing.
+        std::unordered_set<std::uint64_t> twice;
+        for (const auto &node : graph.nodes)
+        {
+            const auto key = node.key != 0 ? node.key : node.id < graph.firstGeneratedId ? node.id : 0;
+            if (key != 0 && !runtime->idOfKey.emplace(key, node.id).second)
+                twice.insert(key);
+        }
+        for (const auto key : twice)
+            runtime->idOfKey.erase(key);
+    }
+    // The node there that this one goes on from, 0 for none.
+    std::unordered_map<std::uint64_t, std::uint64_t> thereOf;
+    if (before != nullptr && before->plan != nullptr && before->plan->spec() == spec)
+        for (const auto &[key, id] : runtime->idOfKey)
+            if (const auto was = before->idOfKey.find(key); was != before->idOfKey.end())
+                thereOf.emplace(id, was->second);
     const auto keeper = [&](const NativeDspNode &node) -> std::shared_ptr<AudioProcessor> {
-        if (before == nullptr || before->plan == nullptr || !(before->plan->spec() == spec) || node.id >= stable)
+        const auto there = thereOf.find(node.id);
+        if (there == thereOf.end())
             return {};
-        const auto was = before->audioDefinitions.find(node.id);
+        const auto was = before->audioDefinitions.find(there->second);
         if (was == before->audioDefinitions.end() || !canKeepNativeDspProcessor(was->second, node))
             return {};
-        auto processor = before->plan->processor(node.id);
+        auto processor = before->plan->processor(there->second);
         if (processor != nullptr)
+        {
             kept.insert(node.id);
+            same.emplace_back(node.id, there->second);
+        }
         return processor;
     };
+    // Nothing to fade from in a graph never heard (one that has just claimed
+    // its place is about to be).
+    const auto follows = before != nullptr && before->plan != nullptr && before->plan->spec() == spec &&
+                         (before->played.load(std::memory_order_acquire) || before->from != nullptr);
     auto compiled = compileNativeDspGraph(
         graph, spec,
         [&runtime](const NativeDspNode &node, AudioProcessor *processor) {
             runtime->processors.emplace(node.id, processor);
         },
-        keeper);
+        keeper,
+        follows ? NativeDspPlanFollower([&](AudioRenderPlanBuilder &builder) { builder.follow(*before->plan, same); })
+                : NativeDspPlanFollower());
     if (!compiled)
     {
         error = std::string(compiled.message);
@@ -550,17 +718,15 @@ std::shared_ptr<NativeDspRuntime::RuntimeState> NativeDspRuntime::compile(
     }
     runtime->plan = std::move(compiled.plan);
     // A card switched off is so from the first block, not faded out of what it
-    // would sound like; one that goes on is faded from where it was.
-    {
-        auto from = graph;
-        std::erase_if(from.bypasses, [&kept](const auto &bypass) { return kept.contains(bypass.node); });
-        for (const auto &bypass : beforeGraph.bypasses)
-            if (kept.contains(bypass.node))
-                from.bypasses.push_back(bypass);
-        applyBypasses(*runtime->plan, from);
-        runtime->plan->settleBypasses();
-    }
+    // would sound like; one that goes on is faded from where it was, which the
+    // plan finds as it takes over.
     applyBypasses(*runtime->plan, graph);
+    runtime->plan->settleBypasses();
+    if (follows)
+    {
+        runtime->from = before.get();
+        runtime->owner = before;
+    }
     runtime->sampleRate = sampleRate;
     runtime->modulations = graph.modulations;
     runtime->amounts = std::make_unique<std::atomic<float>[]>(std::max<std::size_t>(1, graph.modulations.size()));
@@ -648,6 +814,20 @@ std::shared_ptr<NativeDspRuntime::RuntimeState> NativeDspRuntime::compile(
         error = "The control-rate modulation graph contains a cycle";
         return {};
     }
+
+    // Each modulator goes on from where it is, in a graph that plays.
+    runtime->controlsFrom.assign(runtime->controls.size(), -1);
+    if (runtime->from != nullptr)
+        for (std::size_t index = 0; index < runtime->controls.size(); ++index)
+        {
+            auto &control = *runtime->controls[index];
+            const auto there = thereOf.find(control.id);
+            const auto was = there != thereOf.end() ? before->controlIndices.find(there->second) : before->controlIndices.end();
+            if (was == before->controlIndices.end() || before->controls[was->second]->kind != control.kind)
+                continue;
+            runtime->controlsFrom[index] = static_cast<int>(was->second);
+            control.value.store(before->controls[was->second]->value.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        }
 
     // Resolve every cable now, while allocating and searching is free. After
     // this point the callback walks pre-indexed slots instead of rescanning the
@@ -1216,11 +1396,14 @@ bool NativeDspRuntime::process(PlanarBuffer &buffer, const int startSample, cons
     std::array<const PlanarBuffer *, maximumExtraInputs> extraSources{};
     for (std::size_t bus = 0; bus < maximumExtraInputs; ++bus)
         extraSources[bus] = std::exchange(extraInputs_[bus], nullptr);
-    const auto runtime = runtime_.read();
-    if (runtime == nullptr || runtime->plan == nullptr || numSamples <= 0 ||
-        numSamples > static_cast<int>(runtime->input.maximumFrameCount()))
+    const auto newest = runtime_.read();
+    if (newest == nullptr || newest->plan == nullptr || numSamples <= 0 ||
+        numSamples > static_cast<int>(newest->input.maximumFrameCount()))
         return false;
     const auto frames = static_cast<std::uint32_t>(numSamples);
+    const auto *const runtime = audible(*newest, frames);
+    if (!runtime->played.load(std::memory_order_relaxed))
+        runtime->played.store(true, std::memory_order_release);
     const auto channels =
         static_cast<std::uint32_t>(std::min(buffer.getNumChannels(), static_cast<int>(runtime->input.channelCount())));
     auto input = runtime->input.view(frames);
@@ -1289,7 +1472,8 @@ bool NativeDspRuntime::sessionPlaying() noexcept
 void NativeDspRuntime::controlValuesNow(const std::uint64_t *nodeIds, float *values,
                                         const std::size_t count) const noexcept
 {
-    const auto runtime = runtime_.read();
+    const auto newest = runtime_.read();
+    const auto *const runtime = newest != nullptr ? audible(*newest, 0) : nullptr;
     for (std::size_t index = 0; index < count; ++index)
     {
         values[index] = std::numeric_limits<float>::quiet_NaN();
@@ -1419,6 +1603,11 @@ void NativeDspRuntime::takeNodePeaks(const std::uint64_t *nodes, const std::size
         return;
     }
     runtime->plan->takePeaks(nodes, count, left, right);
+    // Asked at each frame of an interface: here the graph before goes too,
+    // once the change from it is over.
+    if (const std::unique_lock lock(configurationLock_, std::try_to_lock);
+        lock.owns_lock() && runtime->owner != nullptr && runtime->plan->settled())
+        runtime->owner.reset();
 }
 
 std::size_t NativeDspRuntime::nodeReadings(const std::uint64_t node, float *into, const std::size_t count) const

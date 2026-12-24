@@ -39,9 +39,14 @@ CardContent content(const EditorNode& node)
 
 float width(const EditorNode& node)
 {
+    return node.boundary || node.collapsed ? width(node, {}) : width(node, content(node));
+}
+
+float width(const EditorNode& node, const CardContent& card)
+{
     if (node.boundary)
         return boundaryWidth;
-    return !node.collapsed && content(node).pane ? wideCardWidth : cardWidth;
+    return !node.collapsed && card.pane ? wideCardWidth : cardWidth;
 }
 
 int defaultSocketRows(const EditorNode& node)
@@ -63,9 +68,13 @@ float height(const EditorNode& node)
 
 float height(const EditorNode& node, const int rows)
 {
+    return node.collapsed ? height(node, {}, rows) : height(node, content(node), rows);
+}
+
+float height(const EditorNode& node, const CardContent& card, const int rows)
+{
     if (node.collapsed)
         return header + 4.0f;
-    const auto card = content(node);
     const auto knobRows = (static_cast<int>(card.knobs.size()) + card.columns - 1) / card.columns;
     return header + (rows > 0 ? rows * portRow + 8.0f : 0.0f) + (card.pane ? paneHeight + 8.0f : 0.0f)
            + knobRows * knobCellH + 8.0f;

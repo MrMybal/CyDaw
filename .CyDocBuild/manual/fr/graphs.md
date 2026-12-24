@@ -8,7 +8,7 @@ kind: guide
 previous: workshop
 next: interface-design
 section: Manuel / Créer des périphériques
-sourceRevision: b27d3c38e31b8282
+sourceRevision: 9188764fdccc41dc
 ---
 
 ## Vue d’ensemble {#overview}
@@ -24,9 +24,30 @@ Graphe montre les trajets audio, notes et contrôles dans un appareil. Les ident
 
 
 ## Construire et naviguer {#editing}
-Ajouter depuis l'arbre, Tab/recherche ou double-clic. Lâcher un câble dans le vide peut chercher les nœuds compatibles. Relier sortie/entrée du bon type. Audio, MIDI, Value, Trigger, Transport et Analysis transportent des données différentes : vérifier canaux et sens, pas seulement la couleur. Convertir explicitement quand nécessaire. Enlever un mauvais trajet au lieu d'accumuler les compensations.
+Ajouter depuis l'arbre, Tab/recherche ou double-clic. Relier sortie/entrée du bon type : le fil est attrapé par la prise la plus proche qui l'accepte, ou lâché sur une carte il trouve sa prise. Une entrée ne garde qu'un câble : le nouveau remplace l'ancien. Audio, MIDI, Value, Trigger, Transport et Analysis transportent des données différentes : vérifier canaux et sens, pas seulement la couleur. Un son tiré vers une prise de contrôle reçoit de lui-même le nœud qui le convertit. Enlever un mauvais trajet au lieu d'accumuler les compensations.
+
+| Geste | Résultat |
+| --- | --- |
+| Lâcher un câble dans le vide | Chercher parmi les nœuds qui l'acceptent ; celui choisi est relié. |
+| Glisser une carte sur un câble | Elle s'y insère. |
+| Clic droit sur un câble | Y insérer un nœud, l'écouter, le redresser, le couper. |
+| Glisser un câble / double-clic dessus | Le courber par un point / ajouter un point ; double-clic sur un point : l'enlever. |
+| Glisser une prise d'entrée reliée | Reprendre le bout du câble. |
+| Ctrl+glisser une prise / Alt+clic | Déplacer tous ses câbles / les couper. |
+| Maj+Suppr | Supprimer la carte en gardant le lien. |
+| Ctrl+C, X, V, D | Copier, couper, coller (aussi dans un autre graphe), dupliquer. |
+| Maj+W, S, A, D / Q | Aligner en haut, en bas, à gauche, à droite / redresser les câbles. |
+| C | Commentaire autour des cartes choisies ; glisser son titre les emporte. |
+| B / S / F2 | Éteindre la carte / l'écouter seule / la renommer. |
+
+Le bouton clavier de la barre du graphe rappelle tous ces gestes. Chacun s'annule en un pas avec Ctrl+Z.
 
 Déplacer/zoomer le canevas, cadrer et ranger par les outils. Détails suit la sélection. Entrer dans un graphe imbriqué puis revenir par fil d'Ariane/retour ou Échap. Ctrl+G groupe les cartes ; contrôler les frontières créées.
+
+## Modifier pendant la lecture {#live}
+Le graphe se modifie sans arrêter le son. Un câble ajouté, coupé ou déplacé passe en fondu de 20 ms ; ce qui n'a pas changé continue, avec ses échos, ses enveloppes et ses notes tenues. Si un changement rend le graphe impossible à jouer, le son d'avant continue : la carte en cause est entourée de rouge et la barre dit pourquoi. Une carte entourée d'orange ne fait pas d'erreur, mais plus rien n'arrive à la sortie.
+
+Le niveau s'affiche sur le câble survolé et sur ceux des cartes choisies. Écouter seule (S) fait sortir le son d'une carte ; un export, lui, contient toujours le graphe entier.
 
 ## Construire l'interface du graphe {#exposure}
 Dans Détails, Exposer règle la présence d'une valeur/prise à la frontière. Ajouter ses E/S typées, nommées et classées plutôt que tout exposer. Create Input promeut une valeur en entrée externe et la relie. Create Variable crée une constante locale nommée qui garde valeur, unité et plage. Débrancher une entrée occupée avant promotion.

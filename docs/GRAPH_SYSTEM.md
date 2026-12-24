@@ -58,6 +58,28 @@ ancien reste donc reproductible même après la mise à jour d'un Graph install�
 5. Le moteur remplace atomiquement l'ancien plan par le nouveau à une frontière
    de bloc. Le callback ne verrouille pas, n'alloue pas et ne lit pas de JSON.
 
+### Un graphe modifié pendant qu'il joue
+
+Le nouveau plan reprend de l'ancien l'état de chaque carte qui n'a pas changé :
+lignes de retard, enveloppes, filtres, voix. Ses câbles s'ouvrent et ceux de
+l'ancien se ferment en fondu de 20 ms, sur les seuls endroits qui diffèrent. Là où
+un cycle empêche de jouer les deux à la fois, l'ancien finit de se fermer avant
+que le nouveau s'ouvre. Des modifications rapprochées s'enchaînent : un plan qui
+n'a encore rien joué est rappelé et refait à partir du dernier entendu.
+
+Un graphe qui ne se compile pas n'est pas publié : le précédent continue, et
+`GraphDocument::nativeDspProblem()` dit quelle carte est en cause. `silent`
+(rien n'atteint la sortie) n'est pas une erreur : le son se tait en fondu.
+
+Un export part toujours de zéro (`setGraph(graph, true)`), sans reprise d'état ni
+écoute d'une carte seule. `tests/GraphLiveEditTests.cpp` vérifie sur le son rendu
+l'absence de clic et l'état conservé, `tests/v2_graph_live_check.py` les gestes dans
+l'application.
+
+La commande `graph_edit` donne les mêmes gestes à distance (insérer sur un câble,
+déplacer ou courber un câble, enlever en gardant le lien, copier, aligner,
+commenter, éteindre, écouter seule).
+
 Un cycle DSP est refusé sauf s'il traverse une primitive déclarée comme cassant
 le cycle (par exemple un délai d'au moins un échantillon). Un cycle de dépendance
 entre deux définitions de Graph est toujours refusé.

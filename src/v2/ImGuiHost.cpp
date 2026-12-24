@@ -583,12 +583,15 @@ void ImGuiHost::frame()
     ImGui_ImplWin32_NewFrame();
     if (beforeNewFrame)
         beforeNewFrame();
-    ImGui::NewFrame();
-    cyui::setLocale(ui::language().toRawUTF8());
-    if (onFrame)
-        onFrame();
-    cyui::renderNotifications();
-    ImGui::Render();
+    {
+        const FrameCost::Scope measured(cost_);
+        ImGui::NewFrame();
+        cyui::setLocale(ui::language().toRawUTF8());
+        if (onFrame)
+            onFrame();
+        cyui::renderNotifications();
+        ImGui::Render();
+    }
 
     const auto background = theme::vec(theme::palette().bg0);
     const float clear[4] = { background.x, background.y, background.z, 1.0f };

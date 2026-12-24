@@ -312,9 +312,29 @@ struct NativeDspNode {
     // The instrument a Replacer plays at each transient (Containers.h),
     // compiled by the host from the instrument the card holds.
     std::shared_ptr<const PolySynthGraphPlan> instrument;
+    // Which authored card it stands for, the same from one compilation to
+    // the next wherever its id moves to (nativeDspNodeKey: the cards from the
+    // graph down to it): a graph edited while it plays goes on with what it
+    // held. 0: not known.
+    std::uint64_t key {};
 
-    [[nodiscard]] bool operator==(const NativeDspNode&) const = default;
+    // The node as it sounds: its key is not part of it.
+    [[nodiscard]] bool operator==(const NativeDspNode& other) const
+    {
+        return id == other.id && kind == other.kind && parameters == other.parameters && wavetable == other.wavetable
+               && inputBus == other.inputBus && impulse == other.impulse && instrument == other.instrument;
+    }
 };
+
+// The key of a card inside the one (or the graph, 0) whose key is `inside`.
+[[nodiscard]] constexpr std::uint64_t nativeDspNodeKey(const std::uint64_t inside, const std::uint64_t card) noexcept
+{
+    auto mixed = inside * 0x9e3779b97f4a7c15ull + card + 0x632be59bd9b4e019ull;
+    mixed = (mixed ^ (mixed >> 30u)) * 0xbf58476d1ce4e5b9ull;
+    mixed = (mixed ^ (mixed >> 27u)) * 0x94d049bb133111ebull;
+    mixed ^= mixed >> 31u;
+    return mixed != 0 ? mixed : 1;
+}
 
 struct NativeDspConnection {
     std::uint64_t source {};
@@ -368,10 +388,11 @@ struct NativeDspGraph {
     std::vector<NativeDspModulationConnection> modulations;
     std::uint64_t outputNodeId {};
     std::vector<NativeDspBypass> bypasses;
-    // The ids from here up were given out for this graph alone (the insides
-    // of a device): in the next one, the same id may be another card's. Those
-    // below are their cards' own, so a card found again under its id goes on
-    // sounding. 0: nothing is known of them.
+    // For the nodes without a key: the ids from here up were given out for
+    // this graph alone (the insides of a device), and in the next one the
+    // same id may be another card's. Those below are their cards' own, so a
+    // card found again under its id goes on sounding. 0: nothing is known of
+    // them.
     std::uint64_t firstGeneratedId {};
 
     // The graph as it sounds: how its ids were given out is not part of it.

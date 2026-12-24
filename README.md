@@ -55,7 +55,7 @@ Build track chains with native EQ, compression, limiting, saturation, delays, re
 
 ### From a graph to your own tool
 
-Connect typed audio, MIDI and control ports, expose parameters and prepare presets. Design the full editor and compact device card separately. Export an editable `.cydawdevice` for another compatible CyDaw installation, or build **VST3, CLAP and LV2** with the required compiler/SDKs. Windows and Linux x64 export targets are documented; cross-compilation alone does not validate a plugin in a Linux host. macOS export is deferred.
+Connect typed audio, MIDI and control ports, expose parameters and prepare presets. Rewire the graph while it plays: changes fade in without a click, and echoes, envelopes and held notes carry on. Design the full editor and compact device card separately. Export an editable `.cydawdevice` for another compatible CyDaw installation, or build **VST3, CLAP and LV2** with the required compiler/SDKs. Windows and Linux x64 export targets are documented; cross-compilation alone does not validate a plugin in a Linux host. macOS export is deferred.
 
 [![CyDaw graph connecting a wavetable instrument, envelope, gain and voice filter](website/assets/workshop-showcase.png)](website/assets/workshop-showcase.png)
 
@@ -68,7 +68,7 @@ Connect typed audio, MIDI and control ports, expose parameters and prepare prese
 - **Controllers:** learn MIDI/OSC mappings, gamepad or computer-keyboard controls, ranges, curves and bidirectional feedback.
 - **Project interchange:** readers for Ableton Live, Bitwig, Studio One, REAPER, FL Studio, Ardour, LMMS, Zrythm, DAWproject and AAF; fidelity varies. Read the import report and compare against a reference render.
 - **Sound library:** local folders and downloadable banks, categories, favourites and tempo/key filters; optional description search uses a separately downloaded model.
-- **AI assistant and automation:** **Help → AI assistant**, `cydawctl` and local MCP share 50 tools for Studio, graphs, Cinema, DJ Mix, Foundry and Plugin Workshop. Enable local MCP, then copy its address and its token to connect; the **Free** profile needs the address alone. [Assistant and MCP guide](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/mcp).
+- **AI assistant and automation:** **Help → AI assistant**, `cydawctl` and local MCP share 51 tools for Studio, graphs, Cinema, DJ Mix, Foundry and Plugin Workshop. Enable local MCP, then copy its address and its token to connect; the **Free** profile needs the address alone. [Assistant and MCP guide](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/mcp).
 - **English and French:** application UI and illustrated documentation, with HTML navigation, search, images and diagrams.
 
 ## Sound banks and documentation

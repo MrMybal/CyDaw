@@ -4847,6 +4847,8 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
         if (roots.empty())
             return graph;
         graph.nodes.push_back({ newId, Kind::input });
+        // The same card each time the graph is hosted, whatever its number.
+        graph.nodes.back().key = cydaw::engine::nativeDspNodeKey(0, ~std::uint64_t {});
         for (const auto root : roots)
             graph.connections.push_back({ newId, root, 0, 0 });
         return graph;
@@ -6244,6 +6246,15 @@ bool AudioTrackController::readSimulationTap(const std::uint64_t nodeId, const b
 {
     return simulation_->instrument.load(std::memory_order_acquire) ? simulation_->synth.effects.readTap(nodeId, input, frame)
                                                                    : simulation_->effect.readTap(nodeId, input, frame);
+}
+
+void AudioTrackController::simulationNodePeaks(const std::vector<std::uint64_t>& nodes, std::vector<float>& left,
+                                               std::vector<float>& right) const
+{
+    left.assign(nodes.size(), 0.0f);
+    right.assign(nodes.size(), 0.0f);
+    const auto& chain = simulation_->instrument.load(std::memory_order_acquire) ? simulation_->synth.effects : simulation_->effect;
+    chain.takeNodePeaks(nodes.data(), nodes.size(), left.data(), right.data());
 }
 
 std::vector<std::pair<std::uint64_t, float>> AudioTrackController::simulationControlValues() const
@@ -7796,6 +7807,14 @@ bool AudioTrackController::readVirtualBusTap(const std::uint64_t busId, const st
                                              cydaw::engine::AudioAnalysisFrame& frame) const
 {
     return virtualBusRouter_.readTap(busId, nodeId, input, frame);
+}
+
+void AudioTrackController::virtualBusNodePeaks(const std::uint64_t busId, const std::vector<std::uint64_t>& nodes,
+                                               std::vector<float>& left, std::vector<float>& right) const
+{
+    left.assign(nodes.size(), 0.0f);
+    right.assign(nodes.size(), 0.0f);
+    virtualBusRouter_.takeNodePeaks(busId, nodes.data(), nodes.size(), left.data(), right.data());
 }
 
 bool AudioTrackController::setTrackInputBus(const std::size_t trackIndex,

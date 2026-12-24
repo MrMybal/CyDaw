@@ -11,6 +11,7 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 
 namespace cydaw::engine {
 namespace {
@@ -280,6 +281,9 @@ public:
                         controlTelemetryTargets.push_back(
                             { endpoint.nodeId, node.id });
                 }
+            // The root's own card, whatever inside it does not compile.
+            if (preservePrimitiveIds && failedCard == 0 && !validation)
+                failedCard = node.id;
             nodeExpansions.emplace(node.id, std::move(expansion));
         }
 
@@ -351,6 +355,8 @@ public:
 
     NativeDspGraph native;
     std::vector<CompiledControlTelemetryTarget> controlTelemetryTargets;
+    // The root's first node that does not compile.
+    std::uint64_t failedCard {};
 
 private:
     static void append(std::vector<NativeEndpoint>& destination,
@@ -412,6 +418,7 @@ private:
         NativeDspNode through;
         through.id = nextNativeNodeId++;
         through.kind = NativeDspNodeKind::passthrough;
+        through.key = nativeDspNodeKey(inside, node.id);
         native.nodes.push_back(through);
         Expansion expansion;
         expansion.inputs[in->id].push_back({ through.id, 1 });
@@ -453,6 +460,7 @@ private:
         NativeDspNode nativeNode;
         nativeNode.id = preserveNodeId ? node.id : nextNativeNodeId++;
         nativeNode.kind = audioKind.has_value() ? *audioKind : *controlKind;
+        nativeNode.key = nativeDspNodeKey(inside, node.id);
         for (const auto& parameter : node.parameters)
             (void) applyParameter(nativeNode, node.processorKey,
                                   parameter.key,
@@ -529,7 +537,10 @@ private:
                          + node.graph->toString(), node.id);
             return expansion;
         }
+        const auto here = nativeDspNodeKey(inside, node.id);
+        const auto outside = std::exchange(inside, here);
         expansion = expand(*nested, false);
+        inside = outside;
         // A wire straight across the nested Graph (its audio input to its
         // output: an empty device, a thru with a meter tapping it): a
         // passthrough node stands for it, for the parent's cables to reach.
@@ -542,6 +553,7 @@ private:
             NativeDspNode through;
             through.id = nextNativeNodeId++;
             through.kind = NativeDspNodeKind::passthrough;
+            through.key = nativeDspNodeKey(nativeDspNodeKey(nativeDspNodeKey(here, graph::boundaryNodeId), in), out);
             native.nodes.push_back(through);
             expansion.inputs[in].push_back({ through.id, 1 });
             expansion.outputs[out].push_back({ through.id, 2 });
@@ -635,6 +647,8 @@ private:
     graph::ValidationResult& validation;
     const graph::PrimitiveRegistry& primitives;
     std::uint64_t nextNativeNodeId { 1 };
+    // The key of the instance being expanded; 0, the graph itself.
+    std::uint64_t inside {};
 };
 
 } // namespace
@@ -658,6 +672,7 @@ GraphDefinitionCompileResult compileGraphDefinitionToNativeDsp(
 
     Compiler compiler(library, result.validation);
     auto rootExpansion = compiler.expand(*definition, true);
+    result.failedCard = compiler.failedCard;
     if (!result.validation)
         return result;
 
@@ -683,6 +698,7 @@ GraphDefinitionCompileResult compileGraphDefinitionToNativeDsp(
             const auto inputNodeId = nextId++;
             NativeDspNode input { inputNodeId, NativeDspNodeKind::input, {} };
             input.inputBus = bus++;
+            input.key = nativeDspNodeKey(nativeDspNodeKey(0, graph::boundaryNodeId), port.id);
             compiler.native.nodes.push_back(input);
             inputNodes[port.id] = inputNodeId;
             const auto targets = rootExpansion.inputs.find(port.id);
@@ -736,6 +752,7 @@ GraphDefinitionCompileResult compileGraphDefinitionToNativeDsp(
             { clockInputNodeId, NativeDspNodeKind::input, {} });
         compiler.native.nodes.push_back(
             { clockOutputNodeId, NativeDspNodeKind::output, {} });
+        compiler.native.nodes.back().key = nativeDspNodeKey(0, graph::boundaryNodeId);
         compiler.native.connections.push_back(
             { clockInputNodeId, clockOutputNodeId });
         compiler.native.outputNodeId = clockOutputNodeId;
@@ -743,6 +760,7 @@ GraphDefinitionCompileResult compileGraphDefinitionToNativeDsp(
         const auto outputNodeId = nextId++;
         compiler.native.nodes.push_back(
             { outputNodeId, NativeDspNodeKind::output, {} });
+        compiler.native.nodes.back().key = nativeDspNodeKey(0, graph::boundaryNodeId);
         compiler.native.outputNodeId = outputNodeId;
         for (const auto& port : definition->ports) {
             if (port.type != graph::PortType::audio

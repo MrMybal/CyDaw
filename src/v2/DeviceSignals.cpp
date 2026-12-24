@@ -23,11 +23,20 @@ void DeviceSignals::updateTarget(const Target& target, const GraphSlot& slot)
     if (updatedFrame_ == ImGui::GetFrameCount() && tapped_ && *tapped_ == target && spansSlot_ == &slot)
         return;
     updatedFrame_ = ImGui::GetFrameCount();
-    // Where each device runs in the engine, again only when the graph changed.
-    if (spansSlot_ != &slot || spansRevision_ != slot.revision()) {
-        spans_ = slot.graph().editorNativeSpans();
+    // Where each device runs in the engine, again only when the graph
+    // changed: at once for its cards and cables, once settled for a setting
+    // (working it out for each step of a knob held it back).
+    const auto& graph = slot.graph();
+    const auto time = ImGui::GetTime();
+    if (graph.editorSoundSerial() != spansSound_) {
+        spansSound_ = graph.editorSoundSerial();
+        soundSettled_ = time + 0.25;
+    }
+    if (spansSlot_ != &slot || spansShape_ != graph.editorShapeSerial() || (soundSettled_ > 0.0 && time >= soundSettled_)) {
+        spans_ = graph.editorNativeSpans();
         spansSlot_ = &slot;
-        spansRevision_ = slot.revision();
+        spansShape_ = graph.editorShapeSerial();
+        soundSettled_ = 0.0;
     }
     const auto setTaps = [this](const Target& where, const std::vector<app::NativeDspRuntime::TapRequest>& taps) {
         if (source_.setTaps)
@@ -43,14 +52,17 @@ void DeviceSignals::updateTarget(const Target& target, const GraphSlot& slot)
     takeLevels(target);
 
     // The cards in signal order, as far as the engine keeps taps.
-    auto nodes = slot.graph().editorNodes();
-    std::stable_sort(nodes.begin(), nodes.end(), [](const auto& a, const auto& b) { return a.position.x < b.position.x; });
+    if (const auto positions = slot.graph().editorPositionSerial();
+        orderSlot_ != &slot || orderRevision_ != slot.revision() || orderPositions_ != positions) {
+        orderSlot_ = &slot;
+        orderRevision_ = slot.revision();
+        orderPositions_ = positions;
+        order_ = slot.graph().editorOpenCards();
+    }
     std::vector<std::uint64_t> shown;
     std::vector<app::NativeDspRuntime::TapRequest> wanted;
-    for (const auto& node : nodes) {
-        if (node.boundary || node.collapsed)
-            continue;
-        const auto span = spans_.find(node.id);
+    for (const auto id : order_) {
+        const auto span = spans_.find(id);
         if (span == spans_.end() || span->second.exits.empty())
             continue;
         if (wanted.size() + 2 > app::NativeDspRuntime::tapCount)
@@ -58,7 +70,7 @@ void DeviceSignals::updateTarget(const Target& target, const GraphSlot& slot)
         if (!span->second.instrument && !span->second.entries.empty())
             wanted.push_back({ span->second.entries.front(), true });
         wanted.push_back({ span->second.exits.front(), false });
-        shown.push_back(node.id);
+        shown.push_back(id);
     }
     const auto same = wanted.size() == taps_.size()
                       && std::equal(wanted.begin(), wanted.end(), taps_.begin(), [](const auto& a, const auto& b) {
@@ -122,9 +134,9 @@ void DeviceSignals::updateTarget(const Target& target, const GraphSlot& slot)
 
 void DeviceSignals::takeLevels(const Target& target)
 {
-    // A track's chain: the loudest each card's last nodes gave out since the
-    // last frame, then a meter's fall (about 24 dB a second).
-    if (target.simulation || target.track.isBus() || !source_.peaks) {
+    // The loudest each card's last nodes gave out since the last frame, then
+    // a meter's fall (about 24 dB a second).
+    if (!source_.peaks) {
         levels_.clear();
         return;
     }
@@ -133,7 +145,7 @@ void DeviceSignals::takeLevels(const Target& target)
         nodes.insert(nodes.end(), span.exits.begin(), span.exits.end());
     std::vector<float> left;
     std::vector<float> right;
-    source_.peaks(target.track, nodes, left, right);
+    source_.peaks(target.simulation, target.track, nodes, left, right);
     const auto now = ImGui::GetTime();
     const auto fall = static_cast<float>(std::pow(10.0, -24.0 / 20.0 * std::clamp(now - levelsTaken_, 0.0, 0.5)));
     levelsTaken_ = now;

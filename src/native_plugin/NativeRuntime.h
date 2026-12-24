@@ -91,9 +91,12 @@ class NativeDspRuntime
   public:
     NativeDspRuntime();
 
-    // A card the graph before had too (the same id, not a generated one, kind,
-    // rate, block and channels) goes on with its state: adding or moving a
-    // card cuts no reverb's or delay's tail. `fromSilence`: none does.
+    // While a graph plays, another takes over from it without a cut: a card
+    // both have (NativeDspNode::key, else an id not generated; the same kind,
+    // rate, block and channels) goes on with its state, whatever changes
+    // around it, a modulator with its phase; what is new is faded in, what is
+    // gone faded out. A graph that does not compile changes nothing: the one
+    // before plays on. `fromSilence`: all starts anew, at once.
     [[nodiscard]] Result setGraph(const cydaw::engine::NativeDspGraph &graph, bool fromSilence = false);
     [[nodiscard]] Result updateParameters(const cydaw::engine::NativeDspGraph &graph);
     // Realtime-safe fast path used by host automation. The render topology and
@@ -113,6 +116,13 @@ class NativeDspRuntime
     // silent in the last block, one switched off or muted further on too (a
     // delay that would still ring when it is heard again).
     [[nodiscard]] bool quietInside() const noexcept;
+    // Audio thread, between two process() calls: the last graph set is heard
+    // from the next block on, without the fade from the one before (a render
+    // that starts).
+    void finishChange() noexcept;
+    // Whether a graph set while another played is still on its way: the fade
+    // not over, or no block played since. Control thread.
+    [[nodiscard]] bool changing() const noexcept;
     // Control thread. Whether a node's values can move that latency, and what
     // it is once these nodes' values are taken (they are, here: the audio
     // thread may not have run since they were turned).
@@ -254,11 +264,13 @@ class NativeDspRuntime
     };
 
     struct RuntimeState;
-    // `before`, with the graph it was made of: what plays now, whose cards may
-    // go on in the new one.
+    // `before`: what plays now, that the new one takes over from.
     [[nodiscard]] std::shared_ptr<RuntimeState> compile(const cydaw::engine::NativeDspGraph &graph, std::string &error,
-                                                        const RuntimeState *before = nullptr,
-                                                        const cydaw::engine::NativeDspGraph &beforeGraph = {}) const;
+                                                        const std::shared_ptr<const RuntimeState> &before = {}) const;
+    // Audio thread: which of the last graph set and the one it takes over
+    // from plays the next `frames` (0: only asked, nothing starts).
+    [[nodiscard]] const RuntimeState *audible(const RuntimeState &newest, std::uint32_t frames) const noexcept;
+    static void finish(const RuntimeState &state) noexcept;
     void evaluateControls(const RuntimeState &runtime, int numSamples, double timelineSeconds) noexcept;
     // The cables' values and the automation's written into the parameters
     // they drive, each touched node updated once.
@@ -266,6 +278,8 @@ class NativeDspRuntime
     void captureTaps(const RuntimeState &runtime, std::uint32_t frames) noexcept;
 
     mutable std::mutex configurationLock_;
+    // One setGraph() at a time.
+    std::mutex settingLock_;
     cydaw::engine::NativeDspGraph graph_;
     cydaw::realtime::RtPublisher<RuntimeState> runtime_;
     double sampleRate_{48'000.0};

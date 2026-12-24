@@ -1,4 +1,5 @@
 #include "GraphDocument.h"
+#include "GraphDocumentJson.h"
 #include "GraphPluginProjectGenerator.h"
 #include "GraphPresetFile.h"
 #include "JsonValue.h"
@@ -80,6 +81,10 @@ std::vector<GraphDocument::EditorNode> GraphDocument::editorNodes() const {
     }
     entry.boundary = isBoundaryNode(node);
     entry.invalid = invalidGraphNodes_.contains(node.id);
+    if (entry.invalid)
+      if (const auto why = graphNodeValidationMessages_.find(node.id);
+          why != graphNodeValidationMessages_.end())
+        entry.problem = why->second;
     entry.description = node.description;
     if (const auto *type = findType(node.typeKey)) {
       // A card named as its type is named in the language now: the
@@ -177,6 +182,26 @@ std::vector<GraphDocument::EditorNode> GraphDocument::editorNodes() const {
     out.push_back(std::move(entry));
   }
   return out;
+}
+int GraphDocument::editorCountOfType(const std::string_view prefix) const {
+  const auto start = cydaw::base::Text(std::string(prefix));
+  return static_cast<int>(
+      std::ranges::count_if(nodes_, [&start](const Node &node) {
+        return node.typeKey.startsWith(start);
+      }));
+}
+std::vector<std::uint64_t> GraphDocument::editorOpenCards() const {
+  std::vector<std::pair<float, std::uint64_t>> placed;
+  placed.reserve(nodes_.size());
+  for (const auto &node : nodes_)
+    if (!node.collapsed && !isBoundaryNode(node))
+      placed.emplace_back(node.position.x, node.id);
+  std::ranges::stable_sort(placed, {}, &std::pair<float, std::uint64_t>::first);
+  std::vector<std::uint64_t> ids;
+  ids.reserve(placed.size());
+  for (const auto &card : placed)
+    ids.push_back(card.second);
+  return ids;
 }
 cydaw::base::Text
 GraphDocument::editorNodeTypeKey(const std::uint64_t id) const {
@@ -372,7 +397,8 @@ GraphDocument::editorConnections() const {
     entry.amount = connection.amount;
     entry.drivesParameter = connection.kind == PortKind::control &&
                             controlCableTarget(connection).has_value();
-    out.push_back(entry);
+    entry.points = connection.routingPoints;
+    out.push_back(std::move(entry));
   }
   return out;
 }
@@ -560,18 +586,40 @@ int GraphDocument::editorAudioChannels(const std::uint64_t nodeId,
     return socket->channels;
   return input ? audioInputChannels(*node) : audioOutputChannels(*node);
 }
+cydaw::base::Text GraphDocument::converterBetween(
+    const std::uint64_t source, const std::uint64_t sourcePort,
+    const std::uint64_t destination,
+    const std::uint64_t destinationPort) const {
+  const auto from = editorAudioChannels(source, sourcePort, false);
+  const auto to = editorAudioChannels(destination, destinationPort, true);
+  const auto kindOf = [](const Node *node, const std::uint64_t port) {
+    if (node != nullptr)
+      for (const auto &socket : node->ports)
+        if (socket.id == port)
+          return static_cast<int>(enginePortKind(socket.type));
+    return -1;
+  };
+  const auto fromKind = kindOf(findNode(source), sourcePort);
+  const auto toKind = kindOf(findNode(destination), destinationPort);
+  return
+      // A sound onto a value: how loud it is.
+      fromKind == static_cast<int>(PortKind::audio) &&
+              toKind == static_cast<int>(PortKind::control)
+          ? "envelope-follower"
+      : fromKind != toKind   ? ""
+      : from == 1 && to == 2 ? "mono-to-stereo"
+      : from == 2 && to == 1 ? "stereo-to-mono"
+                             : "";
+}
 std::uint64_t GraphDocument::editorConnectThroughConverter(
     const std::uint64_t source, const std::uint64_t sourcePort,
     const std::uint64_t destination, const std::uint64_t destinationPort) {
   if (editingLocked_)
     return 0;
-  const auto from = editorAudioChannels(source, sourcePort, false);
-  const auto to = editorAudioChannels(destination, destinationPort, true);
-  const cydaw::base::Text key = from == 1 && to == 2   ? "mono-to-stereo"
-                                : from == 2 && to == 1 ? "stereo-to-mono"
-                                                       : cydaw::base::Text();
   const auto *a = findNode(static_cast<NodeId>(source));
   const auto *b = findNode(static_cast<NodeId>(destination));
+  const auto key =
+      converterBetween(source, sourcePort, destination, destinationPort);
   if (key.isEmpty() || a == nullptr || b == nullptr)
     return 0;
   // Between the two cards, a little below the cable.
@@ -580,13 +628,12 @@ std::uint64_t GraphDocument::editorConnectThroughConverter(
                                       0.08f);
   // One undo step for the converter and its two cables (none when they
   // cannot be made): the card is added without a step of its own.
-  std::uint64_t converter{};
-  {
-    const cydaw::base::ScopedValueSetter<bool> quiet(restoringHistory_, true);
-    converter = addNodeForRemote(key, clampedPosition(middle));
-  }
-  if (converter == 0)
+  EditorGroup group(*this);
+  const auto converter = addNodeForRemote(key, clampedPosition(middle));
+  if (converter == 0) {
+    group.abandon();
     return 0;
+  }
   const auto id = static_cast<NodeId>(converter);
   if (connectReplacingInput(static_cast<NodeId>(source), id,
                             static_cast<cydaw::graph::PortId>(sourcePort), 1) &&
@@ -596,15 +643,13 @@ std::uint64_t GraphDocument::editorConnectThroughConverter(
     for (auto &node : nodes_)
       if (node.id == source || node.id == destination || node.id == id)
         node.serialised = cydaw::base::Value();
+    applyDefaultCableMode(id, destination, destinationPort);
     synchroniseGraphInterface();
     ;
     notifyLayoutChanged("v2-connect-converter");
     return converter;
   }
-  {
-    const cydaw::base::ScopedValueSetter<bool> quiet(restoringHistory_, true);
-    (void)editorRemoveNodes({converter});
-  }
+  group.abandon();
   return 0;
 }
 cydaw::base::Text GraphDocument::connectionProblemText(
@@ -693,6 +738,7 @@ void GraphDocument::editorMoveNodes(
       node->position = clampedPosition(position);
       node->serialised = cydaw::base::Value();
     }
+  ++editorPositionSerial_;
   if (commit)
     notifyLayoutChanged("v2-move");
 }
@@ -767,6 +813,11 @@ bool GraphDocument::editorDisconnect(const std::uint64_t source,
 }
 std::map<std::uint64_t, GraphDocument::EditorNativeSpan>
 GraphDocument::editorNativeSpans() const {
+  // Of the graph last exported when it is this one: where a card runs does
+  // not hang on the values a new export would bring up to date.
+  if (exportCache_.has_value() && exportCacheSound_ == editorSoundSerial() &&
+      exportCacheSignature_ == structuralSignature())
+    return nativeSpansOf(exportCache_->nativeGraph);
   return nativeSpansOf(exportedNativeGraph());
 }
 std::optional<GraphDocument::EditorModuleInfo>
@@ -2078,6 +2129,7 @@ const cydaw::base::Identifier type("type");
 const cydaw::base::Identifier x("x");
 const cydaw::base::Identifier y("y");
 } // namespace jsonKeys
+using graphJson::deepCopy;
 std::set<std::uint64_t> containerFamily(const GraphDocument &graph,
                                         const std::uint64_t head) {
   std::set<std::uint64_t> family{head};
@@ -2097,42 +2149,6 @@ std::set<std::uint64_t> containerFamily(const GraphDocument &graph,
     }
   }
   return family;
-}
-cydaw::base::Value deepCopy(const cydaw::base::Value &value) {
-  return cydaw::base::JSON::parse(cydaw::base::JSON::toString(value, true));
-}
-cydaw::base::Value
-renumbered(const cydaw::base::Value &value,
-           const std::map<std::uint64_t, std::uint64_t> &ids) {
-  if (value.isString()) {
-    const auto text = value.toString();
-    if (!text.startsWith("node."))
-      return value;
-    const auto number = text.fromFirstOccurrenceOf("node.", false, false)
-                            .upToFirstOccurrenceOf(".", false, false);
-    if (number.isEmpty() || !number.containsOnly("0123456789"))
-      return value;
-    const auto found =
-        ids.find(static_cast<std::uint64_t>(number.getLargeIntValue()));
-    if (found == ids.end())
-      return value;
-    return "node." +
-           cydaw::base::Text(static_cast<std::int64_t>(found->second)) +
-           text.substring(5 + number.length());
-  }
-  if (const auto *array = value.getArray()) {
-    cydaw::base::Array<cydaw::base::Value> items;
-    for (const auto &item : *array)
-      items.add(renumbered(item, ids));
-    return items;
-  }
-  if (const auto *object = value.getDynamicObject()) {
-    auto copy = cydaw::base::Object::Ptr(new cydaw::base::Object());
-    for (const auto &property : object->getProperties())
-      copy->setProperty(property.name, renumbered(property.value, ids));
-    return cydaw::base::Value(copy.get());
-  }
-  return value;
 }
 } // namespace
 cydaw::base::Value
@@ -2251,62 +2267,8 @@ bool GraphDocument::editorApplyContainerState(const std::uint64_t head,
   const auto dy =
       static_cast<double>(headNode->position.y) -
       static_cast<double>(savedHeadValue->getProperty(jsonKeys::y, 0.0));
-  namespace modulators = cydaw::engine::modulator;
-  for (const auto &value : *savedNodes) {
-    const auto found = ids.find(idOf(value, jsonKeys::id));
-    if (found == ids.end())
-      continue;
-    auto copy = renumbered(deepCopy(value), ids);
-    auto *object = copy.getDynamicObject();
-    if (object == nullptr)
-      continue;
-    object->setProperty(jsonKeys::id, static_cast<std::int64_t>(found->second));
-    object->setProperty(
-        jsonKeys::x,
-        base::limit(0.0, 1.0,
-                    static_cast<double>(object->getProperty(jsonKeys::x)) +
-                        dx));
-    object->setProperty(
-        jsonKeys::y,
-        base::limit(0.0, 1.0,
-                    static_cast<double>(object->getProperty(jsonKeys::y)) +
-                        dy));
-    // A modulator: the card it belongs to, by its new id.
-    if (const auto *effect = cydaw::engine::effectForType(
-            object->getProperty(jsonKeys::type).toString().toStdString());
-        effect != nullptr && effect->control)
-      if (auto *bands = object->getProperty(jsonKeys::parameters)
-                            .getProperty("eqBands", {})
-                            .getArray();
-          bands != nullptr && bands->size() > modulators::ownerHighSlot) {
-        const auto owner = modulators::ownerOf(
-            static_cast<float>(
-                static_cast<double>((*bands)[modulators::ownerLowSlot])),
-            static_cast<float>(
-                static_cast<double>((*bands)[modulators::ownerHighSlot])));
-        if (const auto moved = ids.find(owner); moved != ids.end()) {
-          bands->set(modulators::ownerLowSlot,
-                     modulators::ownerLowOf(moved->second));
-          bands->set(modulators::ownerHighSlot,
-                     modulators::ownerHighOf(moved->second));
-        }
-      }
-    nodes->add(copy);
-  }
-  for (const auto &value : *savedLinks) {
-    const auto source = ids.find(idOf(value, jsonKeys::source));
-    const auto destination = ids.find(idOf(value, jsonKeys::destination));
-    if (source == ids.end() || destination == ids.end())
-      continue;
-    auto copy = deepCopy(value);
-    if (auto *object = copy.getDynamicObject()) {
-      object->setProperty(jsonKeys::source,
-                          static_cast<std::int64_t>(source->second));
-      object->setProperty(jsonKeys::destination,
-                          static_cast<std::int64_t>(destination->second));
-      links->add(copy);
-    }
-  }
+  graphJson::addCards(*savedNodes, *savedLinks, ids, dx, dy, 0.0, 1.0, *nodes,
+                      *links);
   // Its sound on, from its new last end.
   for (const auto &connection : onward) {
     auto link = cydaw::base::Object::Ptr(new cydaw::base::Object());
@@ -2637,6 +2599,7 @@ bool GraphDocument::editorSetComment(const std::uint64_t id,
       comment.title = title;
       comment.position = clampedPosition(position);
       comment.size = {std::max(0.05f, size.x), std::max(0.05f, size.y)};
+      ++editorPositionSerial_;
       if (commit)
         notifyLayoutChanged("v2-comment");
       return true;

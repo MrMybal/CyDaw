@@ -7,7 +7,7 @@ order: 34
 kind: guide
 previous: workspace
 next:
-revision: 4cfb2d2834216b1d
+revision: 6d369b72d8b4ae6a
 ---
 
 ## Overview {#overview}
@@ -56,6 +56,6 @@ Cinema reuses function keys for its own lower tools; use its visible labels. CyD
 ## Mouse and graph {#mouse}
 Drag the upper time band sideways to pan, down/up to zoom; double-click fits. Ctrl+wheel zooms Arrangement/Cinema around the pointer; Shift+wheel moves in time. Foundry wheel zooms waveform and Ctrl+wheel changes waveform height. Piano-roll Alt+wheel changes row height.
 
-Graph Tab/double-click searches nodes, F frames and A arranges; Alt-click cuts a cable. Ctrl+G groups selected nodes. Native controls use vertical drag, Ctrl for fine and Shift for coarse movement, wheel for steps and double-click for reset. Numeric entry is available on supported value fields. Escape exits armed modulation/learning states.
+Graph Tab/double-click searches nodes, F frames (F again: the whole graph) and A arranges; Alt-click cuts a cable, Shift+Del removes a card and keeps the link, C comments, B switches off, S hears a card alone, F2 renames, Shift+W/S/A/D aligns and Q straightens. Ctrl+G groups selected nodes. Every gesture: [graphs](doc:graphs#editing). Native controls use vertical drag, Ctrl for fine and Shift for coarse movement, wheel for steps and double-click for reset. Numeric entry is available on supported value fields. Escape exits armed modulation/learning states.
 
 See [workspace](doc:workspace), [graphs](doc:graphs) and [controllers](doc:controllers).

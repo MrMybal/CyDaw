@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace cydaw::engine {
@@ -46,8 +47,32 @@ struct RenderPlanResult {
     }
 };
 
+// Taking over from the plan that plays: how long the sound takes to go from
+// one graph to the other, and how the new cards are eased in.
+namespace takeover {
+inline constexpr double fadeSeconds = 0.020;
+// What a new card's input opens over: a delay would repeat a sudden start.
+inline constexpr double openSeconds = 0.003;
+// How long a new card runs unheard, its filters settling, before it is.
+inline constexpr double settleSeconds = 0.010;
+// The old graph's fall when the two cannot sound together.
+inline constexpr double closeSeconds = 0.008;
+// The longest the change is put off for a look-ahead to fill.
+inline constexpr double longestHoldSeconds = 0.5;
+} // namespace takeover
+
 class AudioRenderPlan final {
 public:
+    // A cable, while this plan takes over from the one that played.
+    enum class Wire : std::uint8_t {
+        steady,   // the same in both
+        opening,  // into a new node: eased in at once, before it is heard
+        entering, // new: faded in
+        leaving,  // no longer there: faded out
+        outgoing, // between nodes only the plan before had, until they go
+        closing   // of the plan that goes, when the two cannot overlap
+    };
+    struct DelayLine;
     struct RuntimeConnection {
         NodeId sourceNodeId {};
         std::size_t sourceNodeIndex {};
@@ -56,6 +81,13 @@ public:
         // Its line in delayLines_ when it may have to wait for a slower
         // path into the same node, or noDelay.
         std::size_t delayLine { noDelay };
+        Wire wire { Wire::steady };
+        // The same cable in the plan before: where its sound waited there,
+        // and how long, read until the change is over.
+        DelayLine* heldLine {};
+        std::uint32_t heldWait {};
+        std::int32_t heldSource { -1 };
+        std::int32_t heldDestination { -1 };
     };
     static constexpr std::size_t noDelay = static_cast<std::size_t>(-1);
     // What arrives early at a node that also hears a later path (a
@@ -71,6 +103,10 @@ public:
         struct InputBus {
             std::uint64_t portId {};
             AudioBuffer buffer;
+            // Fed only by cables that enter, or that leave: a sidechain is
+            // not there before it is heard, nor after it was.
+            bool entering {};
+            bool leaving {};
         };
 
         NodeId id {};
@@ -86,6 +122,10 @@ public:
         bool receivesExternalInput {};
         // Which external input: 0 the main one, then the extra ones.
         std::uint32_t externalBus {};
+        // Only the plan before had it: it plays until the change is over.
+        bool gone {};
+        // Not in the plan before.
+        bool fresh {};
     };
 
     void process(AudioBlockView input, AudioBlockView output, const ProcessContext& context) noexcept;
@@ -99,6 +139,29 @@ public:
     [[nodiscard]] bool lastSignals(NodeId node, std::uint32_t frameCount, AudioBlockView& input,
                                    AudioBlockView& output) noexcept;
     void reset() noexcept;
+
+    // ---- Taking over from the plan that plays ----
+    // A plan compiled to follow another (AudioRenderPlanBuilder::follow)
+    // holds, beside its own nodes, those of the other still heard. It fades
+    // from one graph to the other, sample by sample, then forgets the old
+    // one: no cut, no jump, and what both have goes on with its state.
+    // All on the audio thread, but settled().
+    //
+    // Before its first block: the switches, the lines and the levels of the
+    // plan before, as they are then.
+    void takeOver() noexcept;
+    // The change over at once.
+    void settle() noexcept;
+    // Whether it plays its own graph only, the one before no longer needed.
+    // Any thread.
+    [[nodiscard]] bool settled() const noexcept { return settled_.load(std::memory_order_acquire); }
+    // The two graphs cannot sound together (a card before another, now after
+    // it): what goes is faded out in the plan before, then this one starts.
+    [[nodiscard]] bool startsAfterFade() const noexcept { return change_ != nullptr && change_->afterFade; }
+    // On the plan before, for a block of `frames`: true while it must still
+    // play, what `next` no longer has fading out.
+    [[nodiscard]] bool closeFor(const AudioRenderPlan& next, std::uint32_t frames) noexcept;
+
     [[nodiscard]] const ProcessSpec& spec() const noexcept;
     [[nodiscard]] std::size_t nodeCount() const noexcept;
     [[nodiscard]] std::size_t connectionCount() const noexcept;
@@ -157,6 +220,28 @@ private:
         AudioBuffer ring;
         std::uint32_t write {};
     };
+    // The change from the plan before to this one.
+    struct Change {
+        AudioRenderPlan* before {};
+        // Where each node was there (-1: nowhere), and where each of its
+        // nodes is here.
+        std::vector<std::int32_t> was;
+        std::vector<std::int32_t> now;
+        // The output there when it is another node than this one's: its
+        // place here (-1: the same).
+        std::int32_t outputBefore { -1 };
+        std::uint32_t hold {};
+        bool afterFade {};
+        // What the plan before fades out then: its cables (the node's place,
+        // the cable's), and its output.
+        std::vector<std::pair<std::size_t, std::size_t>> closing;
+        bool closesOutput {};
+        // Nothing heard differs: over at once.
+        bool unheard {};
+    };
+    // The block's fades, `changeAt_` frames into the change.
+    void drawFades(std::uint32_t frames) noexcept;
+    [[nodiscard]] static AudioBlockView waitIn(DelayLine& line, AudioBlockView signal, std::uint32_t wait) noexcept;
     void bypass(std::size_t index, std::uint32_t frames) noexcept;
     // What a node received at its main input (a sidechain left out).
     void mainInput(std::size_t index, AudioBlockView into) noexcept;
@@ -178,6 +263,19 @@ private:
     std::uint32_t maximumLatency_ {};
     std::atomic<std::uint32_t> repairs_ {};
     float loudestInside_ {};
+    std::unique_ptr<Change> change_;
+    std::atomic<bool> settled_ { true };
+    // The audio thread's: a change is being heard, how far into it, and the
+    // fades of the block (what enters, what opens).
+    bool changing_ {};
+    // Or: what the next plan no longer has fades out.
+    bool closing_ {};
+    std::uint32_t changeAt_ {};
+    std::uint32_t changeHold_ {};
+    std::uint32_t changeFade_ { 1 };
+    bool closesOutput_ {};
+    std::vector<float> fade_;
+    std::vector<float> open_;
 };
 
 class AudioRenderPlanBuilder final {
@@ -192,6 +290,11 @@ public:
     [[nodiscard]] RenderPlanError connect(NodeId source, NodeId destination,
                                           std::uint64_t sourcePort = 0,
                                           std::uint64_t destinationPort = 0);
+    // The plan that plays now, for the one compiled to take over from it
+    // without a cut; `same`: a node here and the node there it goes on from
+    // (its processor shared). Ignored when it was prepared for another spec.
+    // `before` lives until the new plan is settled().
+    void follow(AudioRenderPlan& before, std::vector<std::pair<NodeId, NodeId>> same);
     [[nodiscard]] RenderPlanResult compile(ProcessSpec spec, NodeId outputNodeId);
 
 private:
@@ -211,6 +314,8 @@ private:
 
     std::unordered_map<NodeId, BuildNode> nodes_;
     std::vector<BuildConnection> connections_;
+    AudioRenderPlan* before_ {};
+    std::vector<std::pair<NodeId, NodeId>> same_;
 };
 
 } // namespace cydaw::engine
