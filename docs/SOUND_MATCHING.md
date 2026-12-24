@@ -214,7 +214,7 @@ la plus forte au-delà d'elle.
 connue ; d'une carte SFZ, toutes ses plages de vélocité, au milieu de chacune), accorde chaque zone, rend leur
 niveau aux couches d'une banque normalisée et écrit `content/factory/Sound Models/*.cysound` (en stéréo, avec
 leur tête : 176 Mo pour les 80, de 0,3 à 18 Mo chacun). Les batteries et deux pianos n'en ont pas.
-Navigateur › Instruments, clic droit › Modèle de son. Le projet modèle **12-tous-les-instruments** les joue
+Dans la bibliothèque : **Modèles de sons**, ou clic droit sur un instrument. Le projet modèle **12-tous-les-instruments** les joue
 tous : pour chaque instrument, une piste de ses échantillons et à côté celle de son modèle, la même phrase sur
 l'une puis sur l'autre.
 

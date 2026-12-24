@@ -32,13 +32,14 @@ douces sur toute l'étendue des vélocités, le filtre à 2,6 kHz, un relâcheme
 
 ## Dans CyDAW 2
 
-- **Navigateur › Instruments** : les instruments d'usine par catégorie. Double-clic : une nouvelle piste qui
-  joue les échantillons. Clic droit : « Modèle de son » pour la version analysée. Aussi dans **Piste ›
+- **Bibliothèque › Instruments** (F9, ou le Navigateur) : les instruments d'usine par catégorie. Un clic en
+  fait entendre un ; double-clic : à la place de l'instrument de la piste choisie, ou sur une nouvelle piste.
+  Clic droit : la version analysée (son modèle de son). Aussi dans **Piste ›
   Instruments d'usine**. Un instrument dont les échantillons ne sont pas encore là affiche à droite leur
-  taille (icône de téléchargement) : le double-clic crée la piste et les télécharge, elle joue dès qu'ils
+  taille (icône de téléchargement) : le double-clic le charge et les télécharge, il joue dès qu'ils
   sont arrivés (une barre de progression remplace la taille) ; clic droit : « Télécharger les
   échantillons ». Le modèle de son, lui, est fourni avec CyDAW et marche sans rien télécharger.
-- **Options › Banques de sons…** (ou le bouton du navigateur) : chaque banque connue, son auteur, sa
+- **Options › Banques de sons…** (ou « Banques de sons » dans l'arbre) : chaque banque connue, son auteur, sa
   licence, sa taille, ce qui en est déjà là ; « Télécharger » (toute la banque) ou « Supprimer » (à la
   corbeille) ; sa provenance (dépôt, version, lien de la licence) ; le téléchargement en cours, sa
   vitesse, « Annuler ».

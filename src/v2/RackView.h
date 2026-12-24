@@ -33,15 +33,10 @@ public:
     [[nodiscard]] static float paneWidth();
     void drawPane(const TrackRef& track, ImVec2 at, ImVec2 size, ImU32 colour);
 
-    // The instruments a pad, a layer or a Replacer can play, as menu items:
-    // CyDAW's, then the factory's by category (English names, a module's).
-    // The key of the one chosen, empty while none is.
-    [[nodiscard]] static cydaw::base::Text instrumentItems(Studio& studio, const cydaw::base::Text& current = {});
-    // The same for a pad of a drum machine (made on `note` when there is
-    // none) or a layer; true when one was chosen.
-    static bool instrumentMenu(Studio& studio, const TrackRef& track, int note, std::optional<std::size_t> pad, cydaw::base::Text& error);
-
 private:
+    // The library's small list for a pad of a drum machine (made on `note`
+    // when there is none), a layer (made when `pad` is not given).
+    void chooseInstrument(const TrackRef& track, int note, std::optional<std::size_t> pad);
     void drawDrums(const TrackRef& track, ImVec2 at, ImVec2 size, ImU32 colour);
     void drawLayers(const TrackRef& track, ImVec2 at, ImVec2 size, ImU32 colour, bool selector);
     void drawPadControls(const TrackRef& track, std::size_t pad, ImVec2 at, float width, ImU32 colour);

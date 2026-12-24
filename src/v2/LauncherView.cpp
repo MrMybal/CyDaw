@@ -7,6 +7,7 @@
 #include "MixerView.h"
 
 #include "Icons.h"
+#include "LibraryView.h"
 #include "Theme.h"
 #include "Widgets.h"
 
@@ -428,6 +429,7 @@ void LauncherView::draw()
                 if (ImGui::BeginDragDropTarget()) {
                     if (const auto* payload = ImGui::AcceptDragDropPayload(kFilePayload); payload && payload->DataSize > 1)
                         dropFiles(cydaw::base::TextList(cydaw::base::Text::fromUTF8(static_cast<const char*>(payload->Data))), io.MousePos);
+                    (void) acceptLibraryDrop(state_, { track });
                     if (!group)
                         if (const auto* payload = ImGui::AcceptDragDropPayload(kLauncherClipPayload, ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
                             payload != nullptr && payload->DataSize == sizeof(SlotRef)) {
@@ -662,6 +664,9 @@ void LauncherView::draw()
                 ImRect(ImVec2(std::max(blankX, dropMin_.x), viewTop), dropMax_), ImGui::GetID("##newSamplerDrop"))) {
             if (const auto* payload = ImGui::AcceptDragDropPayload(kFilePayload); payload && payload->DataSize > 1)
                 dropFiles(cydaw::base::TextList(cydaw::base::Text::fromUTF8(static_cast<const char*>(payload->Data))), io.MousePos);
+            LibraryActions::Place fresh;
+            fresh.newTrack = true;
+            (void) acceptLibraryDrop(state_, fresh);
             ImGui::EndDragDropTarget();
         }
 
@@ -1034,9 +1039,12 @@ void LauncherView::devicesCell(const TrackRef& track, const ImVec2 min, const Im
     ImGui::SetCursorScreenPos(ImVec2(min.x + (size.x - addSize) * 0.5f, min.y + size.y - addSize - dp(3.0f)));
     if (ui::iconButton(icon::add, L("Ajouter un périphérique", "Add a device"), false, 0, ImVec2(addSize, addSize))) {
         open();
-        state_.deviceInsertBefore.reset();
-        state_.openDeviceCatalogue = true;
+        UiState::LibraryPick pick;
+        pick.track = track;
+        state_.libraryPick = pick;
     }
+    ui::recordSpot("launcher-add-device:" + std::to_string(studio_.routingKey(track)));
+    (void) acceptLibraryDropOver(state_, min, ImVec2(min.x + size.x, min.y + size.y), { track });
 }
 
 void LauncherView::sendsCell(const TrackRef& track, const std::vector<TrackRef>& buses, const ImVec2 min, const ImVec2 size)

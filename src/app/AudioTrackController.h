@@ -2486,9 +2486,41 @@ public:
     void simulationNodePeaks(const std::vector<std::uint64_t>& nodes, std::vector<float>& left, std::vector<float>& right) const;
     [[nodiscard]] std::vector<std::pair<std::uint64_t, float>> simulationControlValues() const;
 
+    // ---- The library: an instrument or an effect heard before it is loaded ----
+    // A second simulator, beside the tracks and after the master (as a sound
+    // file's preview): the notes, or the test signal, once and not looped,
+    // then what rings after them, then nothing. It takes no keyboard and
+    // changes neither the project nor the transport.
+    struct Audition {
+        bool instrument {};
+        cydaw::engine::NativeDspGraph chain;
+        const cydaw::engine::PolySynthGraphPlan* plan {}; // an instrument's
+        std::vector<cydaw::engine::PolyVoiceModulation> modulations;
+        bool monoOutput {};
+        std::vector<SimulationNote> notes;
+        SimulationSource source { SimulationSource::chords };
+        float sourceDb { -9.0f };
+        double lengthBeats { 4.0 };
+        double tailSeconds { 4.0 };
+    };
+    // Only while none sounds (see isAuditioning): the last one is left to
+    // fade first.
+    cydaw::base::Result startAudition(Audition audition);
+    // Fades out in a few milliseconds.
+    void stopAudition() noexcept;
+    [[nodiscard]] bool isAuditioning() const noexcept;
+    // Where it is, 0..1 over its notes (its tail: 1).
+    [[nodiscard]] double auditionProgress() const noexcept;
+    [[nodiscard]] float takeAuditionPeak() noexcept;
+    // Lets go of what the last one played (its samples), once it is over.
+    void clearAudition();
+    cydaw::base::Result setAuditionSample(const cydaw::base::File& file);
+
 private:
     struct Simulation;
     std::unique_ptr<Simulation> simulation_;
+    std::unique_ptr<Simulation> libraryAudition_;
+    static cydaw::base::Result readSimulationSample(cydaw::audio::AudioFormatManager& formats, const cydaw::base::File& file, Simulation& simulation);
     std::unique_ptr<DjEngine> dj_;
     std::unique_ptr<FoundryPlayer> foundryPlayer_;
     std::unique_ptr<FoundryPlayer> cinemaPlayer_;

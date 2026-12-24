@@ -5,12 +5,14 @@
 #include "SamplerMapFile.h"
 
 #include <algorithm>
+#include <atomic>
 
 namespace cydaw::v2::presets {
 
 namespace {
 
 constexpr auto format = "cydaw-preset";
+std::atomic<int> changes {};
 
 cydaw::base::Text fileNameOf(const cydaw::base::Text& name)
 {
@@ -93,7 +95,13 @@ bool save(const cydaw::base::Text& kind, const cydaw::base::Text& target, const 
         error = "cannot write " + file.getFullPathName();
         return false;
     }
+    ++changes;
     return true;
+}
+
+int generation() noexcept
+{
+    return changes.load();
 }
 
 cydaw::base::Value read(const Entry& entry, const cydaw::base::Text& kind, cydaw::base::Text& error)
@@ -129,6 +137,7 @@ bool remove(const Entry& entry, cydaw::base::Text& error)
         error = "cannot remove " + entry.file.getFullPathName();
         return false;
     }
+    ++changes;
     return true;
 }
 
@@ -157,6 +166,7 @@ bool rename(const Entry& entry, const cydaw::base::Text& name, cydaw::base::Text
     }
     if (target != entry.file)
         (void) entry.file.deleteFile();
+    ++changes;
     return true;
 }
 

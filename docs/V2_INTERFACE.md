@@ -154,7 +154,7 @@ en DSP pur, à toutes les hauteurs et vélocités (entre deux notes enregistrée
 formants, inharmonicité, vibrato, vitesse, relâchement, hauteur du bruit et de l'attaque, vélocité) ; « Charger… »
 y met un autre modèle, « Lisible » en fait un patch usuel (wavetable + ADSR + filtre) sur une nouvelle piste.
 
-**Sampler et instruments d'usine** (docs/SAMPLER.md) : Navigateur › Instruments (et Piste › Instruments
+**Sampler et instruments d'usine** (docs/SAMPLER.md) : Bibliothèque › Instruments (et Piste › Instruments
 d'usine) donne les instruments d'usine (pianos, clavecins, harpes, cordes solo et d'orchestre, cuivres, bois,
 orgues, percussions mélodiques…), en échantillons (un double-clic) ou en modèle de son (clic droit). Leurs
 échantillons ne sont pas livrés : un instrument qui les attend affiche leur taille, le double-clic crée la
@@ -162,7 +162,7 @@ piste et les télécharge (elle joue dès qu'ils sont là). **Options › Banque
 (auteur, licence, taille, ce qui est là, provenance), les télécharge ou les supprime, et suit le
 téléchargement en cours. **Options › Emplacements…** choisit où vont les banques, les téléchargements, le
 cache, le compagnon, les modèles, Mes périphériques, les exports de plug-ins et les préréglages, le contenu déplacé avec
-(`LocationsView.*`, `BanksView.*`, `Locations.*`, `SoundBanks.*`). Piste › Nouveau sampler… met des fichiers audio sur une nouvelle piste, chacun sur ses
+(`LocationsView.*`, `LibraryView.*`, `Locations.*`, `SoundBanks.*`). Piste › Nouveau sampler… met des fichiers audio sur une nouvelle piste, chacun sur ses
 touches (la note de son nom ou de sa hauteur, plusieurs par note en couches de vélocité ou round robins) ;
 Piste › Ouvrir un instrument SFZ… lit un SFZ. La carte **Sampler** montre ses zones (touches × vélocités) et
 prend les fichiers qu'on y glisse ; « Zones… » ouvre l'éditeur (carte et tableau des zones, racine, touches,
@@ -267,8 +267,8 @@ récupère la place libérée et les préférences sont conservées au redémarr
 | Mixeur (F5) | Tranches : pan, fader, vu-mètre, M/S/R, master |
 | Routage (F8) | La piste choisie (ou le master) en grand : son entrée et sa sortie |
 | Éditeur (F6) | Piano roll du clip MIDI ouvert ; pour un clip audio, son éditeur : Échantillon (sélection, couper, fondus, normaliser… et l'historique des versions), Prises (comping, mise à plat), Étirement (algorithme, transposition, tempo, repères), Événements (plusieurs sons dans le clip : déplacer, raccourcir, couper, gain, fondus) — docs/EDITION_AUDIO.md |
-| Bibliothèque (F9) | La grande fenêtre (flottante, toute la fenêtre ⤢ ou à part ⧉) : sons, instruments, effets et périphériques (plug-ins VST3 compris), filtre multicolonne avec les comptes de chaque valeur, grand tableau triable, volet d'écoute ; ouverte aussi par le + de la chaîne de périphériques |
-| Navigateur | La liste rapide de la bibliothèque de samples : vos dossiers et les banques de CyDAW, un arbre par famille › catégorie › instrument et par source, recherche par nom, et, en option, par description et par ressemblance (modèle CLAP, docs/BANQUE_DE_SONS.md) ; favoris, écoute, glisser vers l'arrangement. Instruments d'usine et catalogue de périphériques |
+| Bibliothèque (F9) | Tout ce qui se parcourt, au même endroit (flottante, toute la fenêtre ⤢ ou à part ⧉) : sons, instruments, préréglages, effets (plug-ins VST3 compris), modèles de sons, projets modèles, banques. Un arbre avec les nombres, une recherche, des filtres, une liste, un volet (aperçu, écoute, origine, licence, état) ; favoris et récents. Un clic écoute, un double-clic charge, tout se glisse. Les + des pistes, des cartes et des pads en ouvrent une petite liste (docs/BANQUE_DE_SONS.md) |
+| Navigateur | La même bibliothèque en étroit, à côté du projet : même endroit, même recherche, même élément choisi que la grande fenêtre. Recherche des sons par nom et, en option, par description et par ressemblance (modèle CLAP) |
 | Inspecteur | Piste (format, entrée, niveau de chaque canal, routage), clip ou projet sélectionné ; modulation de la piste (son LFO, « Éditer le graphe de modulation › », les paramètres modulés, ceux des plugins VST3 compris) |
 
 ## Atelier Plugin
@@ -710,7 +710,7 @@ voir `docs/CONTENEURS.md`.
 ## Changer d'instrument
 
 Un instrument choisi pour une piste instrument **remplace son instrument** au lieu de créer une piste :
-depuis le + de la chaîne (la bibliothèque s'ouvre pour cette piste), la bibliothèque (F9) ou le Navigateur
+depuis le + de la chaîne (sa petite liste est pour cette piste), la bibliothèque (F9) ou le Navigateur
 quand une piste instrument est choisie (« Nouvelle piste » reste au menu et dans le volet de la
 bibliothèque). Seule la section de voix est échangée (allocateur, source, enveloppe, gain, filtre de voix,
 et ce que le préréglage met après son filtre, comme le halo de Nébuleuse) : **les effets après lui, leur

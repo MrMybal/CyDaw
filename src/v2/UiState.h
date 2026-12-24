@@ -12,6 +12,7 @@
 
 
 #include <array>
+#include <functional>
 #include <map>
 #include <set>
 #include <memory>
@@ -24,6 +25,8 @@
 // clip shown in the editor, the waveforms already read.
 
 namespace cydaw::v2 {
+
+struct LibraryHub;
 
 struct ClipRef {
     TrackRef track;
@@ -199,20 +202,43 @@ struct UiState {
     bool openLocations {};
     // The semantic sound search's window (its models, licences, index).
     bool showSemantic {};
-    // The library's big window: shown, its tab (0 sounds, 1 instruments, 2
-    // effects and devices), the track a pick goes to (the device strip's
-    // "+", which also closes it once something is added), brought to the
-    // front, taken out of the studio's window.
+    // The library's big window: shown, brought to the front, taken out of the
+    // studio's window; a kind it is asked to show (library::Kind, -1: none).
     bool showLibrary {};
     // The graph editor shows the selected track's modulation graph, not its
     // sound's.
     bool graphShowsModulation {};
-    int libraryTab {};
+    int libraryKind { -1 };
     std::set<std::uint64_t> clipReferences;
-    std::optional<TrackRef> libraryTarget;
-    bool libraryPick {};
     bool libraryFocus {};
     bool libraryDetach {};
+    // The library's small list asked open under the pointer (a "+", a pad, a
+    // new track): only what can go there. None of the places: a new track.
+    struct LibraryPick {
+        enum class For { device, instrument, pad };
+        For what { For::device };
+        std::optional<TrackRef> track;
+        std::uint64_t before {};                             // a card of the track
+        std::optional<std::pair<std::uint64_t, int>> branch; // of a container
+        std::optional<std::size_t> pad;                      // of a drum machine, a layer
+        int note { -1 };                                     // a pad to be made there
+        bool layer {};                                       // a layer to be made
+        // A Replacer's head: the instrument is its own.
+        std::uint64_t replacer {};
+    };
+    std::optional<LibraryPick> libraryPick;
+    // What a preset list (a card's, in an exported plug-in too) asks of the
+    // library when there is one: the favourites, a device's presets shown.
+    struct LibraryHooks {
+        std::function<bool(const std::string& id)> favourite;
+        std::function<void(const std::string& id, bool favourite)> setFavourite;
+        std::function<void(const cydaw::base::Text& device)> showPresets;
+    };
+    LibraryHooks libraryHooks;
+    // The library its shapes share (LibraryView.h), kept by them.
+    std::weak_ptr<LibraryHub> library;
+    // A template chosen in the library: opened once the project is saved.
+    cydaw::base::File templateToOpen;
     // The devices' displays open large, each in a window of its own: several
     // at once, as plug-ins' windows.
     std::vector<ExpandedPane> expandedPanes;
@@ -358,7 +384,6 @@ struct UiState {
     // Where the next device chosen for a track goes: before that card (a
     // small "+" between two cards picked it). None: where it goes by itself.
     std::optional<std::pair<TrackRef, std::uint64_t>> deviceInsertBefore;
-    bool inlineDeviceCatalogue {};
     // The devices' windows open (PluginWindows draws them).
     std::vector<PluginWindow> pluginWindows;
     void togglePluginWindow(const PluginWindow& window)
@@ -381,7 +406,7 @@ struct UiState {
         selectedClips.clear();
         selectedSlots.clear();
         editedClip.reset();
-        libraryTarget.reset();
+        libraryPick.reset();
         expandedPanes.clear();
         deviceInsertBefore.reset();
         pluginWindows.clear();

@@ -104,7 +104,7 @@ La banque compte 93 sons (4,9 Mo), en WAV 16 bits mono à 48 kHz, avec une crêt
 
 ### Les kits
 
-Ils sont rangés dans le navigateur, onglet Instruments, sous **Batteries électroniques**. Leurs charleys
+Ils sont rangés dans la bibliothèque, Instruments › **Batteries**. Leurs charleys
 forment un groupe d'exclusion : le fermé et la pédale coupent l'ouvert. Ils suivent la disposition General
 MIDI : C2 kick, C#2 rim, D2 caisse claire, D#2 clap, F#2 charley fermé,
 G#2 pédale, A#2 charley ouvert, C#3 crash, D#3 ride. Les effets sont à partir de C6.

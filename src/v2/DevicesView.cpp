@@ -20,6 +20,7 @@
 #include "PluginWindows.h"
 #include "SoundModelFile.h"
 #include "Icons.h"
+#include "LibraryView.h"
 #include "Theme.h"
 #include "Widgets.h"
 
@@ -175,7 +176,6 @@ DevicesView::~DevicesView() = default;
 void DevicesView::draw()
 {
     const auto& p = theme::palette();
-    cataloguePopup_ = ImGui::GetID("##deviceCatalogue");
     parameterPopup_ = ImGui::GetID("##parameterMenu");
     if (!state_.selectedTrack) {
         ui::emptyState(L("Aucune piste sélectionnée", "No track selected"),
@@ -629,6 +629,7 @@ void DevicesView::draw()
                     state_.focused = Panel::devices;
                 }
             }
+            (void) acceptLibraryDrop(state_, { track });
             ImGui::EndDragDropTarget();
         }
         const auto hovered = ImGui::IsItemHovered();
@@ -636,13 +637,11 @@ void DevicesView::draw()
         ImGui::PushFont(nullptr, ui::currentFontBase() * 1.4f);
         ui::centredText(list, origin, ImVec2(origin.x + size.x, origin.y + size.y * 0.9f), hovered ? p.accent : p.textDim, icon::add);
         ImGui::PopFont();
-        ui::tooltip(state_.inlineDeviceCatalogue ? L("Ajouter un effet dans le catalogue", "Add an effect from the catalogue") : L("Ajouter un périphérique : la bibliothèque en grand (clic droit : la liste rapide)",
-                      "Add a device: the library, large (right click: the quick list)"));
-        if (ImGui::IsItemClicked() || ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-            catalogueBranch_.reset();
-            state_.deviceInsertBefore.reset();
-            chooseDevice(track, ImGui::IsItemClicked(ImGuiMouseButton_Right));
-        }
+        ui::recordSpot("add-device");
+        ui::tooltip(L("Ajouter un instrument, un effet ou un préréglage (ou en déposer un ici)",
+                      "Add an instrument, an effect or a preset (or drop one here)"));
+        if (ImGui::IsItemClicked() || ImGui::IsItemClicked(ImGuiMouseButton_Right))
+            chooseDevice(track);
     }
     // The wheel runs the strip sideways wherever nothing under the pointer
     // takes it (the displays and knobs keep theirs), as in Bitwig.
@@ -650,41 +649,27 @@ void DevicesView::draw()
                                    && !ImGui::IsAnyItemHovered() && !ImGui::IsAnyItemActive())
         ImGui::SetScrollX(ImGui::GetScrollX() - io.MouseWheel * dp(120.0f));
     ImGui::EndChild();
-    // Opened from the panel itself, once the strip's own window is closed.
-    if (!state_.inlineDeviceCatalogue && std::exchange(state_.openDeviceCatalogue, false)) {
-        search_[0] = 0;
-        highlight_ = 0;
-        openCatalogue_ = true;
-    }
-    if (std::exchange(openCatalogue_, false))
-        ImGui::OpenPopup(cataloguePopup_);
+    // Asked from elsewhere (the launcher's "+", a command): for this track.
+    if (std::exchange(state_.openDeviceCatalogue, false))
+        chooseDevice(track);
     modulators_->end();
     visual::setParameterMenu({});
-    drawCatalogue(track);
     drawPluginParameters();
     drawParameterMenu();
     if (const auto repair = std::exchange(pluginRepair_, {}))
         repair();
 }
 
-void DevicesView::chooseDevice(const TrackRef& track, const bool quick)
+void DevicesView::chooseDevice(const TrackRef& track, const std::uint64_t before, const std::optional<std::pair<std::uint64_t, int>>& branch)
 {
-    if (quick) {
-        search_[0] = 0;
-        highlight_ = 0;
-        focusSearch_ = true;
-    }
-    if (state_.inlineDeviceCatalogue) {
-        state_.openDeviceCatalogue = true;
-    } else if (quick) {
-        openCatalogue_ = true;
-    } else {
-        state_.showLibrary = true;
-        state_.libraryTab = 2;
-        state_.libraryTarget = track;
-        state_.libraryPick = true;
-        state_.libraryFocus = true;
-    }
+    state_.deviceInsertBefore.reset();
+    if (before != 0)
+        state_.deviceInsertBefore = std::make_pair(track, before);
+    UiState::LibraryPick pick;
+    pick.track = track;
+    pick.before = before;
+    pick.branch = branch;
+    state_.libraryPick = pick;
 }
 
 void DevicesView::insertGap(Strip& strip, const std::uint64_t before, const float height)
@@ -710,6 +695,9 @@ void DevicesView::insertGap(Strip& strip, const std::uint64_t before, const floa
             if (payload->IsDelivery())
                 strip.moveCard = CardMove { *static_cast<const std::uint64_t*>(payload->Data), 0, -1, before };
         }
+        LibraryActions::Place place { strip.track };
+        place.before = before;
+        (void) acceptLibraryDrop(state_, place);
         ImGui::EndDragDropTarget();
     }
     if (lit)
@@ -720,14 +708,9 @@ void DevicesView::insertGap(Strip& strip, const std::uint64_t before, const floa
     const auto ink = lit ? p.bg0 : p.textDim;
     list->AddLine(ImVec2(centre.x - arm, centre.y), ImVec2(centre.x + arm + 1.0f, centre.y), ink, dp(1.5f));
     list->AddLine(ImVec2(centre.x, centre.y - arm), ImVec2(centre.x, centre.y + arm + 1.0f), ink, dp(1.5f));
-    ui::tooltip(state_.inlineDeviceCatalogue ? L("Ajouter un périphérique ici", "Add a device here")
-                                             : L("Ajouter un périphérique ici : la bibliothèque en grand (clic droit : la liste rapide)",
-                                                 "Add a device here: the library, large (right click: the quick list)"));
-    if (ImGui::IsItemClicked() || ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-        catalogueBranch_.reset();
-        state_.deviceInsertBefore = std::make_pair(strip.track, before);
-        chooseDevice(strip.track, ImGui::IsItemClicked(ImGuiMouseButton_Right));
-    }
+    ui::tooltip(L("Ajouter ici", "Add here"));
+    if (ImGui::IsItemClicked() || ImGui::IsItemClicked(ImGuiMouseButton_Right))
+        chooseDevice(strip.track, before);
     ImGui::PopID();
     ImGui::PopID();
     ImGui::SameLine(0.0f, dp(4.0f));
@@ -1650,17 +1633,21 @@ void DevicesView::drawContainerPanel(Strip& strip, const app::GraphDocument::Edi
             const auto owner = strip.track;
             const auto name = studio_.replacerInstrumentName(owner, head.id);
             ImGui::SetCursorScreenPos(ImVec2(at.x + dp(6.0f), y));
-            ImGui::SetNextItemWidth(size.x - dp(66.0f));
-            // CyDAW's instruments, then the factory's (English names).
-            if (ImGui::BeginCombo("##instrument", name.isNotEmpty() ? name.toRawUTF8() : "Choose an instrument...",
-                                  ImGuiComboFlags_HeightLarge)) {
-                if (const auto key = RackView::instrumentItems(studio_); key.isNotEmpty())
-                    if (const auto chosen = studio_.setReplacerInstrument(owner, head.id, key); chosen.failed()) {
-                        state_.status = chosen.getErrorMessage();
-                        state_.statusIsError = true;
-                        state_.statusTime = ImGui::GetTime();
-                    }
-                ImGui::EndCombo();
+            // Chosen in the library's small list; one dropped here too.
+            const auto shown = (name.isNotEmpty() ? name : cydaw::base::Text("Choose an instrument...")) + "##instrument";
+            if (ImGui::Button(shown.toRawUTF8(), ImVec2(size.x - dp(66.0f), 0.0f))) {
+                UiState::LibraryPick pick;
+                pick.what = UiState::LibraryPick::For::instrument;
+                pick.track = owner;
+                pick.replacer = head.id;
+                state_.libraryPick = pick;
+            }
+            ui::recordSpot("replacer-instrument:" + std::to_string(head.id));
+            if (ImGui::BeginDragDropTarget()) {
+                LibraryActions::Place place { owner };
+                place.replacer = head.id;
+                (void) acceptLibraryDrop(state_, place);
+                ImGui::EndDragDropTarget();
             }
             ImGui::SetCursorScreenPos(ImVec2(at.x + size.x - dp(56.0f), y));
             ImGui::BeginDisabled(name.isEmpty());
@@ -1852,11 +1839,7 @@ void DevicesView::drawBranch(Strip& strip, const app::GraphDocument::EditorNode&
     ui::recordSpot("branch-end:" + std::to_string(head.id) + ":" + std::to_string(branch));
     const auto hovered = ImGui::IsItemHovered();
     if (ImGui::IsItemClicked()) {
-        catalogueBranch_ = std::make_pair(head.id, branch);
-        search_[0] = 0;
-        highlight_ = 0;
-        focusSearch_ = true;
-        openCatalogue_ = true;
+        chooseDevice(strip.track, 0, std::make_pair(head.id, branch));
     }
     if (ImGui::BeginDragDropTarget()) {
         if (const auto* payload = ImGui::AcceptDragDropPayload(cardPayload, ImGuiDragDropFlags_AcceptBeforeDelivery
@@ -1865,6 +1848,9 @@ void DevicesView::drawBranch(Strip& strip, const app::GraphDocument::EditorNode&
             if (payload->IsDelivery())
                 strip.moveCard = CardMove { *static_cast<const std::uint64_t*>(payload->Data), head.id, branch, 0 };
         }
+        LibraryActions::Place place { strip.track };
+        place.branch = std::make_pair(head.id, branch);
+        (void) acceptLibraryDrop(state_, place);
         ImGui::EndDragDropTarget();
     }
     if (hovered)
@@ -2826,320 +2812,6 @@ void DevicesView::drawPluginParameters()
     ImGui::End();
     if (!open)
         pluginWindowOpen_ = false;
-}
-
-namespace {
-
-// A branch of the catalogue's tree: its devices, then its own branches.
-struct CatalogueBranch {
-    cydaw::base::Text name;
-    std::vector<CatalogueBranch> children;
-    std::vector<const app::GraphDocument::DeviceCatalogueEntry*> entries;
-    std::vector<const Studio::LibraryDevice*> devices;
-    int count {};
-};
-
-int catalogueRank(const cydaw::base::Text& name)
-{
-    static const std::initializer_list<std::pair<const char*, const char*>> order {
-        { "Mes périphériques", "My devices" }, { "Effets", "Effects" },     { "Instruments", "Instruments" },
-        { "MIDI", "MIDI" },                    { "Modulateurs", "Modulators" }, { "Analyseurs", "Analyzers" },
-        { "Utilitaires", "Utilities" },        { "Chaînes complètes", "Whole chains" }, { "Nœuds", "Nodes" },
-    };
-    auto index = 0;
-    for (const auto& [fr, en] : order) {
-        if (name == ui::Ls(fr, en))
-            return index;
-        ++index;
-    }
-    return 100;
-}
-
-CatalogueBranch& branchAt(CatalogueBranch& root, const std::vector<cydaw::base::Text>& path)
-{
-    auto* branch = &root;
-    for (const auto& name : path) {
-        auto found = std::find_if(branch->children.begin(), branch->children.end(),
-                                  [&name](const CatalogueBranch& child) { return child.name == name; });
-        if (found == branch->children.end()) {
-            branch->children.push_back({ name });
-            found = branch->children.end() - 1;
-        }
-        branch = &*found;
-    }
-    return *branch;
-}
-
-void sortCatalogue(CatalogueBranch& branch, const bool top)
-{
-    for (auto& child : branch.children)
-        sortCatalogue(child, false);
-    std::stable_sort(branch.children.begin(), branch.children.end(), [top](const auto& a, const auto& b) {
-        const auto ra = top ? catalogueRank(a.name) : 0;
-        const auto rb = top ? catalogueRank(b.name) : 0;
-        return ra != rb ? ra < rb : a.name.compareNatural(b.name) < 0;
-    });
-    std::stable_sort(branch.entries.begin(), branch.entries.end(),
-                     [](const auto* a, const auto* b) { return a->name.compareNatural(b->name) < 0; });
-    branch.count = static_cast<int>(branch.entries.size() + branch.devices.size());
-    for (const auto& child : branch.children)
-        branch.count += child.count;
-}
-
-std::vector<cydaw::base::Text> splitCategory(const cydaw::base::Text& category)
-{
-    std::vector<cydaw::base::Text> parts;
-    for (const auto& part : cydaw::base::TextList::fromTokens(category, "/", ""))
-        if (part.trim().isNotEmpty())
-            parts.push_back(part.trim());
-    return parts;
-}
-
-} // namespace
-
-void DevicesView::drawCatalogueTree(const TrackRef& track,
-                                    const std::vector<const app::GraphDocument::DeviceCatalogueEntry*>& shown,
-                                    const app::GraphDocument::DeviceCatalogueEntry*& chosen,
-                                    std::optional<cydaw::base::File>& chosenFile)
-{
-    CatalogueBranch root;
-    for (const auto& device : library_) {
-        if (device.instrument && !track.midi)
-            continue;
-        branchAt(root, { ui::Ls("Mes périphériques", "My devices"),
-                         device.instrument ? ui::Ls("Instruments", "Instruments") : ui::Ls("Effets", "Effects") })
-            .devices.push_back(&device);
-    }
-    for (const auto* entry : shown) {
-        std::vector<cydaw::base::Text> path;
-        if (entry->kind == "preset") {
-            path = { ui::Ls("Chaînes complètes", "Whole chains"),
-                     entry->soundSource ? ui::Ls("Instruments", "Instruments") : ui::Ls("Effets", "Effects") };
-        } else if (entry->kind == "module") {
-            // The factory graphs under their own category.
-            path = splitCategory(entry->category);
-            if (path.empty())
-                path = { ui::Ls("Utilitaires", "Utilities") };
-        } else {
-            app::GraphDocument::EditorNodeType type;
-            type.key = entry->key;
-            type.categoryKey = entry->categoryKey;
-            type.category = entry->category;
-            path = node_tree::pathOf(type);
-            path.insert(path.begin(), ui::Ls("Nœuds", "Nodes"));
-        }
-        branchAt(root, path).entries.push_back(entry);
-    }
-    sortCatalogue(root, true);
-    const std::function<void(const CatalogueBranch&, int)> drawBranch = [&](const CatalogueBranch& branch, const int depth) {
-        for (std::size_t index = 0; index < branch.children.size(); ++index) {
-            const auto& child = branch.children[index];
-            ImGui::PushID(static_cast<int>(index));
-            // A click on its name opens a branch.
-            ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_SpanAvailWidth;
-            // My devices and the effects open; the rest a click away.
-            if (depth == 0 && (child.name == ui::Ls("Mes périphériques", "My devices") || child.name == ui::Ls("Effets", "Effects")))
-                flags |= ImGuiTreeNodeFlags_DefaultOpen;
-            const auto label = child.name + "  " + cydaw::base::Text(child.count) + "###branch";
-            if (ImGui::TreeNodeEx(label.toRawUTF8(), flags)) {
-                drawBranch(child, depth + 1);
-                ImGui::TreePop();
-            }
-            ImGui::PopID();
-        }
-        const auto indent = depth > 0 ? ImGui::GetTreeNodeToLabelSpacing() * 0.55f : 0.0f;
-        if (indent > 0.0f)
-            ImGui::Indent(indent);
-        for (const auto* device : branch.devices) {
-            ImGui::PushID(device->file.getFullPathName().toRawUTF8());
-            if (ImGui::Selectable(device->name.toRawUTF8()))
-                chosenFile = device->file;
-            if (ImGui::IsItemHovered() && device->description.isNotEmpty())
-                ImGui::SetTooltip("%s", device->description.toRawUTF8());
-            ImGui::PopID();
-        }
-        for (const auto* entry : branch.entries) {
-            ImGui::PushID(entry->key.toRawUTF8());
-            if (ImGui::Selectable(entry->name.toRawUTF8()))
-                chosen = entry;
-            if (ImGui::IsItemHovered() && entry->description.isNotEmpty())
-                ImGui::SetTooltip("%s", entry->description.toRawUTF8());
-            ImGui::PopID();
-        }
-        if (indent > 0.0f)
-            ImGui::Unindent(indent);
-    };
-    drawBranch(root, 0);
-}
-
-void DevicesView::drawCatalogue(const TrackRef& track)
-{
-    const auto& p = theme::palette();
-    ImGui::SetNextWindowSize(ImVec2(dp(340.0f), dp(420.0f)), ImGuiCond_Appearing);
-    if (!ImGui::BeginPopup("##deviceCatalogue")) {
-        // Closed without a pick: the "+" that opened it is forgotten (the
-        // library window keeps it while it chooses).
-        if (state_.deviceInsertBefore && !state_.showLibrary && !state_.openDeviceCatalogue && !openCatalogue_)
-            state_.deviceInsertBefore.reset();
-        return;
-    }
-    auto* slot = studio_.graphFor(track);
-    if (slot == nullptr) {
-        ImGui::EndPopup();
-        return;
-    }
-    if (focusSearch_) {
-        ImGui::SetKeyboardFocusHere();
-        focusSearch_ = false;
-    }
-    ImGui::SetNextItemWidth(-1.0f);
-    const auto entered = ImGui::InputTextWithHint("##search", L("Rechercher un périphérique…", "Search a device…"), search_,
-                                                  sizeof(search_), ImGuiInputTextFlags_EnterReturnsTrue);
-    const auto query = fold(cydaw::base::Text::fromUTF8(search_).trim());
-    // Made when the list opens (or the track changes), not each frame.
-    static std::vector<app::GraphDocument::DeviceCatalogueEntry> entries;
-    static std::optional<TrackRef> entriesFor;
-    if (ImGui::IsWindowAppearing() || entriesFor != track || entries.empty()) {
-        entries = slot->graph().deviceCatalogue();
-        entriesFor = track;
-    }
-    std::vector<const app::GraphDocument::DeviceCatalogueEntry*> shown;
-    for (const auto& entry : entries) {
-        if (!track.midi && entry.soundSource)
-            continue;
-        if (entry.key == "mono-to-stereo" || entry.key == "stereo-to-mono")
-            continue;
-        // A whole chain of effects would take every card's place: the
-        // track's preset button has them.
-        if (entry.kind == "preset" && !entry.soundSource)
-            continue;
-        if (query.isNotEmpty() && !fold(entry.name).contains(query) && !fold(entry.category).contains(query)
-            && !fold(entry.key).contains(query) && !fold(entry.description).contains(query))
-            continue;
-        shown.push_back(&entry);
-    }
-    const auto count = static_cast<int>(shown.size());
-    if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, true))
-        highlight_ = std::min(count - 1, highlight_ + 1);
-    if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, true))
-        highlight_ = std::max(0, highlight_ - 1);
-    highlight_ = std::clamp(highlight_, 0, std::max(0, count - 1));
-    const app::GraphDocument::DeviceCatalogueEntry* chosen = nullptr;
-    if (entered && count > 0)
-        chosen = shown[static_cast<std::size_t>(highlight_)];
-
-    if (ImGui::GetTime() - libraryTime_ > 2.0) {
-        library_ = studio_.libraryDevices();
-        libraryTime_ = ImGui::GetTime();
-    }
-    std::optional<cydaw::base::File> chosenFile;
-    ImGui::BeginChild("##entries", ImVec2(dp(324.0f), dp(360.0f)));
-    if (query.isEmpty()) {
-        drawCatalogueTree(track, shown, chosen, chosenFile);
-    } else {
-    {
-        auto titled = false;
-        for (std::size_t index = 0; index < library_.size(); ++index) {
-            const auto& device = library_[index];
-            if ((device.instrument && !track.midi)
-                || (query.isNotEmpty() && !fold(device.name).contains(query) && !fold(device.description).contains(query)))
-                continue;
-            if (!titled) {
-                ImGui::PushFont(theme::boldFont(), ui::currentFontBase() * 0.78f);
-                ImGui::TextColored(theme::vec(p.textFaint), "%s", L("MES PÉRIPHÉRIQUES", "MY DEVICES"));
-                ImGui::PopFont();
-                titled = true;
-            }
-            ImGui::PushID(static_cast<int>(index) + 100'000);
-            if (ImGui::Selectable(device.name.toRawUTF8()))
-                chosenFile = device.file;
-            if (ImGui::IsItemHovered() && device.description.isNotEmpty())
-                ImGui::SetTooltip("%s", device.description.toRawUTF8());
-            const auto* kind = device.instrument ? L("instrument", "instrument") : L("effet", "effect");
-            const auto width = ImGui::CalcTextSize(kind).x;
-            ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - ImGui::GetStyle().ScrollbarSize - width);
-            ImGui::TextColored(theme::vec(p.textFaint), "%s", kind);
-            ImGui::PopID();
-        }
-    }
-    cydaw::base::Text lastKind;
-    for (auto index = 0; index < count; ++index) {
-        const auto& entry = *shown[static_cast<std::size_t>(index)];
-        if (query.isEmpty() && entry.kind != lastKind) {
-            lastKind = entry.kind;
-            const auto* title = entry.kind == "preset" ? L("CHAÎNES COMPLÈTES (remplacent le graphe)", "WHOLE CHAINS (replace the graph)")
-                                : entry.kind == "module" ? L("MODULES", "MODULES")
-                                                         : L("NŒUDS", "NODES");
-            ImGui::PushFont(theme::boldFont(), ui::currentFontBase() * 0.78f);
-            ImGui::TextColored(theme::vec(p.textFaint), "%s", title);
-            ImGui::PopFont();
-        }
-        ImGui::PushID(index);
-        if (ImGui::Selectable(entry.name.toRawUTF8(), index == highlight_))
-            chosen = &entry;
-        if (index == highlight_ && (ImGui::IsKeyPressed(ImGuiKey_DownArrow) || ImGui::IsKeyPressed(ImGuiKey_UpArrow)))
-            ImGui::SetScrollHereY(0.5f);
-        if (ImGui::IsItemHovered() && entry.description.isNotEmpty())
-            ImGui::SetTooltip("%s", entry.description.toRawUTF8());
-        if (entry.category.isNotEmpty()) {
-            const auto width = ImGui::CalcTextSize(entry.category.toRawUTF8()).x;
-            ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - ImGui::GetStyle().ScrollbarSize - width);
-            ImGui::TextColored(theme::vec(p.textFaint), "%s", entry.category.toRawUTF8());
-        }
-        ImGui::PopID();
-    }
-    }
-    ImGui::EndChild();
-    const auto plugins = !track.midi && !track.master;
-    const auto half = !plugins ? -1.0f : (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-    if (ImGui::Button(L("Atelier de périphériques…", "Device workshop…"), ImVec2(half, 0.0f))) {
-        ImGui::CloseCurrentPopup();
-        state_.bringToFront = Panel::workshop;
-    }
-    ui::tooltip(L("Fabriquer un effet ou un instrument avec un graphe", "Build an effect or an instrument with a graph"));
-    if (plugins)
-        ImGui::SameLine();
-    if (plugins && ImGui::Button(L("Plugin VST3 / CLAP / LV2 / JSFX…", "VST3 / CLAP / LV2 / JSFX plugin…"), ImVec2(-1.0f, 0.0f))) {
-        ImGui::CloseCurrentPopup();
-        chooser_ = std::make_unique<cydaw::base::FileDialog>(L("Choisir un plugin", "Choose a plugin"),
-                                                       cydaw::base::File("C:\\Program Files\\Common Files\\VST3"), "*.vst3;*.clap;*.lv2;*.jsfx;*.cyplugin");
-        const auto index = track.audioIndex;
-        chooser_->launchAsync(cydaw::base::FileDialogFlags::openMode | cydaw::base::FileDialogFlags::canSelectFiles
-                                  | cydaw::base::FileDialogFlags::canSelectDirectories,
-                              [this, index](const cydaw::base::FileDialog& chooser) {
-                                  const auto file = chooser.getResult();
-                                  if (file == cydaw::base::File {})
-                                      return;
-                                  const auto added = studio_.engine().setTrackPlugin(index, file);
-                                  state_.status = added.wasOk() ? cydaw::base::Text(file.getFileNameWithoutExtension())
-                                                                : added.getErrorMessage();
-                                  studio_.markDirty();
-                              });
-    }
-    // Where it goes: before the card whose "+" opened the list, else at the
-    // chain's end.
-    const auto before = state_.deviceInsertBefore && state_.deviceInsertBefore->first == track ? state_.deviceInsertBefore->second
-                                                                                                 : std::uint64_t {};
-    if (chosenFile) {
-        if (const auto inserted = studio_.insertLibraryDeviceBefore(track, *chosenFile, before); inserted.failed())
-            state_.status = inserted.getErrorMessage();
-        state_.deviceInsertBefore.reset();
-        ImGui::CloseCurrentPopup();
-    }
-    if (chosen != nullptr) {
-        // Into the branch it was opened from, else the chain.
-        const auto result = catalogueBranch_ ? studio_.insertDeviceInBranch(track, chosen->key, catalogueBranch_->first,
-                                                                           catalogueBranch_->second)
-                                             : studio_.insertDeviceBefore(track, chosen->key, before);
-        catalogueBranch_.reset();
-        state_.deviceInsertBefore.reset();
-        if (result.failed())
-            state_.status = result.getErrorMessage();
-        ImGui::CloseCurrentPopup();
-    }
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape))
-        ImGui::CloseCurrentPopup();
-    ImGui::EndPopup();
 }
 
 } // namespace cydaw::v2

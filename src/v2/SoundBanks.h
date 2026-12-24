@@ -119,11 +119,14 @@ public:
     // of the disk; a bank not counted yet is counted, and said `pending`);
     // with it, the disk asked now (before a download).
     [[nodiscard]] Missing missingFor(const cydaw::base::Value& mapJson, bool exact = false);
+    [[nodiscard]] Missing missingOf(const std::vector<cydaw::base::Text>& paths, bool exact);
     [[nodiscard]] Missing missingForFile(const cydaw::base::File& mapFile, bool exact = false);
     // Maps read ahead on a thread of their own (the factory's are 26 MB of
     // zones): until one is, missingForFile says it `pending` rather than
     // reading it on the caller's thread.
     void preloadMaps(std::vector<cydaw::base::File> maps);
+    // The banks' lists are read: asking about one no longer waits for it.
+    [[nodiscard]] bool listsRead();
     // Moves on when what is on disk may have changed (a download, a count).
     [[nodiscard]] int diskGeneration() const noexcept { return diskGeneration_; }
     [[nodiscard]] Missing missingOfBank(const cydaw::base::Text& id);

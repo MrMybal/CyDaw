@@ -71,7 +71,6 @@ ModeProcessing::ModeProcessing(ImGuiHost *host) : host_(host)
 {
     static std::atomic<std::uint64_t> nextWindowNamespace{1};
     state_.deviceWindowNamespace = "-mode-" + std::to_string(nextWindowNamespace.fetch_add(1));
-    state_.inlineDeviceCatalogue = false;
     output_.setSize(2, 32768);
     studio_.engine().prepareModeMix(rate_, block_);
     state_.selectedTrack = Studio::masterTrack();
@@ -353,8 +352,7 @@ void ModeProcessing::selectMaster()
 void ModeProcessing::chooseInstrument(std::uint64_t id)
 {
     selectInput(id);
-    openLibrary();
-    state_.libraryTab = 1;
+    openLibrary(true);
 }
 cydaw::base::Result ModeProcessing::loadSample(std::uint64_t id, const cydaw::base::File &file)
 {
@@ -601,7 +599,7 @@ void ModeProcessing::draw(const std::function<void()> &editor, const bool visibl
     }
     editors_->draw();
     windows_->draw();
-    if (state_.showLibrary)
+    if (state_.showLibrary || state_.libraryPick || library_)
     {
         if (!library_)
         {
@@ -617,13 +615,12 @@ bool ModeProcessing::askAboutScript(std::function<void()> next)
     return jsfx_ != nullptr && jsfx_->askBeforeClosing(std::move(next));
 }
 bool ModeProcessing::scriptUnsaved() const { return jsfx_ != nullptr && jsfx_->unsaved(); }
-void ModeProcessing::openLibrary()
+void ModeProcessing::openLibrary(const bool instrument)
 {
-    state_.showLibrary = true;
-    state_.libraryTab = 2;
-    state_.libraryTarget = state_.selectedTrack;
-    state_.libraryPick = true;
-    state_.libraryFocus = true;
+    UiState::LibraryPick pick;
+    pick.what = instrument ? UiState::LibraryPick::For::instrument : UiState::LibraryPick::For::device;
+    pick.track = state_.selectedTrack;
+    state_.libraryPick = pick;
 }
 
 cydaw::base::Value ModeProcessing::serialise() const

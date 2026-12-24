@@ -2006,8 +2006,10 @@ constexpr int binaryVersion = 2;
 std::vector<SampleRecord> SampleLibrary::readCacheFile(const cydaw::base::File& folder)
 {
     std::vector<SampleRecord> records;
-    if (cydaw::base::FileInputStream in(folder.getChildFile(binaryIndexName)); in.openedOk()) {
-        auto& buffered = in;
+    // Read whole first: asked byte by byte from the disk, the banks' fifty
+    // thousand sounds took seconds.
+    if (cydaw::base::MemoryBlock data; folder.getChildFile(binaryIndexName).loadFileAsData(data)) {
+        cydaw::base::MemoryInputStream buffered(data);
         if (buffered.readInt() == binaryMagic && buffered.readInt() == binaryVersion) {
             const auto count = buffered.readInt();
             records.reserve(static_cast<std::size_t>(std::clamp(count, 0, 1'000'000)));

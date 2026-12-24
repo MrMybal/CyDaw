@@ -935,10 +935,23 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                 src/v2/SampleCatalog.h
                 src/v2/LibraryWindow.cpp
                 src/v2/LibraryWindow.h
+                src/v2/LibraryTaxonomy.cpp
+                src/v2/LibraryTaxonomy.h
+                src/v2/LibraryCatalog.cpp
+                src/v2/LibraryCatalog.h
+                src/v2/LibraryAudition.cpp
+                src/v2/LibraryAudition.h
+                src/v2/LibraryActions.cpp
+                src/v2/LibraryActions.h
+                src/v2/LibraryView.cpp
+                src/v2/LibraryPicker.cpp
+                src/v2/LibraryView.h
+                src/v2/PluginScan.cpp
+                src/v2/PluginScan.h
+                src/v2/InstrumentSwap.cpp
+                src/v2/InstrumentSwap.h
                 src/v2/LocationsView.cpp
                 src/v2/LocationsView.h
-                src/v2/BanksView.cpp
-                src/v2/BanksView.h
                 src/v2/Presets.cpp
                 src/v2/Presets.h
                 src/v2/PresetMenu.cpp
@@ -1298,6 +1311,10 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_sample_search_check.py"
                                      --port 47841 --exe "$<TARGET_FILE:CyDAW2>" ${cydaw_clap_test_arguments})
                     set_tests_properties(cydaw2_sample_search_check PROPERTIES TIMEOUT 600)
+                    add_test(NAME cydaw2_library_check
+                             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_library_check.py"
+                                     --port 47860 --exe "$<TARGET_FILE:CyDAW2>")
+                    set_tests_properties(cydaw2_library_check PROPERTIES TIMEOUT 300)
                     add_test(NAME cydaw2_amps_check
                              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_amps_check.py"
                                      --port 47840 --exe "$<TARGET_FILE:CyDAW2>")

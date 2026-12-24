@@ -113,7 +113,8 @@ class ModeProcessing final : public app::ModeProcessor
     std::unique_ptr<SampleCatalog> catalog_;
     std::unique_ptr<LibraryWindow> library_;
     std::unique_ptr<JsfxView> jsfx_;
-    void openLibrary();
+    // The library's small list, for the chosen track.
+    void openLibrary(bool instrument = false);
     std::optional<TrackRef> inputTrack(std::uint64_t id) const;
     void drawTargets();
 };

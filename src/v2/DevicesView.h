@@ -27,7 +27,7 @@
 
 // The selected track's chain in one horizontal row, in signal order: every
 // card of its graph as a device with one or two rows of knobs, then the
-// plugins of an audio track. "+" opens the catalogue with a search.
+// plugins of an audio track. "+" opens the library's small list.
 
 namespace cydaw::v2 {
 
@@ -84,8 +84,9 @@ private:
     // A small "+" before a card of the chain: the device chosen goes there
     // (a card dropped on it too).
     void insertGap(Strip& strip, std::uint64_t before, float height);
-    // The catalogue for a track: the library window, or the quick list.
-    void chooseDevice(const TrackRef& track, bool quick);
+    // The library's small list, for a track: at its end, before a card, in a
+    // container's branch.
+    void chooseDevice(const TrackRef& track, std::uint64_t before = 0, const std::optional<std::pair<std::uint64_t, int>>& branch = {});
     [[nodiscard]] bool movable(const Strip& strip, const app::GraphDocument::EditorNode& node) const;
     // A container's chosen branch: its cards after the container's card,
     // inside its frame, and a "+" at its end.
@@ -99,13 +100,6 @@ private:
     void drawBranchRename(app::GraphDocument& graph);
     std::optional<std::pair<std::uint64_t, int>> renamedBranch_;
     char branchNameBuffer_[72] {};
-    void drawCatalogue(const TrackRef& track);
-    // The catalogue as a tree (nothing searched): My devices, the graphs by
-    // their category, whole chains, the nodes.
-    void drawCatalogueTree(const TrackRef& track,
-                           const std::vector<const app::GraphDocument::DeviceCatalogueEntry*>& shown,
-                           const app::GraphDocument::DeviceCatalogueEntry*& chosen,
-                           std::optional<cydaw::base::File>& chosenFile);
     void drawPlugins(const TrackRef& track, float height);
     // A plug-in not loaded (missing, not allowed, refusing its settings) or
     // stopped since: why, and what brings it back in its place.
@@ -138,9 +132,6 @@ private:
     std::uint64_t pluginTouchCount_ {};
     // Each card's modulators (a column at its left) and the knobs' rings.
     std::unique_ptr<ModulatorsView> modulators_;
-    // The quick catalogue opened from a container's branch: where its device
-    // goes (the head, the branch).
-    std::optional<std::pair<std::uint64_t, int>> catalogueBranch_;
     // The track's key (its routing key and pad), for UiState's per-card maps.
     std::uint64_t trackKey_ {};
     // How far each card of the strip moved the cursor when last drawn (a
@@ -165,14 +156,6 @@ private:
     Studio& studio_;
     UiState& state_;
     DeviceSignals& signals_;
-    char search_[96] {};
-    // My devices, read again now and then while the catalogue is open.
-    std::vector<Studio::LibraryDevice> library_;
-    double libraryTime_ { -100.0 };
-    bool focusSearch_ {};
-    int highlight_ {};
-    ImGuiID cataloguePopup_ {};
-    bool openCatalogue_ {};
     ImGuiID parameterPopup_ {};
     std::optional<TrackRef> menuTrack_;
     cydaw::base::Text menuBinding_;

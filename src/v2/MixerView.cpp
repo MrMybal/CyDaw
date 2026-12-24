@@ -6,6 +6,7 @@
 #include "RoutingUi.h"
 
 #include "Icons.h"
+#include "LibraryView.h"
 #include "Theme.h"
 #include "Widgets.h"
 
@@ -312,6 +313,7 @@ void mixer_strip::track(Studio& studio_, UiState& state_, const TrackRef& track,
     ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + height));
     ImGui::Dummy(ImVec2(width, 0.0f));
     ImGui::EndGroup();
+    (void) acceptLibraryDropOver(state_, origin, ImVec2(origin.x + width, origin.y + height), { track });
     ImGui::PopID();
     ImGui::PopID();
 }
@@ -326,6 +328,7 @@ void mixer_strip::master(Studio& studio_, UiState& state_, const float width, co
     const auto selected = state_.selectedTrack && state_.selectedTrack->isMaster();
     list->AddRectFilled(origin, ImVec2(origin.x + width, origin.y + height), selected ? p.bg3 : p.bg2, dp(4.0f));
     list->AddRectFilled(origin, ImVec2(origin.x + width, origin.y + dp(4.0f)), p.accent, dp(4.0f), ImDrawFlags_RoundCornersTop);
+    (void) acceptLibraryDropOver(state_, origin, ImVec2(origin.x + width, origin.y + height), { Studio::masterTrack() });
     if (selected)
         list->AddRect(origin, ImVec2(origin.x + width, origin.y + height), theme::alpha(p.accent, 0.6f), dp(4.0f));
     ImGui::PushID("##masterStrip");

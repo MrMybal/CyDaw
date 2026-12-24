@@ -926,6 +926,11 @@ public:
         cydaw::base::TextList banks;
     };
     [[nodiscard]] std::vector<FactoryInstrument> factoryInstruments() const;
+    // The same as they are known now, nothing looked for on the disk; and
+    // their samples counted for `budgetMs` at most (0: all of them), said
+    // whether every one is. The library counts them a little each frame.
+    [[nodiscard]] const std::vector<FactoryInstrument>& knownFactoryInstruments() const;
+    bool countFactoryInstruments(double budgetMs = 0.0) const;
     // What a graph can take (presets, modules, nodes), as a fresh graph lists
     // them: made once, and again when the language changes.
     [[nodiscard]] const std::vector<app::GraphDocument::DeviceCatalogueEntry>& deviceCatalogue();
@@ -945,6 +950,16 @@ public:
     // Its graph (an instrument, as a track's) is addressed as a pad of the
     // track the Replacer is on: replacerPadBase and up. Kept on the card.
     static constexpr int replacerPadBase = 1'000;
+    // ---- The library's listening (LibraryAudition) -------------------------------------------
+    // A chain of its own, on no track, addressed as a pad no track has: what
+    // puts a device, an instrument or a preset on a track puts it there too.
+    // Nothing of it reaches the tracks' engine, the project or its undo.
+    static constexpr int auditionPad = 1'000'000;
+    [[nodiscard]] static TrackRef auditionTrack(bool midi) noexcept;
+    GraphSlot& openAudition(bool midi);
+    void closeAudition() { audition_.reset(); }
+    // Done without marking the project changed.
+    void withoutEditing(const std::function<void()>& work);
     [[nodiscard]] bool isReplacerPad(const TrackRef& track) const;
     // Where a replacer's instrument is (made from what its card keeps); none
     // when the card holds no instrument.
@@ -1497,8 +1512,11 @@ private:
     Companion companion_;
     mutable SoundBanks banks_;
     // The factory instruments as last listed (factoryInstruments).
+    void readFactoryInstruments() const;
     mutable std::vector<FactoryInstrument> factoryCache_;
+    mutable std::vector<int> factoryCounted_; // the disk's generation each was counted at
     mutable int factoryCacheGeneration_ { -1 };
+    mutable int factoryReadGeneration_ { -1 };
     mutable cydaw::base::Text factoryCacheLanguage_;
     mutable bool factoryCachePending_ {};
     mutable double factoryCacheTime_ {};
@@ -1576,6 +1594,8 @@ private:
     ReplacerSlot* replacerSlotFor(const TrackRef& owner, std::uint64_t head, bool make);
     void compileReplacer(ReplacerSlot& slot);
     std::map<std::uint64_t, BusState> buses_;
+
+    std::unique_ptr<GraphSlot> audition_;
 
     cydaw::base::Value factoryAudioGraph_;
     cydaw::base::Value factoryMidiGraph_;

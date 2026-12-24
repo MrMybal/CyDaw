@@ -4,6 +4,7 @@
 #include "RackView.h"
 
 #include "Icons.h"
+#include "LibraryView.h"
 #include "Theme.h"
 #include "Widgets.h"
 
@@ -107,57 +108,17 @@ void RackView::report(const cydaw::base::Text& error)
     state_.statusTime = ImGui::GetTime();
 }
 
-cydaw::base::Text RackView::instrumentItems(Studio& studio, const cydaw::base::Text& current)
+void RackView::chooseInstrument(const TrackRef& track, const int note, const std::optional<std::size_t> pad)
 {
-    // Inside a module: English, whatever the language.
-    const ui::ModuleText english;
-    cydaw::base::Text chosen;
-    const auto choices = studio.instrumentChoices();
-    for (const auto& choice : choices)
-        if (choice.category.isEmpty() && ImGui::MenuItem(choice.name.toRawUTF8(), nullptr, choice.key == current))
-            chosen = choice.key;
-    // The factory's sampled instruments, by their category.
-    std::vector<cydaw::base::Text> categories;
-    for (const auto& choice : choices)
-        if (choice.category.isNotEmpty() && std::find(categories.begin(), categories.end(), choice.category) == categories.end())
-            categories.push_back(choice.category);
-    if (!categories.empty()) {
-        ImGui::Separator();
-        if (ImGui::BeginMenu("Factory Instruments")) {
-            for (const auto& category : categories)
-                if (ImGui::BeginMenu(category.toRawUTF8())) {
-                    for (const auto& choice : choices) {
-                        if (choice.category != category)
-                            continue;
-                        if (choice.missing)
-                            ImGui::PushStyleColor(ImGuiCol_Text, theme::vec(theme::palette().textDim));
-                        if (ImGui::MenuItem(choice.name.toRawUTF8(), choice.missing ? "download" : nullptr, choice.key == current))
-                            chosen = choice.key;
-                        if (choice.missing) {
-                            ImGui::PopStyleColor();
-                            if (ImGui::IsItemHovered())
-                                ImGui::SetTooltip("%s", "Its samples are downloaded when it is chosen: it plays once they are here.");
-                        }
-                    }
-                    ImGui::EndMenu();
-                }
-            ImGui::EndMenu();
-        }
-    }
-    return chosen;
-}
-
-bool RackView::instrumentMenu(Studio& studio, const TrackRef& track, const int note, const std::optional<std::size_t> pad,
-                              cydaw::base::Text& error)
-{
-    const auto chosen = instrumentItems(studio);
-    if (chosen.isEmpty())
-        return false;
-    if (pad)
-        return studio.setRackPadInstrument(track, *pad, chosen, error);
-    if (studio.containerKind(track) == container::Kind::drum)
-        return studio.addRackPad(track, note, chosen, error).has_value();
-    return studio.addLayer(track, chosen, error).has_value();
+    UiState::LibraryPick pick;
+    pick.what = UiState::LibraryPick::For::pad;
+    pick.track = track.owner();
+    pick.pad = pad;
+    if (studio_.containerKind(track) == container::Kind::drum)
+        pick.note = note;
+    else
+        pick.layer = !pad.has_value();
+    state_.libraryPick = pick;
 }
 
 void RackView::chooseSample(const TrackRef& track, const int note)
@@ -249,6 +210,13 @@ void RackView::drawDrums(const TrackRef& track, const ImVec2 at, const ImVec2 si
                         report(error);
                     chosen = note;
                 }
+                // An instrument, a preset, a sound model of the library.
+                LibraryActions::Place place { track.owner() };
+                place.pad = pad;
+                place.newPad = !pad.has_value();
+                place.note = note;
+                if (acceptLibraryDrop(state_, place))
+                    chosen = note;
                 ImGui::EndDragDropTarget();
             }
             // Its face: lit by its sound, its name, its key.
@@ -289,10 +257,9 @@ void RackView::drawDrums(const TrackRef& track, const ImVec2 at, const ImVec2 si
                 ImGui::Separator();
                 if (pad && ImGui::MenuItem("Open its chain"))
                     state_.openRackPad = std::make_pair(track.owner(), static_cast<int>(*pad));
-                if (ImGui::BeginMenu(pad ? "Change instrument" : "Instrument")) {
-                    if (instrumentMenu(studio_, track, note, pad, error))
-                        chosen = note;
-                    ImGui::EndMenu();
+                if (ImGui::MenuItem(pad ? "Change instrument\xe2\x80\xa6" : "Instrument\xe2\x80\xa6")) {
+                    chooseInstrument(track, note, pad);
+                    chosen = note;
                 }
                 if (ImGui::MenuItem("Load a sound\xe2\x80\xa6"))
                     chooseSample(track, note);
@@ -374,16 +341,10 @@ void RackView::drawDrums(const TrackRef& track, const ImVec2 at, const ImVec2 si
         ImGui::TextColored(theme::vec(p.textDim), "Pad %s", noteName(chosen).toRawUTF8());
         ImGui::SetCursorScreenPos(ImVec2(controlsAt.x, ImGui::GetCursorScreenPos().y + dp(4.0f)));
         if (ImGui::Button("Instrument\xe2\x80\xa6"))
-            ImGui::OpenPopup("##emptyMenu");
+            chooseInstrument(track, chosen, std::nullopt);
         ImGui::SetCursorScreenPos(ImVec2(controlsAt.x, ImGui::GetCursorScreenPos().y + dp(2.0f)));
         if (ImGui::Button("A sound\xe2\x80\xa6"))
             chooseSample(track, chosen);
-        if (ImGui::BeginPopup("##emptyMenu")) {
-            cydaw::base::Text menuError;
-            (void) instrumentMenu(studio_, track, chosen, std::nullopt, menuError);
-            report(menuError);
-            ImGui::EndPopup();
-        }
         ImGui::PopFont();
     }
 }
@@ -667,10 +628,8 @@ void RackView::drawLayers(const TrackRef& track, const ImVec2 at, const ImVec2 s
                 ImGui::Separator();
                 if (ImGui::MenuItem("Open its chain"))
                     state_.openRackPad = std::make_pair(track.owner(), static_cast<int>(chosen));
-                if (ImGui::BeginMenu("Change instrument")) {
-                    (void) instrumentMenu(studio_, track, 0, chosen, error);
-                    ImGui::EndMenu();
-                }
+                if (ImGui::MenuItem("Change instrument\xe2\x80\xa6"))
+                    chooseInstrument(track, 0, chosen);
                 if (ImGui::MenuItem("Rename\xe2\x80\xa6")) {
                     renaming_ = std::make_pair(studio_.routingKey(track), chosen);
                     cydaw::base::Text(state->name).copyToUTF8(renameBuffer_, sizeof(renameBuffer_));
@@ -706,14 +665,16 @@ void RackView::drawLayers(const TrackRef& track, const ImVec2 at, const ImVec2 s
     ImGui::PushFont(nullptr, ui::currentFontBase() * 0.82f);
     ImGui::BeginDisabled(count >= static_cast<std::size_t>(container::maximumLayers));
     if (ImGui::Button("+ Layer"))
-        ImGui::OpenPopup("##addLayer");
+        chooseInstrument(track, 0, std::nullopt);
+    ui::recordSpot("add-layer");
+    if (ImGui::BeginDragDropTarget()) {
+        LibraryActions::Place place { track.owner() };
+        place.newPad = true;
+        (void) acceptLibraryDrop(state_, place);
+        ImGui::EndDragDropTarget();
+    }
     ImGui::EndDisabled();
     ui::tooltip("A new layer: an instrument, its effects of its own.");
-    if (ImGui::BeginPopup("##addLayer")) {
-        if (instrumentMenu(studio_, track, 0, std::nullopt, error))
-            chosen = studio_.rackPadCount(track) - 1;
-        ImGui::EndPopup();
-    }
     ImGui::PopFont();
     report(error);
     // The chosen layer's settings at the right.
@@ -745,18 +706,12 @@ void RackView::drawLayerControls(const TrackRef& track, const std::size_t layer,
     // Its instrument, its chain.
     ImGui::SetCursorScreenPos(ImVec2(at.x, y));
     if (ImGui::Button("Instrument\xe2\x80\xa6", ImVec2(width * 0.5f - dp(2.0f), 0.0f)))
-        ImGui::OpenPopup("##instrument");
+        chooseInstrument(track, 0, layer);
     ui::tooltip("Its instrument, for another (its effects stay).");
     ImGui::SameLine(0.0f, dp(4.0f));
     if (ImGui::Button("Chain", ImVec2(width * 0.5f - dp(2.0f), 0.0f)))
         state_.openRackPad = std::make_pair(track.owner(), static_cast<int>(layer));
     ui::tooltip("Its instrument and effects, in the devices (back arrow to come back).");
-    if (ImGui::BeginPopup("##instrument")) {
-        cydaw::base::Text error;
-        (void) instrumentMenu(studio_, track, 0, layer, error);
-        report(error);
-        ImGui::EndPopup();
-    }
     y += line + dp(2.0f);
     // Its pan.
     ui::KnobStyle style;

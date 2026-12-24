@@ -48,5 +48,8 @@ bool save(const cydaw::base::Text& kind, const cydaw::base::Text& target, const 
 // The person's only: to the recycle bin; under another name.
 bool remove(const Entry& entry, cydaw::base::Text& error);
 bool rename(const Entry& entry, const cydaw::base::Text& name, cydaw::base::Text& error);
+// Moves on with each preset saved, removed or renamed here: what lists them
+// reads them again.
+[[nodiscard]] int generation() noexcept;
 
 } // namespace cydaw::v2::presets

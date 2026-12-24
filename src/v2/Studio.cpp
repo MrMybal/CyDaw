@@ -30,6 +30,7 @@
 #include "Widgets.h"
 
 #include "GraphLayout.h"
+#include "InstrumentSwap.h"
 #include "JsonValue.h"
 #include "ImportedInstruments.h"
 #include "ProjectImport.h"
@@ -518,8 +519,31 @@ BusState& Studio::adoptBus(const std::uint64_t id, const cydaw::base::Value& gra
     return state;
 }
 
+TrackRef Studio::auditionTrack(const bool midi) noexcept
+{
+    TrackRef track { midi, 0, 0 };
+    track.pad = auditionPad;
+    return track;
+}
+
+GraphSlot& Studio::openAudition(const bool midi)
+{
+    audition_ = std::make_unique<GraphSlot>(midi ? GraphSlot::Owner::midiTrack : GraphSlot::Owner::audioTrack, [](GraphSlot&, bool) {});
+    audition_->restore(withLibrary({}, midi ? factoryMidiGraph_ : factoryAudioGraph_));
+    return *audition_;
+}
+
+void Studio::withoutEditing(const std::function<void()>& work)
+{
+    const auto dirty = dirty_;
+    work();
+    dirty_ = dirty;
+}
+
 GraphSlot* Studio::graphFor(const TrackRef& track)
 {
+    if (track.pad == auditionPad)
+        return audition_.get();
     if (track.pad >= replacerPadBase) {
         auto* slot = replacerSlot(track);
         return slot != nullptr ? slot->graph.get() : nullptr;
@@ -1497,6 +1521,9 @@ void Studio::publishRouting()
 
 cydaw::base::Result Studio::publishGraph(const TrackRef& track, const bool structural)
 {
+    // Compiled by what listens to it, once it is whole.
+    if (track.pad == auditionPad)
+        return cydaw::base::Result::ok();
     // A replacer's instrument: compiled, kept on its card, its track's graph
     // published again (the replacer plays the new plan at once).
     if (track.pad >= replacerPadBase) {
@@ -1927,7 +1954,7 @@ cydaw::base::Result Studio::insertDevice(const TrackRef& track, const cydaw::bas
         return replaceInstrument(track, engine::instrument_container::instrumentOf(kind), engine::instrument_container::name(kind));
     // An instrument on an instrument track: in place of the one it plays,
     // the effects after it kept.
-    if (track.midi && device->kind == "preset" && device->soundSource)
+    if (track.midi && device->soundSource && (device->kind == "preset" || instrument_swap::oneCard(graph, key)))
         return replaceInstrument(track, key, device->name);
     // A synth's own card taken from the modules (Opale, Prisme, Kick, a
     // Batterie): alone it has no voices for the notes, and nothing wires it
@@ -2053,8 +2080,9 @@ cydaw::base::Result Studio::replaceInstrument(const TrackRef& track, const cydaw
     // Only a replaced instrument renames it (a new track keeps its name).
     auto replacing = false;
     auto namedAfterInstrument = before.startsWith("Inst ") || before.startsWith("Instrument ");
+    const auto oneCard = instrument_swap::playing(graph);
     for (const auto& node : graph.editorNodes()) {
-        if (!graph.editorIsVoiceNode(node.id) || node.typeKey == "voice-allocator" || node.typeKey == "envelope"
+        if ((!graph.editorIsVoiceNode(node.id) && node.id != oneCard) || node.typeKey == "voice-allocator" || node.typeKey == "envelope"
             || node.typeKey == "gain" || node.typeKey == "voice-filter")
             continue;
         replacing = true;
@@ -2064,7 +2092,7 @@ cydaw::base::Result Studio::replaceInstrument(const TrackRef& track, const cydaw
                                || (mapName.isNotEmpty() && before.equalsIgnoreCase(mapName.toRawUTF8())) || before.endsWith(ui::Ls(" (modèle)", " (model)"));
     }
     // Sampler maps and sound models are the instrument's: they go with it.
-    if (const auto applied = graph.replaceInstrument(key); applied.failed())
+    if (const auto applied = instrument_swap::replace(graph, key); applied.failed())
         return applied;
     // A synth's own card left on its own (no cable in or out: taken from the
     // modules before, it never played): the instrument now there replaces it.
@@ -5709,6 +5737,9 @@ SoundBanks::Missing Studio::missingSamples(const TrackRef& track)
 
 bool Studio::generateMissingSounds(const std::optional<TrackRef> only)
 {
+    // Nothing is made by listening alone.
+    if (only && only->pad == auditionPad)
+        return false;
     auto all = only ? std::vector<TrackRef> { *only } : allTracks();
     if (!only)
         all.push_back(masterTrack());
@@ -5782,16 +5813,14 @@ void Studio::reloadSamplers(const cydaw::base::TextList& banks)
 
 // ---- The sampler ------------------------------------------------------------------
 
-std::vector<Studio::FactoryInstrument> Studio::factoryInstruments() const
+// Their names and settings, read once for each language.
+void Studio::readFactoryInstruments() const
 {
-    // Kept until the disk or the language changes; a list still waiting for
-    // maps or bank counts made again now and then.
-    const auto now = cydaw::base::Time::getMillisecondCounterHiRes();
-    if (factoryCacheGeneration_ == banks_.diskGeneration() && factoryCacheLanguage_ == ui::language()
-        && (!factoryCachePending_ || now - factoryCacheTime_ < 1'500.0))
-        return factoryCache_;
+    // None at all (no Factory folder): looked for again when the disk changes.
+    if (factoryCacheLanguage_ == ui::language() && (!factoryCache_.empty() || factoryReadGeneration_ == banks_.diskGeneration()))
+        return;
+    factoryReadGeneration_ = banks_.diskGeneration();
     std::vector<FactoryInstrument> instruments;
-    auto pending = false;
     const auto folder = app::factoryContentFolder();
     const auto catalogue = cydaw::base::JSON::parse(folder.getChildFile("catalogue.json").loadFileAsString());
     const auto language = ui::french() ? "fr" : "en";
@@ -5824,19 +5853,67 @@ std::vector<Studio::FactoryInstrument> Studio::factoryInstruments() const
                 }
             if (instrument.key.isEmpty() || !instrument.map.existsAsFile())
                 continue;
-            const auto missing = banks_.missingForFile(instrument.map);
-            pending = pending || missing.pending;
-            instrument.missingFiles = static_cast<int>(missing.files.size());
-            instrument.missingBytes = missing.bytes;
-            instrument.banks = missing.banks;
+            // Until its samples are counted again: what was known of them.
+            if (const auto before = std::ranges::find(factoryCache_, instrument.key, &FactoryInstrument::key); before != factoryCache_.end()) {
+                instrument.missingFiles = before->missingFiles;
+                instrument.missingBytes = before->missingBytes;
+                instrument.banks = before->banks;
+            }
             instruments.push_back(std::move(instrument));
         }
-    factoryCache_ = instruments;
-    factoryCacheGeneration_ = banks_.diskGeneration();
+    factoryCache_ = std::move(instruments);
+    factoryCounted_.assign(factoryCache_.size(), -1);
     factoryCacheLanguage_ = ui::language();
-    factoryCachePending_ = pending;
-    factoryCacheTime_ = now;
-    return instruments;
+    factoryCacheGeneration_ = -1;
+}
+
+bool Studio::countFactoryInstruments(const double budgetMs) const
+{
+    readFactoryInstruments();
+    const auto generation = banks_.diskGeneration();
+    const auto started = cydaw::base::Time::getMillisecondCounterHiRes();
+    // Nothing moved; or what is left waits for maps or banks being read,
+    // looked at again now and then.
+    if (factoryCacheGeneration_ == generation && (!factoryCachePending_ || started - factoryCacheTime_ < (budgetMs > 0.0 ? 150.0 : 1'500.0)))
+        return !factoryCachePending_;
+    auto pending = false;
+    auto stopped = false;
+    for (std::size_t index = 0; index < factoryCache_.size(); ++index) {
+        if (factoryCounted_[index] == generation)
+            continue;
+        if (budgetMs > 0.0 && cydaw::base::Time::getMillisecondCounterHiRes() - started > budgetMs) {
+            stopped = true;
+            break;
+        }
+        auto& instrument = factoryCache_[index];
+        auto missing = banks_.missingForFile(instrument.map);
+        // Still being counted: what was known of it stays.
+        if (missing.pending) {
+            pending = true;
+            continue;
+        }
+        instrument.missingFiles = static_cast<int>(missing.files.size());
+        instrument.missingBytes = missing.bytes;
+        instrument.banks = std::move(missing.banks);
+        factoryCounted_[index] = generation;
+    }
+    factoryCachePending_ = pending || stopped;
+    // Out of time: on with it at the next call.
+    factoryCacheGeneration_ = stopped ? -1 : generation;
+    factoryCacheTime_ = started;
+    return !factoryCachePending_;
+}
+
+const std::vector<Studio::FactoryInstrument>& Studio::knownFactoryInstruments() const
+{
+    readFactoryInstruments();
+    return factoryCache_;
+}
+
+std::vector<Studio::FactoryInstrument> Studio::factoryInstruments() const
+{
+    (void) countFactoryInstruments();
+    return factoryCache_;
 }
 
 const std::vector<app::GraphDocument::DeviceCatalogueEntry>& Studio::deviceCatalogue()

@@ -49,7 +49,6 @@
 #include "RoutingView.h"
 #include "SoundCardView.h"
 #include "LocationsView.h"
-#include "BanksView.h"
 #include "SemanticSearchView.h"
 #include "LibraryWindow.h"
 #include "ComputerKeyboard.h"
@@ -216,7 +215,6 @@ AppUi::AppUi(Studio& studio, ImGuiHost& host)
     routing_ = std::make_unique<RoutingView>(studio_, state_);
     soundCard_ = std::make_unique<SoundCardView>(studio_, state_);
     locations_ = std::make_unique<LocationsView>(studio_, state_);
-    banks_ = std::make_unique<BanksView>(studio_, state_);
     semanticView_ = std::make_unique<SemanticSearchView>(studio_, state_);
     devices_ = std::make_unique<DevicesView>(studio_, state_, *signals_);
     sampler_ = std::make_unique<SamplerView>(studio_, state_);
@@ -1996,8 +1994,13 @@ void AppUi::drawModeSwitch()
 void AppUi::resetUiState()
 {
     const auto visibility = state_.bottomPanelsVisible;
+    // The library is the same whatever the project.
+    const auto library = state_.library;
+    auto hooks = std::move(state_.libraryHooks);
     state_ = UiState {};
     state_.bottomPanelsVisible = visibility;
+    state_.library = library;
+    state_.libraryHooks = std::move(hooks);
     refsSerial_ = studio_.trackRefsSerial();
     editsFromNow_ = true;
 }
@@ -2696,11 +2699,18 @@ void AppUi::drawDialogs()
         processing_->openApply(clip);
     }
     processing_->drawApply();
-    banks_->draw();
     themes_->draw();
     missingFiles_->draw();
     semanticView_->draw();
     library_->draw();
+    // A template chosen in the library: opened as from the File menu.
+    if (const auto file = std::exchange(state_.templateToOpen, cydaw::base::File {}); file != cydaw::base::File {}) {
+        state_.showLibrary = false;
+        if (file.hasFileExtension("cydaw"))
+            whenSaved([this, file] { openProject(file); });
+        else if (const auto error = loadModeTemplate(file); error.isNotEmpty())
+            notify(error, true);
+    }
     sampler_->drawEditor();
     prism_->drawEditor();
     kick_->drawEditor();
@@ -3248,118 +3258,56 @@ void AppUi::selectSample(const cydaw::base::File& file)
 
 cydaw::base::Value AppUi::library(const cydaw::base::Text& command, const cydaw::base::Value& request)
 {
-    static const char* facets[] = { "category", "group", "source", "type", "key", "tempo", "length" };
-    static const std::pair<const char*, int> columns[] = {
-        { "favourite", SampleCatalog::colFavourite }, { "name", SampleCatalog::colName },     { "category", SampleCatalog::colCategory },
-        { "group", SampleCatalog::colGroup },         { "source", SampleCatalog::colSource }, { "type", SampleCatalog::colType },
-        { "length", SampleCatalog::colLength },       { "bpm", SampleCatalog::colBpm },       { "key", SampleCatalog::colKey },
-        { "channels", SampleCatalog::colChannels },   { "rate", SampleCatalog::colRate },     { "score", SampleCatalog::colScore },
-    };
+    if (command != "library_perf")
+        return library_->control(request);
+    // library_perf
     auto* result = new cydaw::base::Object();
     cydaw::base::Value answer(result);
-    if (command == "library_perf") {
-        // The catalog built over as many sounds as asked, then queried the
-        // ways the window does.
-        const auto count = cydaw::base::limit(1, 1'000'000, static_cast<int>(request.getProperty("items", 50'000)));
-        const auto started = cydaw::base::Time::getMillisecondCounterHiRes();
-        const auto data = catalog_->synthetic(count);
-        result->setProperty("items", static_cast<int>(data->items.size()));
-        result->setProperty("buildMs", data->buildMs);
-        result->setProperty("syntheticMs", cydaw::base::Time::getMillisecondCounterHiRes() - started);
-        auto* queries = new cydaw::base::Object();
-        const auto time = [&](const char* name, const SampleCatalog::Query& query) {
-            // The slowest of three.
-            auto slowest = 0.0;
-            auto rows = 0;
-            for (auto run = 0; run < 3; ++run) {
-                const auto answered = SampleCatalog::run(*data, query);
-                slowest = std::max(slowest, answered.ms);
-                rows = answered.matched;
-            }
-            auto* entry = new cydaw::base::Object();
-            entry->setProperty("ms", slowest);
-            entry->setProperty("rows", rows);
-            queries->setProperty(name, cydaw::base::Value(entry));
-        };
-        SampleCatalog::Query all;
-        time("all", all);
-        SampleCatalog::Query words;
-        words.text = "kick 1";
-        time("words", words);
-        SampleCatalog::Query facet;
-        facet.selected[SampleCatalog::category].assign(data->values[SampleCatalog::category].size(), 0);
-        if (!facet.selected[SampleCatalog::category].empty())
-            facet.selected[SampleCatalog::category][0] = 1;
-        time("facet", facet);
-        auto both = facet;
-        both.text = "a";
-        both.selected[SampleCatalog::type].assign(data->values[SampleCatalog::type].size(), 1);
-        time("facetsAndWords", both);
-        SampleCatalog::Query byLength;
-        byLength.sortColumn = SampleCatalog::colLength;
-        byLength.ascending = false;
-        time("sortLength", byLength);
-        SampleCatalog::Query byCategory;
-        byCategory.sortColumn = SampleCatalog::colCategory;
-        time("sortCategory", byCategory);
-        result->setProperty("queries", cydaw::base::Value(queries));
-        return answer;
-    }
-    // library_window
-    if (request.hasProperty("show")) {
-        state_.showLibrary = static_cast<bool>(request.getProperty("show", true));
-        state_.libraryFocus = state_.showLibrary;
-    }
-    if (request.hasProperty("tab")) {
-        const auto tab = request.getProperty("tab", {}).toString();
-        state_.libraryTab = tab == "instruments" ? 1 : tab == "effects" ? 2 : tab == "presets" ? 3 : 0;
-    }
-    if (request.hasProperty("detached"))
-        ui::setDetached("###library", static_cast<bool>(request.getProperty("detached", false)));
-    if (state_.libraryTab != 0 && (request.hasProperty("content") || request.hasProperty("role") || request.hasProperty("query"))) {
-        const auto query = request.getProperty("query", {}).toString();
-        library_->setDeviceQuery(static_cast<int>(request.getProperty("content", -1)), static_cast<int>(request.getProperty("role", -1)), request.hasProperty("query") ? &query : nullptr);
-    } else if (state_.libraryTab == 0 && (request.hasProperty("query") || request.hasProperty("filters") || request.hasProperty("sort"))) {
-        std::vector<std::pair<int, cydaw::base::TextList>> chosen;
-        if (const auto* filters = request.getProperty("filters", {}).getDynamicObject())
-            for (auto facet = 0; facet < SampleCatalog::facetCount; ++facet)
-                if (const auto* keys = filters->getProperty(facets[facet]).getArray()) {
-                    cydaw::base::TextList list;
-                    for (const auto& key : *keys)
-                        list.add(key.toString());
-                    chosen.emplace_back(facet, list);
-                }
-        auto sort = static_cast<int>(SampleCatalog::colName);
-        const auto sortName = request.getProperty("sort", "name").toString();
-        for (const auto& [name, column] : columns)
-            if (sortName == name)
-                sort = column;
-        library_->setSampleQuery(request.getProperty("query", {}).toString(), static_cast<bool>(request.getProperty("semantic", false)),
-                                 chosen, sort, static_cast<bool>(request.getProperty("ascending", sort == SampleCatalog::colName)));
-    }
-    const auto probe = library_->probe();
-    result->setProperty("shown", probe.shown);
-    result->setProperty("tab", probe.tab == 1 ? "instruments" : probe.tab == 2 ? "effects" : probe.tab == 3 ? "presets" : "samples");
-    result->setProperty("detached", ui::isDetached("###library"));
-    result->setProperty("rows", probe.rows);
-    result->setProperty("total", probe.total);
-    result->setProperty("queryMs", probe.queryMs);
-    result->setProperty("buildMs", probe.buildMs);
-    result->setProperty("extractMs", probe.extractMs);
-    result->setProperty("frameMs", probe.frameMs);
-    auto* facetCounts = new cydaw::base::Object();
-    for (const auto& [name, values] : probe.facets) {
-        auto* counts = new cydaw::base::Object();
-        for (const auto& [key, count] : values)
-            counts->setProperty(key, count);
-        facetCounts->setProperty(name, cydaw::base::Value(counts));
-    }
-    result->setProperty("facets", cydaw::base::Value(facetCounts));
-    cydaw::base::Array<cydaw::base::Value> names;
-    for (const auto& name : probe.names)
-        names.add(name);
-    result->setProperty("names", names);
-    result->setProperty("entries", probe.entries);
+    // The catalog built over as many sounds as asked, then queried the
+    // ways the window does.
+    const auto count = cydaw::base::limit(1, 1'000'000, static_cast<int>(request.getProperty("items", 50'000)));
+    const auto started = cydaw::base::Time::getMillisecondCounterHiRes();
+    const auto data = catalog_->synthetic(count);
+    result->setProperty("items", static_cast<int>(data->items.size()));
+    result->setProperty("buildMs", data->buildMs);
+    result->setProperty("syntheticMs", cydaw::base::Time::getMillisecondCounterHiRes() - started);
+    auto* queries = new cydaw::base::Object();
+    const auto time = [&](const char* name, const SampleCatalog::Query& query) {
+        // The slowest of three.
+        auto slowest = 0.0;
+        auto rows = 0;
+        for (auto run = 0; run < 3; ++run) {
+            const auto answered = SampleCatalog::run(*data, query);
+            slowest = std::max(slowest, answered.ms);
+            rows = answered.matched;
+        }
+        auto* entry = new cydaw::base::Object();
+        entry->setProperty("ms", slowest);
+        entry->setProperty("rows", rows);
+        queries->setProperty(name, cydaw::base::Value(entry));
+    };
+    SampleCatalog::Query all;
+    time("all", all);
+    SampleCatalog::Query words;
+    words.text = "kick 1";
+    time("words", words);
+    SampleCatalog::Query facet;
+    facet.selected[SampleCatalog::category].assign(data->values[SampleCatalog::category].size(), 0);
+    if (!facet.selected[SampleCatalog::category].empty())
+        facet.selected[SampleCatalog::category][0] = 1;
+    time("facet", facet);
+    auto both = facet;
+    both.text = "a";
+    both.selected[SampleCatalog::type].assign(data->values[SampleCatalog::type].size(), 1);
+    time("facetsAndWords", both);
+    SampleCatalog::Query byLength;
+    byLength.sortColumn = SampleCatalog::colLength;
+    byLength.ascending = false;
+    time("sortLength", byLength);
+    SampleCatalog::Query byCategory;
+    byCategory.sortColumn = SampleCatalog::colCategory;
+    time("sortCategory", byCategory);
+    result->setProperty("queries", cydaw::base::Value(queries));
     return answer;
 }
 
@@ -3473,12 +3421,10 @@ void AppUi::handleShortcuts()
         state_.mode = state_.inWorkshop() ? AppMode::studio : AppMode::workshop;
     if (state_.mode!=AppMode::cinema&&ImGui::IsKeyPressed(ImGuiKey_F8, false))
         state_.bringToFront = Panel::routing;
-    // The library's big window, on the sounds unless it is open.
+    // The library, large.
     if (ImGui::IsKeyPressed(ImGuiKey_F9, false)) {
         state_.showLibrary = !state_.showLibrary;
         state_.libraryFocus = state_.showLibrary;
-        state_.libraryPick = false;
-        state_.libraryTarget.reset();
     }
     if (io.InputQueueCharacters.contains('?'))
         openManual("shortcuts");
@@ -3749,8 +3695,6 @@ void AppUi::drawMenuBar()
         if (ImGui::MenuItem(L("Bibliothèque (grande fenêtre)", "Library (big window)"), "F9", state_.showLibrary)) {
             state_.showLibrary = !state_.showLibrary;
             state_.libraryFocus = state_.showLibrary;
-            state_.libraryPick = false;
-            state_.libraryTarget.reset();
         }
         ImGui::Separator();
         if (ImGui::MenuItem(L("Mix DJ (plein écran)", "DJ mix (whole window)"), "F10", state_.mode == AppMode::dj))
@@ -3852,10 +3796,10 @@ void AppUi::drawMenuBar()
                       "qui jouent le master et les pistes envoyées directement.",
                       "The card's open channels, the input buses tracks record and the output buses that play the master "
                       "and the tracks sent there directly."));
-        if (ImGui::MenuItem(L("Banques de sons…", "Sound banks…"), nullptr, state_.showBanks))
-            state_.showBanks = !state_.showBanks;
-        ui::tooltip(L("Les banques d'échantillons des instruments d'usine : licence, provenance, téléchargement.",
-                      "The factory instruments' sample banks: licence, source, download."));
+        if (ImGui::MenuItem(L("Banques de sons…", "Sound banks…")))
+            state_.showBanks = true;
+        ui::tooltip(L("Les banques d'échantillons, dans la bibliothèque : licence, provenance, téléchargement.",
+                      "The sample banks, in the library: licence, source, download."));
         if (ImGui::MenuItem(L("Recherche sémantique des sons (IA)…", "Semantic sound search (AI)…"), nullptr, state_.showSemantic))
             state_.showSemantic = !state_.showSemantic;
         ui::tooltip(L("Optionnelle : un modèle CLAP pour chercher les sons par description et par ressemblance ; son "

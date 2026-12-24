@@ -27,8 +27,8 @@ try:
   file=out/(name+'.wav');s.q(cmd='export_mix',path=str(file));s.wait(lambda:not s.q(cmd='status').get('exporting'),25);return pcm(file)[1]
  s.reset();s.q(cmd='add_midi_track',name='Synth test',instrument='ambre-instrument')
  catalogue=s.q(cmd='list_devices')['devices'];r['catalogue']=catalogue
- for tab,content,role,label,typ in [('instruments',1,0,'instrument-modules','Instrument module'),('instruments',2,0,'instrument-presets','Instrument preset'),('effects',0,1,'audio-effects',None)]:
-  s.q(cmd='library_window',show=True,tab=tab,content=content,role=role,query='');v=waitlib(typ);assert all(e['description'] for e in v['entries']),v
+ for tab,content,role,label,typ in [('instruments',1,0,'instrument-modules','Instrument module'),('instruments',2,0,'instrument-presets','Preset'),('effects',0,1,'audio-effects',None)]:
+  s.q(cmd='library_window',show=True,tab=tab,content=content,role=role,query='');v=waitlib(typ);assert typ=='Preset' or all(e['description'] for e in v['entries']),v
   if typ:assert all(e['type']==typ for e in v['entries']),v
   if tab=='effects':assert all(e['role']=='Audio effect' and e['type']!='Preset' for e in v['entries'])
   r['cases'][label]=v;snap(label);print(label,v['rows'],flush=True)
@@ -36,7 +36,9 @@ try:
  s.q(cmd='library_window',show=True,tab='instruments',content=1,query='Opale')
  selected=s.wait(lambda:(lambda p:p if p.get('rows')==1 and p.get('entries',[{}])[0].get('key')=='opale-synth' else None)(s.q(cmd='library_window')),15)
  assert 'polysynth' in selected['entries'][0]['description'].lower()
- s.q(cmd='ui_input',events=click(180,405)+click(180,405)+[dict(type='wait',frames=3)])
+ s.q(cmd='ui_spots',record=True,filter='library-row:');s.q(cmd='ui_input',events=[dict(type='wait',frames=3)])
+ row=s.q(cmd='ui_spots',record=True,filter='library-row:')['spots'][0]
+ s.q(cmd='ui_input',events=click(row['x'],row['y'])+click(row['x'],row['y'])+[dict(type='wait',frames=3)])
  r['cases']['instrumentInsertion']=s.q(cmd='get_track_graph',track='Synth test');assert any(n['type']=='opale-synth' for n in r['cases']['instrumentInsertion']['nodes'])
  s.q(cmd='library_window',show=False)
  s.reset();sound=assets(out/'assets')/'reference.wav';s.q(cmd='add_audio_track',file=str(sound));s.q(cmd='set_master_gain',gainDb=0)

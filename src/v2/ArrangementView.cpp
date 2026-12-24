@@ -8,6 +8,7 @@
 #include "MidiClipEdits.h"
 
 #include "Icons.h"
+#include "LibraryView.h"
 #include "ImGuiHost.h"
 #include "Theme.h"
 #include "Widgets.h"
@@ -471,6 +472,13 @@ void ArrangementView::drawCanvas()
             const auto path = cydaw::base::Text::fromUTF8(static_cast<const char*>(payload->Data));
             dropFiles(cydaw::base::TextList(path), ImGui::GetIO().MousePos);
         }
+        // Anything else of the library: on the track under it (below, its
+        // whole lane), else a new one.
+        if (laneAt(lanes, ImGui::GetIO().MousePos.y) == nullptr) {
+            LibraryActions::Place place;
+            place.newTrack = true;
+            (void) acceptLibraryDrop(state_, place);
+        }
         ImGui::EndDragDropTarget();
     }
     const auto automationTook = handleAutomationInput(lanes);
@@ -545,6 +553,9 @@ void ArrangementView::drawCanvas()
         drawHeader(lane.track, ImVec2(origin.x, lane.top), ImVec2(headersRight, lane.bottom), static_cast<int>(index));
     }
     ImGui::PopClipRect();
+    if (const auto* lane = laneAt(lanes, mouse.y))
+        (void) acceptLibraryDropOver(state_, ImVec2(origin.x, std::max(lane->top, lanesMin_.y)), ImVec2(lanesMax_.x, std::min(lane->bottom, lanesMax_.y)),
+                                     { lane->track });
     list->AddLine(ImVec2(lanesMin_.x - 0.5f, lanesMin_.y), ImVec2(lanesMin_.x - 0.5f, lanesMax_.y), p.lineStrong);
     // The wheel over the tracks' headers scrolls them up and down too (a
     // knob there keeps it).
@@ -1102,6 +1113,7 @@ void ArrangementView::drawHeader(const TrackRef& track, const ImVec2 min, const 
     ImGui::SetCursorScreenPos(min);
     ImGui::SetNextItemAllowOverlap();
     ImGui::InvisibleButton("##headerSelect", ImVec2(max.x - min.x, std::max(1.0f, max.y - min.y)));
+    ui::recordSpot("track-header:" + studio_.trackName(track).toStdString());
     if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
         // Ctrl: one more or one less; Shift: one more (Ctrl+G groups them).
         if (ImGui::GetIO().KeyCtrl || ImGui::GetIO().KeyShift)

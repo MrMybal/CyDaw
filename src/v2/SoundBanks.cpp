@@ -326,6 +326,12 @@ void SoundBanks::preloadMaps(std::vector<cydaw::base::File> maps)
     });
 }
 
+bool SoundBanks::listsRead()
+{
+    const std::scoped_lock lock(preloadLock_);
+    return listsWaiting_.empty();
+}
+
 std::vector<cydaw::base::Text> SoundBanks::bankPathsOf(const cydaw::base::Value& mapJson) const
 {
     return pathsOfMap(mapJson);
@@ -345,8 +351,13 @@ std::vector<cydaw::base::Text> SoundBanks::pathsOfMap(const cydaw::base::Value& 
 
 SoundBanks::Missing SoundBanks::missingFor(const cydaw::base::Value& mapJson, const bool exact)
 {
+    return missingOf(bankPathsOf(mapJson), exact);
+}
+
+SoundBanks::Missing SoundBanks::missingOf(const std::vector<cydaw::base::Text>& paths, const bool exact)
+{
     Missing missing;
-    for (const auto& stored : bankPathsOf(mapJson)) {
+    for (const auto& stored : paths) {
         const auto id = app::bankOfSamplePath(stored);
         const auto path = app::pathInBank(stored);
         (void) filesOf(id);
@@ -414,15 +425,7 @@ SoundBanks::Missing SoundBanks::missingForFile(const cydaw::base::File& mapFile,
         entry.generation = -1;
     }
     if (exact || entry.generation != diskGeneration_) {
-        cydaw::base::Array<cydaw::base::Value> zones;
-        for (const auto& path : entry.paths) {
-            auto* zone = new cydaw::base::Object();
-            zone->setProperty("file", path);
-            zones.add(cydaw::base::Value(zone));
-        }
-        auto* json = new cydaw::base::Object();
-        json->setProperty("zones", zones);
-        auto missing = missingFor(cydaw::base::Value(json), exact);
+        auto missing = missingOf(entry.paths, exact);
         if (exact)
             return missing;
         // Kept once every bank of it is counted.

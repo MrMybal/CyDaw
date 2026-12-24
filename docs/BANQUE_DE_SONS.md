@@ -1,6 +1,6 @@
 # La banque de sons et la recherche sémantique
 
-Le navigateur de samples (Navigateur › Samples) montre tous les sons de la bibliothèque :
+La bibliothèque (F9, ou le Navigateur à droite du studio), à « Sons », montre tous les sons de la bibliothèque :
 ceux des dossiers ajoutés par l'utilisateur et ceux des banques de CyDAW (téléchargées ou générées,
 Options › Banques de sons). Il les range par catégorie, par instrument et par provenance.
 
@@ -15,8 +15,8 @@ tout téléchargement, révisions épinglées et SHA-256 vérifiés.
 
 ## La bibliothèque
 
-- **Sources** : les dossiers de l'utilisateur (bouton dossier › Ajouter un dossier…) et les banques
-  présentes sur le disque. La case « Inclure les banques de CyDAW » (même menu) les retire ou les
+- **Sources** : les dossiers de l'utilisateur (« Ajouter un dossier… », en bas de l'arbre) et les banques
+  présentes sur le disque. « Montrer aussi les sons des banques » (menu ⋯ de la liste) les retire ou les
   remet.
 - **Analyse** : chaque fichier est lu une fois, en tâche de fond, par un pool de fils. Elle mesure la
   durée, le niveau, la forme d'onde, le tempo et la tonalité. Un fichier qui n'a pas changé (même
@@ -44,7 +44,7 @@ Une catégorie appartient à une famille :
 
 La catégorie d'un son vient de ces sources, de la plus forte à la plus faible :
 
-1. **L'utilisateur** : clic droit › Catégorie. Rien ne la change ensuite.
+1. **L'utilisateur** : « Changer » dans le volet, ou clic droit › Catégorie. Rien ne la change ensuite.
 2. **Le catalogue des instruments d'usine** : le fichier qu'un instrument joue prend la catégorie
    de cet instrument, son nom (« Flûte à bec alto ») et la marque « note ». Pour une batterie, le nom
    du fichier dit la pièce : kick, caisse claire…
@@ -68,89 +68,92 @@ et des banques, sans relire l'audio.
 Sur les banques de l'auteur, il reste 228 sons sans catégorie sur 51 872 avant CLAP : sons
 expérimentaux et « Misc » de VSCO.
 
-## La bibliothèque en grand (F9)
+## La bibliothèque : une seule, sous trois formes
 
-La liste du navigateur, sur le côté, est la liste rapide. La bibliothèque s'ouvre en grand par :
-- Affichage › Bibliothèque (grande fenêtre), ou **F9** ;
-- le bouton ⤢ du navigateur, sur l'onglet affiché ;
-- le **+** de la chaîne de périphériques, qui l'ouvre sur les effets (clic droit sur le + : la
-  liste rapide d'avant).
+Tout ce qui se parcourt est au même endroit, avec les mêmes gestes : sons, instruments, préréglages,
+effets, modèles de sons, projets modèles et banques.
 
-Elle est flottante dans le studio. ⤢ lui donne toute la fenêtre, et ⧉ la sort dans une vraie fenêtre
-Windows, qu'on peut mettre sur un autre écran. Échap la ferme.
+- **La grande fenêtre** : Affichage › Bibliothèque, **F9**, ou ⤢ dans le Navigateur. ⤢ lui donne toute la
+  fenêtre du studio, ⧉ la sort dans une vraie fenêtre Windows. Échap la ferme.
+- **Le Navigateur**, à droite du studio : la même bibliothèque en étroit. Les deux partagent l'endroit
+  montré, la recherche et l'élément choisi. Le bouton de l'endroit ouvre l'arbre, l'entonnoir les filtres.
+- **La petite liste** ouverte par un +, un pad, une couche, la branche d'un conteneur, un slot du lanceur
+  ou « Piste instrument avec… » : seulement ce qui peut aller là, en arbre, avec une recherche.
 
-**Trois onglets :**
-- **Sons** :
-  - le filtre multicolonne ;
-  - un grand tableau : favori, nom, forme d'onde, catégorie, instrument ou banque, source, type,
-    durée, BPM, tonalité, canaux, kHz, et le score en recherche par description. Il se trie en
-    cliquant les en-têtes ; un clic droit sur l'en-tête cache ou montre des colonnes, qu'on peut aussi
-    glisser pour les réordonner ;
-  - un volet d'écoute : grande forme d'onde (un clic écoute depuis là), détails, « Ajouter à la
-    piste », « Sons similaires ».
-  Les flèches passent au son suivant en l'écoutant, Entrée le pose sur la piste.
-- **Au tempo** (case à côté d'« Écoute au clic », dans la bibliothèque et le navigateur, cochée par
-  défaut) : une boucle dont le tempo est sûr (dans son nom, saisi à la main, ou bien détecté sur une
-  boucle qui n'est pas une note tenue d'instrument) s'écoute au tempo du projet. Elle est étirée sans
-  changer de hauteur (une batterie par ses attaques, le reste en gardant son timbre), sur un nombre
-  entier de temps, et rejouée en boucle ; quand le transport tourne, elle entre sur le temps où il en
-  est (après la latence du mix) et s'y recale s'il saute (boucle, tête de lecture déplacée). Changer
-  le tempo la refait. Le volet affiche « 100 → 120 BPM ». Un coup, ou une boucle au tempo incertain,
-  s'écoute tel quel. Une boucle de plus de 32 s aussi.
-- **Instruments** :
-  - les instruments d'usine (échantillonnés ou en modèle de son), les synthés de CyDAW et mes
-    instruments ;
-  - colonnes Catégorie | Genre | État (prêt, à télécharger, à générer) | Source ;
-  - un double-clic crée la piste.
-- **Effets et périphériques** :
-  - les périphériques de CyDAW, les chaînes complètes, les nœuds, mes périphériques, et les plug-ins
-    VST3 trouvés sur l'ordinateur (dossiers VST3 standard ; leur fabricant et leur catégorie viennent
-    de leur moduleinfo.json) ;
-  - colonnes Catégorie | Genre | Rôle (effet audio, effet MIDI, instrument, modulation) | Fabricant ;
-  - double-clic ou Entrée : ajouté à la piste. Ouverte par un +, la fenêtre dit sur quelle piste
-    l'élément ira, puis se ferme une fois qu'il est ajouté, sauf si « Garder ouverte » est cochée.
+### L'arbre, la liste, le volet
 
-**Le filtre multicolonne.** Chaque colonne est un critère : pour les sons, Catégorie (par famille),
-Instrument / banque, Source, Type, Tonalité, Tempo et Durée.
-- Un clic choisit une valeur, un second clic la retire. Ctrl+clic en ajoute d'autres dans la même
-  colonne, Maj+clic prend une plage. Le titre d'une famille, dans la colonne Catégorie, prend toutes
-  ses catégories.
-- Plusieurs valeurs d'une colonne s'additionnent (ou), et les colonnes se combinent (et).
-- Le nombre à côté de chaque valeur dit combien de sons ce choix donnerait, compte tenu des autres
-  colonnes et de la recherche. Une valeur qui n'en donnerait aucun n'est pas listée, sauf si elle est
-  choisie.
-- La croix d'une colonne la remet à « tout », et « Tout montrer » remet tout.
+- **L'arbre** : Favoris, Récents, Tout ; puis chaque sorte avec ses catégories et leurs nombres ; puis, sous
+  « Sur le disque », les banques et mes dossiers. Les sons ont deux niveaux de catégories (famille, puis
+  catégorie). Les « Briques techniques » (les nœuds) ont leur branche dans Effets.
+- **La recherche** porte sur l'endroit montré, sans accents ni casse. Depuis Tout, elle cherche dans toutes
+  les sortes et groupe les réponses (« tout voir » ouvre un groupe) ; pour les sons, ceux dont le nom porte
+  les mots passent d'abord. « Par le sens » (l'ampoule du Navigateur) cherche les sons par description.
+- **Les filtres** sont des boutons au-dessus de la liste, plusieurs valeurs à la fois : origine, instrument,
+  type, tonalité, tempo et durée pour les sons ; origine et appareil ailleurs. Le nombre à côté d'une valeur
+  dit combien elle en donnerait. « Installés seulement » cache ce qui reste à télécharger. Quand rien ne
+  correspond, un bouton efface la recherche et les filtres.
+- **La liste** se trie par ses en-têtes. Un élément absent du disque montre la taille à télécharger.
+- **Le volet** : aperçu, « Écouter », catégorie, origine, auteur, licence, état, fichier, et le bouton qui
+  charge, avec ce qu'il fera écrit dessus (« Remplacer l'instrument de « Basse » »). La catégorie d'un son
+  s'y change.
 
-**La vitesse.** Les sons viennent d'un catalogue partagé (`SampleCatalog`) :
-- Il est refait sur un fil à lui un instant après chaque changement de la bibliothèque, au plus une
-  fois par seconde pendant un scan.
-- Chaque critère d'un son y est un petit nombre, son texte est réduit une fois pour toutes en
-  minuscules sans accents, et l'ordre par nom est prêt.
-- Une requête (recherche, colonnes et leurs comptes, tri) est une seule passe. Mesures sur la
-  machine de l'auteur :
-  - 1 à 5 ms pour 50 000 sons, moins de 25 ms pour 200 000 ;
-  - construction en 0,5 s pour 50 000 sons, hors du fil de l'interface.
-- Le tableau ne dessine que les lignes visibles.
-- La liste rapide utilise le même catalogue. Les listes de périphériques ne sont plus refaites à
-  chaque image.
+### Les gestes
 
-## Le navigateur (liste rapide)
+| Geste | Effet |
+| --- | --- |
+| Clic, flèches | Choisit et fait entendre (« Écouter en cliquant », en bas, l'arrête) |
+| Double-clic, Entrée | Charge là où la ligne du bas le dit |
+| Glisser | Sur une piste, ses périphériques, une branche, un slot du lanceur, un pad, ou dans le vide |
+| Clic droit | Toutes les actions possibles |
+| Étoile | Favori, pour toutes les sortes |
 
-- **L'arbre** (« Tous les sons » en haut) se lit ainsi :
-  - famille › catégorie › instrument, ou banque si aucun instrument ne joue le son ;
-  - puis **Sources** : les banques de CyDAW (chacune) et mes dossiers (chacun).
-  - Chaque branche affiche son nombre de sons. Un clic filtre, un second clic retire le filtre. La
-    barre sous l'arbre règle sa hauteur. Le menu dossier › « Arbre des catégories » le masque.
-- **La recherche par nom** porte sur le nom, la catégorie, le type, les tags, la tonalité,
-  l'instrument et la banque. Elle ignore les accents et la casse, et se combine avec l'arbre et les
-  favoris.
-- **Le tableau** a les colonnes favori, nom, catégorie, BPM et durée. Un nom fait seulement de
-  chiffres (« 01 ») est suivi de son dossier. Le survol montre l'instrument et la banque. Un clic
-  écoute le son, un double-clic le pose sur la piste. On peut aussi le glisser vers l'arrangement.
-- **Clic droit** sur un son : Sons similaires, Favori, Catégorie ›, Montrer dans l'explorateur,
-  Copier le chemin.
-- **L'ampoule**, à droite de la recherche, passe en recherche par description. Sans modèle installé,
-  elle ouvre la fenêtre « Recherche sémantique ».
+Un instrument chargé sur une piste instrument prend la place du sien : les effets et les clips restent
+(« Sur une nouvelle piste » est le deuxième bouton).
+
+### Écouter avant de charger
+
+Rien n'est ajouté au projet : l'écoute a son propre graphe, à côté de la lecture (`LibraryAudition.*`), et
+ne change ni l'historique d'annulation ni le transport.
+
+- **Un son** : tel quel, ou **au tempo du projet** (case en bas, cochée par défaut) pour une boucle dont le
+  tempo est sûr (dans son nom, saisi à la main, ou bien détecté sur une boucle qui n'est pas une note tenue).
+  Elle est étirée sans changer de hauteur, sur un nombre entier de temps, et rejouée en boucle ; quand le
+  transport tourne, elle entre sur le temps où il en est (après la latence du mix) et s'y recale s'il saute.
+  Une boucle au tempo incertain, ou de plus de 32 s, s'écoute telle quelle.
+- **Un instrument, un préréglage, un modèle de son** : une phrase, une note ou un accord.
+- **Un effet, le préréglage d'un effet** : sur un son d'essai (batterie, accords) ou sur le dernier son
+  écouté.
+- **Pas d'écoute** pour les plug-ins VST3, les projets modèles, les banques, les assemblages d'instruments,
+  les conteneurs vides, les modulateurs, les briques techniques et ce qui n'est pas encore téléchargé : le
+  volet dit pourquoi.
+
+### Les préréglages d'une carte
+
+Le bouton de liste d'une carte ouvre les siens : recherche, catégories, favoris. Un clic en essaie un sur la
+piste ; Échap (ou « Revenir à … ») remet les réglages d'avant ; « Enregistrer sous… » garde les siens ;
+« Voir dans la bibliothèque » les montre en grand.
+
+### Les banques
+
+« Banques de sons », dans l'arbre ou par Options › Banques de sons…, liste chaque banque : auteur, licence,
+provenance, taille, état. Le volet la télécharge, la génère ou la supprime (à la corbeille) ; la barre du bas
+montre l'avancement et l'arrête. Rien ne se télécharge sans un clic.
+
+### La vitesse
+
+Deux catalogues, chacun lu et construit hors du fil de l'interface : `SampleCatalog` pour les sons,
+`LibraryCatalog` pour le reste (environ 2 400 éléments, 1 960 fichiers de préréglages compris). Une requête
+est une seule passe sur des textes réduits d'avance ; les listes ne dessinent que les lignes visibles.
+Mesures sur la machine de l'auteur, 51 915 sons et 2 421 autres éléments : une requête de 0,1 à 10 ms, la
+recherche dans toute la bibliothèque 40 ms, et des images de 1 à 3 ms en passant d'un endroit à l'autre
+(une image isolée a atteint 43 ms quand d'autres programmes occupaient le processeur).
+
+### Dans le code
+
+`LibraryTaxonomy.*` (sortes et catégories), `LibraryCatalog.*` (le catalogue, les favoris, les récents),
+`PluginScan.*` (les VST3 et CLAP trouvés), `LibraryAudition.*` (l'écoute), `LibraryActions.*` (où et comment
+charger), `InstrumentSwap.*` (un instrument à la place d'un autre, d'une seule carte ou à voix), `LibraryView.*` (l'arbre, la liste, le volet), `LibraryPicker.cpp` (la petite liste),
+`LibraryWindow.*` (la grande fenêtre et la commande `library_window`), `BrowserView.*` (le Navigateur).
 
 ## La recherche sémantique (optionnelle)
 
@@ -274,16 +277,23 @@ Un agent (MCP) ne passe jamais `acceptLicence: true` de lui-même : il montre la
   - actions `start`, `stop`, `classify`, `autoIndex`, `autoCategories` ;
   - rend l'état (`indexed`/`total`, appareil, erreur) et celui du moteur.
 - `browse_samples {query, semantic, family, category, source}` montre une recherche dans le
-  navigateur : par nom, ou par description quand `semantic` vaut true.
+  Navigateur : par nom, ou par description quand `semantic` vaut true.
 - `show_dialog {name: "semantic"}` ouvre la fenêtre de la recherche sémantique ;
   `show_dialog {name: "library"}` ouvre la bibliothèque.
 - `library_window` :
-  - réglages : `show`, `tab` (samples, instruments, effects), `detached`, `query`, `semantic`,
+  - l'endroit : `show`, `detached`, `maximised`, `place` (all, favourites, recent, sound, instrument,
+    preset, effect, model, project, bank), `branch`, `sub` ; `tab` (samples, instruments, effects,
+    presets) marche toujours ;
+  - ce qu'on cherche : `query`, `semantic`, `installed`, `origins`, `devices`, et pour les sons
     `filters` (`{category: ["kick", "snare"], source: ["bank:vcsl"], type: […], key: […], tempo: […],
     length: […], group: […]}`), `sort` (name, category, group, source, type, length, bpm, key,
     channels, rate, score), `ascending` ;
-  - rend les lignes, le total, les comptes de chaque colonne, les premiers noms, et le temps de la
-    requête et de la construction.
+  - l'élément : `select` (un des `ids`), `listen` (`phrase`, `material`), `favourite`, `load` (true : ce
+    que dit `action` ; un nombre : un autre des `choices`) ;
+  - `pick` (device, instrument, pad, track) ouvre la petite liste d'un + ;
+  - rend les lignes, le total, les comptes de l'arbre (`tree`) et des filtres (`facets`), les premiers
+    éléments (`names`, `ids`, `entries` : origine, licence, état), et les temps (requête, construction,
+    image la plus lente).
 - `library_perf {items}` mesure le catalogue sur autant de sons (construction et requêtes types).
 - `preview_sample {path, start, atTempo}` : avec `atTempo`, une boucle au tempo sûr au tempo du projet
   (`loopBeats`, `fromBpm`, `tempo`) ; `preview_sample {query: true}` dit ce qui joue (`position` dans
@@ -292,6 +302,14 @@ Un agent (MCP) ne passe jamais `acceptLicence: true` de lui-même : il montre la
   Sinon, l'ancien script `tools/samples/classify_samples.py`.
 
 ## Test
+
+`tests/v2_library_check.py` (ctest `cydaw2_library_check`, silencieux et hors ligne), avec ses propres
+banques, dossier et emplacements : l'arbre et ses comptes, une branche, les filtres, « Installés
+seulement », la recherche dans tout ; les favoris et les récents, gardés d'une session à l'autre ; l'écoute
+d'un instrument, d'un effet et de leurs préréglages, le projet laissé intact et rien de téléchargé ; un
+instrument à la place d'un autre, l'effet gardé ; la petite liste d'un +, tapée puis double-cliquée ; un
+effet glissé du Navigateur sur les périphériques, après « Nouveau projet » ; les préréglages d'une carte,
+essayés puis rendus par Échap ; aucune image retenue pendant la lecture.
 
 `tests/v2_tempo_audition_check.py` (ctest `cydaw2_tempo_audition_check`, silencieux) : une boucle de
 batterie de quatre temps nommée « 100bpm » et un coup, dans un dossier à lui ; la boucle écoutée à

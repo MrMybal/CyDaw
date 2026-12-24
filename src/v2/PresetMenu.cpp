@@ -2,11 +2,13 @@
 #include "PresetMenu.h"
 
 #include "Icons.h"
+#include "LibraryTaxonomy.h"
 #include "Theme.h"
 #include "Widgets.h"
 
 #include <imgui.h>
 
+#include <algorithm>
 #include <cstring>
 
 namespace cydaw::v2 {
@@ -25,8 +27,16 @@ void PresetMenu::report(const cydaw::base::Text& text, const bool error)
     state_.statusTime = ImGui::GetTime();
 }
 
-void PresetMenu::open(const char* id, const PresetHolder& holder, const Programs* programs)
+void PresetMenu::open(const char* id, const PresetHolder& holder, const Capture& capture, const Programs* programs)
 {
+    refresh(holder, true);
+    branch_.clear();
+    favouritesOnly_ = false;
+    before_ = capture ? capture() : cydaw::base::Value();
+    beforeName_ = studio_.presetName(holder.key);
+    tried_ = false;
+    saving_ = false;
+    scrollToCurrent_ = true;
     search_[0] = '\0';
     programNames_.clear();
     programCurrent_ = -1;
@@ -53,18 +63,21 @@ bool PresetMenu::load(const presets::Entry& entry, const PresetHolder& holder, c
         return false;
     }
     studio_.setPresetName(holder.key, entry.name);
+    tried_ = before_.isObject();
     report(ui::Ls("Préréglage : ", "Preset: ") + entry.name, false);
     return true;
 }
 
-void PresetMenu::step(const int direction, const PresetHolder& holder, const Apply& apply, const cydaw::base::Text& filter)
+void PresetMenu::step(const int direction, const PresetHolder& holder, const Apply& apply, const bool shown)
 {
-    auto entries = presets::list(holder.kind, holder.target);
-    if (filter.isNotEmpty()) {
-        std::erase_if(entries, [&filter](const auto& entry) { return !entry.name.containsIgnoreCase(filter); });
-        if (entries.empty())
-            return;
-    }
+    refresh(holder, !shown);
+    std::vector<presets::Entry> entries;
+    for (std::size_t at = 0; at < entries_.size(); ++at)
+        if (!shown || (shows(at) && (!favouritesOnly_ || state_.libraryHooks.favourite(favouriteId(entries_[at], holder)))))
+            entries.push_back(entries_[at]);
+    if (shown && entries.empty())
+        return;
+    scrollToCurrent_ = true;
     if (entries.empty()) {
         report(ui::Ls("Aucun préréglage pour l'instant", "No preset yet"), false);
         return;
@@ -89,7 +102,8 @@ void PresetMenu::button(const char* id, const PresetHolder& holder, const Captur
                                             : ui::Ls("Préréglages : en charger, enregistrer celui-ci", "Presets: load one, save this one");
     ImGui::PushID(id);
     if (ui::iconButton(icon::presets, tip.toRawUTF8(), current.isNotEmpty(), theme::palette().accent, size))
-        open("##presets", holder, programs);
+        open("##presets", holder, capture, programs);
+    ui::recordSpot("presets-open:" + holder.target.toStdString());
     popup("##presets", holder, capture, apply, programs);
     ImGui::PopID();
 }
@@ -108,7 +122,8 @@ void PresetMenu::bar(const char* id, const PresetHolder& holder, const Capture& 
     const auto label = (current.isNotEmpty() ? current : cydaw::base::Text(ui::Ls("(aucun préréglage)", "(no preset)"))) + "##current";
     ImGui::PushStyleColor(ImGuiCol_Text, theme::vec(current.isNotEmpty() ? p.text : p.textFaint));
     if (ImGui::Button(label.toRawUTF8(), ImVec2(std::max(dp(80.0f), width - dp(76.0f)), 0.0f)))
-        open("##presets", holder, programs);
+        open("##presets", holder, capture, programs);
+    ui::recordSpot("presets-open:" + holder.target.toStdString());
     ImGui::PopStyleColor();
     ui::tooltip(L("La liste des préréglages", "The presets' list"));
     ImGui::SameLine(0.0f, dp(2.0f));
@@ -116,57 +131,151 @@ void PresetMenu::bar(const char* id, const PresetHolder& holder, const Capture& 
         step(1, holder, apply);
     ui::tooltip(L("Préréglage suivant", "Next preset"));
     ImGui::SameLine(0.0f, dp(2.0f));
-    if (ImGui::Button(icon::save, small))
-        open("##presets", holder, programs);
+    if (ImGui::Button(icon::save, small)) {
+        open("##presets", holder, capture, programs);
+        saving_ = true;
+    }
     ui::tooltip(L("Enregistrer ces réglages comme préréglage", "Save these settings as a preset"));
     popup("##presets", holder, capture, apply, programs);
     ImGui::PopID();
 }
 
+void PresetMenu::refresh(const PresetHolder& holder, const bool force)
+{
+    const auto what = holder.kind + "/" + holder.target;
+    if (!force && what == entriesOf_ && generation_ == presets::generation() && ImGui::GetTime() - readAt_ < 10.0)
+        return;
+    entriesOf_ = what;
+    generation_ = presets::generation();
+    readAt_ = ImGui::GetTime();
+    entries_ = presets::list(holder.kind, holder.target);
+    branches_.clear();
+    // An effect's are all of one kind: no category to choose.
+    const auto sorted = holder.kind == "device" && library::playsNotes(holder.target);
+    for (const auto& entry : entries_)
+        branches_.push_back(sorted ? library::presetBranch(holder.target, entry.name) : cydaw::base::Text());
+}
+
+std::string PresetMenu::favouriteId(const presets::Entry& entry, const PresetHolder& holder) const
+{
+    // The library's own names for them (LibraryCatalog).
+    if (holder.kind == "device")
+        return (entry.factory ? "preset:" : "mypreset:") + holder.target.toStdString() + "/" + entry.name.toStdString();
+    if (holder.kind == "chain")
+        return "mychain:" + holder.target.toStdString() + "/" + entry.name.toStdString();
+    return {};
+}
+
+bool PresetMenu::shows(const std::size_t entry) const
+{
+    if (branch_.isNotEmpty() && branches_[entry] != branch_)
+        return false;
+    const auto filter = cydaw::base::Text::fromUTF8(search_).trim();
+    return filter.isEmpty() || entries_[entry].name.containsIgnoreCase(filter);
+}
+
 void PresetMenu::popup(const char* id, const PresetHolder& holder, const Capture& capture, const Apply& apply,
                        const Programs* programs)
 {
-    ImGui::SetNextWindowSizeConstraints(ImVec2(dp(280.0f), 0.0f), ImVec2(dp(420.0f), dp(520.0f)));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(dp(340.0f), 0.0f), ImVec2(dp(420.0f), dp(620.0f)));
     if (!ImGui::BeginPopup(id))
         return;
     const auto& p = theme::palette();
+    refresh(holder, false);
     const auto current = studio_.presetName(holder.key);
-    ImGui::PushFont(theme::boldFont(), 0.0f);
-    ImGui::TextUnformatted(L("Préréglages", "Presets"));
-    ImGui::PopFont();
-    ImGui::SameLine();
-    ImGui::TextColored(theme::vec(p.textFaint), "%s", holder.target.toRawUTF8());
-    if (holder.kind == "device") {
-        ImGui::SetNextItemWidth(-1.0f);
-        if (ImGui::InputTextWithHint("##presetSearch", L("Rechercher un son (SFX, pad…)", "Search presets (SFX, pad…)"),
-                                     search_, sizeof(search_))) {
-            renaming_.clear();
-            removing_.clear();
-        }
+    const auto& hooks = state_.libraryHooks;
+    const auto stars = hooks.favourite != nullptr && !favouriteId({}, holder).empty();
+
+    // ---- The search, the categories
+    if (ImGui::IsWindowAppearing())
+        ImGui::SetKeyboardFocusHere();
+    const auto count = static_cast<int>(entries_.size());
+    const auto hint = count > 0 ? ui::Ls("Chercher dans les ", "Search the ") + cydaw::base::Text(count) + ui::Ls(" préréglages", " presets")
+                                : ui::Ls("Aucun préréglage pour l'instant", "No preset yet");
+    ImGui::SetNextItemWidth(-dp(56.0f));
+    if (ImGui::InputTextWithHint("##presetSearch", hint.toRawUTF8(), search_, sizeof(search_))) {
+        renaming_.clear();
+        removing_.clear();
     }
-    const auto filter = cydaw::base::Text::fromUTF8(search_).trim();
-    if (ImGui::Button(icon::chevronLeft))
-        step(-1, holder, apply, filter);
-    ImGui::SameLine();
-    if (ImGui::Button(icon::chevronRight))
-        step(1, holder, apply, filter);
-    ImGui::SameLine();
-    ImGui::TextUnformatted(current.isNotEmpty() ? current.toRawUTF8() : L("(aucun)", "(none)"));
+    const auto typing = ImGui::IsItemActive();
+    if (typing)
+        ImGui::SetNavCursorVisible(false);
+    ui::recordSpot("presets:search");
+    const ImVec2 small(dp(24.0f), 0.0f);
+    ImGui::SameLine(0.0f, dp(4.0f));
+    if (ImGui::Button(icon::chevronLeft, small))
+        step(-1, holder, apply, true);
+    ui::tooltip(L("Le précédent (flèche haut)", "The previous one (up arrow)"));
+    ImGui::SameLine(0.0f, dp(4.0f));
+    if (ImGui::Button(icon::chevronRight, small))
+        step(1, holder, apply, true);
+    ui::tooltip(L("Le suivant (flèche bas)", "The next one (down arrow)"));
+    if (typing || !ImGui::GetIO().WantTextInput) {
+        if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, true))
+            step(1, holder, apply, true);
+        if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, true))
+            step(-1, holder, apply, true);
+    }
+    // One word each, on as many lines as it takes.
+    std::vector<std::pair<const library::Branch*, int>> kinds;
+    for (const auto& branch : library::branches(library::Kind::preset))
+        if (const auto number = static_cast<int>(std::count(branches_.begin(), branches_.end(), cydaw::base::Text(branch.key))); number > 0)
+            kinds.emplace_back(&branch, number);
+    if (kinds.size() > 1 || stars) {
+        const auto right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(dp(7.0f), dp(2.0f)));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(dp(4.0f), dp(4.0f)));
+        const auto chip = [&](const char* key, const cydaw::base::Text& label, const bool on) {
+            auto lit = on;
+            ImGui::PushID(key);
+            const auto pressed = ui::toggle(label.toRawUTF8(), &lit, p.accent, ImVec2(0.0f, 0.0f));
+            ImGui::PopID();
+            ui::recordSpot(std::string("presets-kind:") + key);
+            return pressed;
+        };
+        const auto next = [&](const cydaw::base::Text& label) {
+            const auto width = ImGui::CalcTextSize(label.toRawUTF8()).x + dp(14.0f);
+            if (ImGui::GetItemRectMax().x + dp(4.0f) + width < right)
+                ImGui::SameLine();
+        };
+        if (chip("all", ui::Ls("Tous", "All"), branch_.isEmpty() && !favouritesOnly_)) {
+            branch_.clear();
+            favouritesOnly_ = false;
+        }
+        if (stars) {
+            next(icon::starFill);
+            if (chip("favourites", cydaw::base::Text::fromUTF8(icon::starFill), favouritesOnly_))
+                favouritesOnly_ = !favouritesOnly_;
+            ui::tooltip(L("Favoris", "Favourites"));
+        }
+        if (kinds.size() > 1)
+            for (const auto& [branch, number] : kinds) {
+                const auto label = ui::Ls(branch->french, branch->english) + "  " + cydaw::base::Text(number);
+                next(label);
+                if (chip(branch->key, label, branch_ == branch->key))
+                    branch_ = branch_ == branch->key ? cydaw::base::Text() : cydaw::base::Text(branch->key);
+            }
+        ImGui::PopStyleVar(2);
+    }
     ImGui::Separator();
 
     // The plug-in's own programs.
     if (!programNames_.isEmpty() && programs != nullptr && programs->select) {
         ImGui::TextColored(theme::vec(p.textFaint), "%s", programs->heading != nullptr ? programs->heading : L("DU PLUG-IN", "THE PLUG-IN'S"));
+        const auto filter = cydaw::base::Text::fromUTF8(search_).trim();
         ImGui::BeginChild("##programList", ImVec2(0.0f, std::min(dp(200.0f), dp(24.0f) * static_cast<float>(programNames_.size())
                                                                                    + dp(8.0f))));
         for (int index = 0; index < programNames_.size(); ++index) {
-            ImGui::PushID(index);
             const auto name = programNames_[index].trim().isNotEmpty() ? programNames_[index]
                                                                         : ui::Ls("Programme ", "Program ") + cydaw::base::Text(index + 1);
+            if (filter.isNotEmpty() && !name.containsIgnoreCase(filter))
+                continue;
+            ImGui::PushID(index);
             if (ImGui::Selectable(name.toRawUTF8(), index == programCurrent_, ImGuiSelectableFlags_NoAutoClosePopups)) {
                 cydaw::base::Text error;
                 if (programs->select(index, error)) {
                     programCurrent_ = index;
+                    tried_ = true;
                     studio_.setPresetName(holder.key, name);
                     report((programs->heading != nullptr ? ui::Ls("Chargé : ", "Loaded: ") : ui::Ls("Programme : ", "Program: ")) + name,
                            false);
@@ -180,16 +289,17 @@ void PresetMenu::popup(const char* id, const PresetHolder& holder, const Capture
         ImGui::Separator();
     }
 
-    const auto entries = presets::list(holder.kind, holder.target);
-    if (entries.empty())
+    if (entries_.empty())
         ImGui::TextColored(theme::vec(p.textFaint), "%s",
                            L("Aucun préréglage : enregistrez ces réglages ci-dessous.",
                              "No preset: save these settings below."));
-    ImGui::BeginChild("##presetList", ImVec2(0.0f, std::min(dp(300.0f), dp(24.0f) * static_cast<float>(entries.size()) + dp(8.0f))));
+    ImGui::BeginChild("##presetList", ImVec2(0.0f, std::min(dp(330.0f), dp(25.0f) * static_cast<float>(entries_.size()) + dp(30.0f))));
     auto shownFactory = false;
     auto shownOwn = false;
-    for (const auto& entry : entries) {
-        if (filter.isNotEmpty() && !entry.name.containsIgnoreCase(filter))
+    for (std::size_t at = 0; at < entries_.size(); ++at) {
+        const auto entry = entries_[at];
+        const auto star = stars && hooks.favourite(favouriteId(entry, holder));
+        if (!shows(at) || (favouritesOnly_ && !star))
             continue;
         if (entry.factory && !shownFactory) {
             shownFactory = true;
@@ -230,8 +340,27 @@ void PresetMenu::popup(const char* id, const PresetHolder& holder, const Capture
             if (ImGui::SmallButton(L("Non", "No")))
                 removing_.clear();
         } else {
-            if (ImGui::Selectable(entry.name.toRawUTF8(), entry.name == current, ImGuiSelectableFlags_NoAutoClosePopups))
-                (void) load(entry, holder, apply);
+            if (stars) {
+                ImGui::PushStyleColor(ImGuiCol_Text, star ? p.accent : p.textFaint);
+                ImGui::TextUnformatted(star ? icon::starFill : icon::star);
+                ImGui::PopStyleColor();
+                if (ImGui::IsItemClicked())
+                    hooks.setFavourite(favouriteId(entry, holder), !star);
+                ImGui::SameLine(dp(20.0f));
+            }
+            const auto chosen = entry.name == current;
+            if (ImGui::Selectable(entry.name.toRawUTF8(), chosen, ImGuiSelectableFlags_NoAutoClosePopups | ImGuiSelectableFlags_AllowDoubleClick)) {
+                // The second click of a double click: kept, the list closed.
+                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+                    ImGui::CloseCurrentPopup();
+                else
+                    (void) load(entry, holder, apply);
+            }
+            ui::recordSpot("preset:" + entry.name.toStdString());
+            if (chosen && scrollToCurrent_) {
+                ImGui::SetScrollHereY(0.4f);
+                scrollToCurrent_ = false;
+            }
             if (!entry.factory && ImGui::BeginPopupContextItem("##presetItem")) {
                 if (ImGui::MenuItem(L("Renommer", "Rename"))) {
                     renaming_ = entry.file.getFullPathName();
@@ -254,34 +383,78 @@ void PresetMenu::popup(const char* id, const PresetHolder& holder, const Capture
         }
         ImGui::PopID();
     }
-    if (!shownFactory && !shownOwn && filter.isNotEmpty())
-        ImGui::TextColored(theme::vec(p.textFaint), "%s", L("Aucun résultat", "No matches"));
+    if (!shownFactory && !shownOwn && !entries_.empty()) {
+        ImGui::TextColored(theme::vec(p.textFaint), "%s", L("Rien ne correspond.", "Nothing matches."));
+        if (ImGui::Button(L("Tout montrer", "Show all"))) {
+            search_[0] = '\0';
+            branch_.clear();
+            favouritesOnly_ = false;
+        }
+    }
     ImGui::EndChild();
     ImGui::Separator();
 
-    // Saving the current settings.
-    ImGui::TextUnformatted(L("Enregistrer ces réglages sous", "Save these settings as"));
-    ImGui::SetNextItemWidth(-dp(100.0f));
-    const auto entered = ImGui::InputTextWithHint("##presetName", L("Nom du préréglage", "Preset name"), name_, sizeof(name_),
-                                                  ImGuiInputTextFlags_EnterReturnsTrue);
-    ImGui::SameLine();
-    const auto name = cydaw::base::Text::fromUTF8(name_).trim();
-    const auto replaces = presets::find(entries, name) != nullptr && !presets::find(entries, name)->factory;
-    ImGui::BeginDisabled(name.isEmpty());
-    if (ui::primaryButton(replaces ? L("Remplacer", "Replace") : L("Enregistrer", "Save"), ImVec2(dp(92.0f), 0.0f)) || (entered && name.isNotEmpty())) {
-        cydaw::base::Text error;
-        if (presets::save(holder.kind, holder.target, name, capture(), error)) {
-            studio_.setPresetName(holder.key, name);
-            report(ui::Ls("Préréglage enregistré : ", "Preset saved: ") + name, false);
-        } else {
-            report(error, true);
+    // ---- What was there, kept until the list closes
+    if (tried_) {
+        const auto back = ui::Ls("Revenir à ", "Back to ") + (beforeName_.isNotEmpty() ? beforeName_ : ui::Ls("ce qu'il y avait", "what was there"))
+                          + ui::Ls("  (Échap)", "  (Escape)");
+        const auto escaped = ImGui::IsKeyPressed(ImGuiKey_Escape, false) && renaming_.isEmpty();
+        if (ImGui::Button(back.toRawUTF8(), ImVec2(-1.0f, 0.0f)) || escaped) {
+            cydaw::base::Text error;
+            if (apply(before_, error)) {
+                studio_.setPresetName(holder.key, beforeName_);
+                report(ui::Ls("Réglages d'avant remis", "The settings before put back"), false);
+            } else {
+                report(error, true);
+            }
+            tried_ = false;
+            if (escaped)
+                ImGui::CloseCurrentPopup();
         }
+        ui::recordSpot("presets:back");
     }
-    ImGui::EndDisabled();
-    if (ImGui::SmallButton(L("Ouvrir le dossier des préréglages", "Open the presets' folder"))) {
-        const auto folder = presets::userFolder(holder.kind, holder.target);
-        (void) folder.createDirectory();
-        (void) folder.startAsProcess();
+    // Saving the current settings: its field once asked.
+    if (!saving_) {
+        if (ImGui::Button(L("Enregistrer sous…", "Save as…"))) {
+            saving_ = true;
+            ImGui::SetKeyboardFocusHere();
+        }
+        ui::recordSpot("presets:save");
+        if (hooks.showPresets && holder.kind == "device") {
+            ImGui::SameLine();
+            if (ImGui::Button(L("Voir dans la bibliothèque", "See in the library"))) {
+                hooks.showPresets(holder.target);
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(L("Dossier", "Folder"))) {
+            const auto folder = presets::userFolder(holder.kind, holder.target);
+            (void) folder.createDirectory();
+            (void) folder.startAsProcess();
+        }
+        ui::tooltip(L("Ouvrir le dossier des préréglages", "Open the presets' folder"));
+    } else {
+        ImGui::SetNextItemWidth(-dp(100.0f));
+        const auto entered = ImGui::InputTextWithHint("##presetName", L("Nom du préréglage", "Preset name"), name_, sizeof(name_),
+                                                      ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine();
+        const auto name = cydaw::base::Text::fromUTF8(name_).trim();
+        const auto* same = presets::find(entries_, name);
+        const auto replaces = same != nullptr && !same->factory;
+        ImGui::BeginDisabled(name.isEmpty());
+        if (ui::primaryButton(replaces ? L("Remplacer", "Replace") : L("Enregistrer", "Save"), ImVec2(dp(92.0f), 0.0f)) || (entered && name.isNotEmpty())) {
+            cydaw::base::Text error;
+            if (presets::save(holder.kind, holder.target, name, capture(), error)) {
+                studio_.setPresetName(holder.key, name);
+                report(ui::Ls("Préréglage enregistré : ", "Preset saved: ") + name, false);
+                saving_ = false;
+                tried_ = false;
+            } else {
+                report(error, true);
+            }
+        }
+        ImGui::EndDisabled();
     }
     ImGui::EndPopup();
 }

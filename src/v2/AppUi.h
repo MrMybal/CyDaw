@@ -30,7 +30,6 @@ class MixerView;
 class RoutingView;
 class SoundCardView;
 class LocationsView;
-class BanksView;
 class SemanticSearchView;
 class DevicesView;
 class SamplerView;
@@ -453,7 +452,6 @@ private:
     std::unique_ptr<RoutingView> routing_;
     std::unique_ptr<SoundCardView> soundCard_;
     std::unique_ptr<LocationsView> locations_;
-    std::unique_ptr<BanksView> banks_;
     std::unique_ptr<SemanticSearchView> semanticView_;
     std::unique_ptr<DevicesView> devices_;
     std::unique_ptr<SamplerView> sampler_;

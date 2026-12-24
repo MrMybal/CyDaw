@@ -5563,7 +5563,10 @@ struct AudioTrackController::Simulation final : public cydaw::audio::AudioSource
         auto& buffer = *output.buffer;
         const auto start = output.startSample;
         const auto count = output.numSamples;
-        const auto running = playing.load(std::memory_order_acquire);
+        const auto playingNow = playing.load(std::memory_order_acquire);
+        // An audition plays its signal once; its clock runs on over the tail.
+        const auto once = playFor.load(std::memory_order_relaxed);
+        const auto running = playingNow && (once <= 0.0 || seconds.load(std::memory_order_relaxed) < once);
         if (restart.exchange(false, std::memory_order_acq_rel)) {
             phases.fill(0.0);
             lastStep = -1;
@@ -5591,9 +5594,10 @@ struct AudioTrackController::Simulation final : public cydaw::audio::AudioSource
             if (monoOutput.load(std::memory_order_relaxed) && buffer.getNumChannels() > 1)
                 buffer.copyFrom(1, start, buffer, 0, start, count);
         }
-        if (running)
+        if (playingNow)
             seconds.store(at + static_cast<double>(count) / rate, std::memory_order_relaxed);
-        const auto gain = outputGain.load(std::memory_order_relaxed);
+        const auto fading = fade.load(std::memory_order_acquire);
+        const auto gain = fading ? 0.0f : outputGain.load(std::memory_order_relaxed);
         auto peak = 0.0f;
         for (auto channel = 0; channel < buffer.getNumChannels(); ++channel) {
             buffer.applyGainRamp(channel, start, count, lastGain, gain);
@@ -5602,6 +5606,16 @@ struct AudioTrackController::Simulation final : public cydaw::audio::AudioSource
         lastGain = gain;
         auto previous = outputPeak.load(std::memory_order_relaxed);
         while (peak > previous && !outputPeak.compare_exchange_weak(previous, peak, std::memory_order_relaxed)) {
+        }
+        if (once <= 0.0)
+            return;
+        // It ends faded out, once its tail is silent, or at its longest.
+        quiet = peak < 0.0003f ? quiet + static_cast<double>(count) / rate : 0.0;
+        if (fading) {
+            playing.store(false, std::memory_order_relaxed);
+            active.store(false, std::memory_order_release);
+        } else if (at > once && (quiet > 0.4 || at > once + tailFor.load(std::memory_order_relaxed))) {
+            fade.store(true, std::memory_order_release);
         }
     }
 
@@ -5819,6 +5833,11 @@ struct AudioTrackController::Simulation final : public cydaw::audio::AudioSource
     std::atomic<double> seconds {};
     std::atomic<int> blockSize { 512 };
     std::atomic<double> sampleRateHz { 48'000.0 };
+    // An audition: how long it plays, how long it may ring, let go of.
+    std::atomic<double> playFor {};
+    std::atomic<double> tailFor {};
+    std::atomic<bool> fade {};
+    double quiet {};
     // The audio thread's own.
     double rate { 48'000.0 };
     float lastGain { 1.0f };
@@ -5924,7 +5943,103 @@ void AudioTrackController::setSimulationSource(const SimulationSource source, co
 
 cydaw::base::Result AudioTrackController::setSimulationSample(const cydaw::base::File& file)
 {
-    std::unique_ptr<cydaw::audio::AudioFormatReader> reader(formatManager_.createReaderFor(file));
+    return readSimulationSample(formatManager_, file, *simulation_);
+}
+
+cydaw::base::Result AudioTrackController::setAuditionSample(const cydaw::base::File& file)
+{
+    return readSimulationSample(formatManager_, file, *libraryAudition_);
+}
+
+cydaw::base::Result AudioTrackController::startAudition(Audition audition)
+{
+    auto& heard = *libraryAudition_;
+    if (heard.active.load(std::memory_order_acquire))
+        return cydaw::base::Result::fail("an audition still sounds");
+    // Silent now: nothing of the last one stays (its voices, its tail).
+    const auto block = heard.blockSize.load(std::memory_order_acquire);
+    const auto rate = heard.sampleRateHz.load(std::memory_order_acquire);
+    heard.synth.releaseResources();
+    heard.prepareToPlay(block, rate);
+    auto result = cydaw::base::Result::ok();
+    if (audition.instrument) {
+        if (audition.plan == nullptr)
+            return cydaw::base::Result::fail("an instrument needs its voices");
+        heard.synth.setInstrumentGraph(*audition.plan);
+        heard.synth.voiceModulations.store(
+            std::make_shared<const std::vector<cydaw::engine::PolyVoiceModulation>>(std::move(audition.modulations)));
+        result = heard.synth.setEffectGraph(audition.chain);
+    } else {
+        heard.effect.configure(rate, block, 2);
+        result = heard.effect.setGraph(audition.chain);
+        heard.source.store(static_cast<int>(audition.source), std::memory_order_relaxed);
+        heard.sourceGain.store(cydaw::audio::Decibels::decibelsToGain(cydaw::base::limit(-60.0f, 6.0f, audition.sourceDb), -60.0f),
+                               std::memory_order_relaxed);
+    }
+    if (result.failed())
+        return result;
+    heard.instrument.store(audition.instrument, std::memory_order_release);
+    heard.monoOutput.store(audition.monoOutput, std::memory_order_release);
+    const auto beat = 60.0 / std::max(1.0, tempoBpm_);
+    const auto length = std::max(0.25, audition.lengthBeats) * beat;
+    auto scheduled = std::make_shared<std::vector<MidiSynthEngine::ScheduledNote>>();
+    for (const auto& note : audition.notes)
+        scheduled->push_back({ cydaw::base::limit(0, 127, note.noteNumber), note.startBeats * beat,
+                               (note.startBeats + std::max(0.01, note.lengthBeats)) * beat,
+                               cydaw::base::limit(0.01f, 1.0f, note.velocity) });
+    std::ranges::stable_sort(*scheduled, {}, &MidiSynthEngine::ScheduledNote::startSeconds);
+    const auto end = length + std::max(0.0, audition.tailSeconds) + 1.0;
+    heard.synth.setPart(std::move(scheduled), { .endSeconds = end, .loopEndSeconds = end, .looping = false, .beatSeconds = beat });
+    heard.playFor.store(length, std::memory_order_relaxed);
+    heard.tailFor.store(std::max(0.0, audition.tailSeconds), std::memory_order_relaxed);
+    heard.fade.store(false, std::memory_order_relaxed);
+    heard.quiet = 0.0;
+    heard.lastGain = heard.outputGain.load(std::memory_order_relaxed);
+    heard.seconds.store(0.0, std::memory_order_relaxed);
+    heard.restart.store(true, std::memory_order_release);
+    heard.synth.setPosition(0.0);
+    heard.synth.setPlaying(audition.instrument);
+    heard.playing.store(true, std::memory_order_release);
+    heard.active.store(true, std::memory_order_release);
+    return cydaw::base::Result::ok();
+}
+
+void AudioTrackController::stopAudition() noexcept
+{
+    libraryAudition_->fade.store(true, std::memory_order_release);
+}
+
+bool AudioTrackController::isAuditioning() const noexcept
+{
+    return libraryAudition_->active.load(std::memory_order_acquire);
+}
+
+double AudioTrackController::auditionProgress() const noexcept
+{
+    const auto length = libraryAudition_->playFor.load(std::memory_order_relaxed);
+    return length > 0.0 ? std::clamp(libraryAudition_->seconds.load(std::memory_order_relaxed) / length, 0.0, 1.0) : 0.0;
+}
+
+void AudioTrackController::clearAudition()
+{
+    if (isAuditioning())
+        return;
+    libraryAudition_->synth.setPart(std::make_shared<std::vector<MidiSynthEngine::ScheduledNote>>(), {});
+    libraryAudition_->synth.setInstrumentGraph({});
+    (void) libraryAudition_->synth.setEffectGraph({});
+    (void) libraryAudition_->effect.setGraph({});
+    libraryAudition_->samples.store(std::make_shared<const Simulation::Sample>());
+}
+
+float AudioTrackController::takeAuditionPeak() noexcept
+{
+    return libraryAudition_->outputPeak.exchange(0.0f, std::memory_order_relaxed);
+}
+
+cydaw::base::Result AudioTrackController::readSimulationSample(cydaw::audio::AudioFormatManager& formats, const cydaw::base::File& file,
+                                                              Simulation& simulation)
+{
+    std::unique_ptr<cydaw::audio::AudioFormatReader> reader(formats.createReaderFor(file));
     if (reader == nullptr)
         return cydaw::base::Result::fail("unreadable audio file: " + file.getFileName());
     const auto length = static_cast<int>(std::min<std::int64_t>(reader->lengthInSamples,
@@ -5935,7 +6050,7 @@ cydaw::base::Result AudioTrackController::setSimulationSample(const cydaw::base:
     sample->sampleRate = reader->sampleRate > 0.0 ? reader->sampleRate : 44'100.0;
     sample->audio.setSize(static_cast<int>(std::clamp<unsigned int>(reader->numChannels, 1u, 2u)), length);
     reader->read(&sample->audio, 0, length, 0, true, true);
-    simulation_->samples.store(std::move(sample));
+    simulation.samples.store(std::move(sample));
     return cydaw::base::Result::ok();
 }
 
@@ -6425,6 +6540,8 @@ AudioTrackController::AudioTrackController()
     auditionMixer_.addInputSource(&masterOutput_, false);
     auditionMixer_.addInputSource(&samplePreviewTransport_, false);
     auditionMixer_.addInputSource(&loopAudition_, false);
+    libraryAudition_ = std::make_unique<Simulation>(*this);
+    auditionMixer_.addInputSource(libraryAudition_.get(), false);
     virtualBusRouter_.setDirectOutputs(&mixerSource_);
     recorder_.setRouter(&virtualBusRouter_);
     recorder_.setTimeline(&masterOutput_.block());
@@ -6445,6 +6562,7 @@ AudioTrackController::~AudioTrackController()
     virtualBusRouter_.setDirectOutputs(nullptr);
     stopAudioClipPreview();
     stopSamplePreview();
+    auditionMixer_.removeInputSource(libraryAudition_.get());
     auditionMixer_.removeInputSource(&loopAudition_);
     auditionMixer_.removeInputSource(&samplePreviewTransport_);
     auditionMixer_.removeInputSource(&masterOutput_);

@@ -2295,16 +2295,44 @@ TOOLS = [
     },
     {
         "name": "library_window",
-        "description": ("La bibliotheque en grand (F9) : show, tab (samples, instruments, effects), "
-                        "detached (fenetre a part), query, semantic, filters (colonnes du filtre "
-                        "multicolonne : {category: [kick, snare], group: [...], source: [bank:vcsl], "
-                        "type: [one-shot, loop, long], key: [Am], tempo: [0..5], length: [0..4]}), "
-                        "sort (name, category, group, source, type, length, bpm, key, channels, rate, "
-                        "score), ascending. Renvoie les lignes, les comptes de chaque colonne, les "
-                        "premiers noms et les temps (requete, construction)."),
+        "description": ("La bibliotheque (F9, et le panneau de droite) : sons, instruments, prereglages, "
+                        "effets, modeles de sons, projets modeles, banques. place (all, favourites, "
+                        "recent, sound, instrument, preset, effect, model, project, bank) puis branch "
+                        "(bass, space...; pour les sons une famille, et sub une categorie) ; tab (samples, "
+                        "instruments, effects, presets) marche toujours. query cherche a l'endroit montre, "
+                        "partout avec place: all ; installed ; origins, devices ; pour les sons semantic, "
+                        "filters ({category: [kick, snare], group: [...], source: [bank:vcsl], type: "
+                        "[one-shot, loop, long], key: [Am], tempo: [0..5], length: [0..4]}), sort (name, "
+                        "category, group, source, type, length, bpm, key, channels, rate, score), "
+                        "ascending. select (un id rendu dans ids) choisit un element, listen l'ecoute sans "
+                        "toucher au projet (phrase 0 phrase, 1 note, 2 accord ; material 0 selon l'effet, "
+                        "1 batterie, 2 accords, 3 dernier son), favourite le marque, load le charge : true "
+                        "fait ce que dit action, un nombre un autre des choices. Un instrument remplace "
+                        "celui de la piste choisie. Un element absent (missing) se telecharge alors : le "
+                        "demander d'abord. show, detached, maximised pour la fenetre ; pick (device, "
+                        "instrument, pad, track) ouvre la petite liste d'un +. Renvoie rows, total, tree "
+                        "(les comptes de l'arbre), names, ids, entries (origine, licence, etat), les "
+                        "comptes des filtres (facets) et les temps ; limit borne les listes."),
         "inputSchema": {"type": "object",
                         "properties": {"show": {"type": "boolean"},
-                                       "tab": {"type": "string", "enum": ["samples", "instruments", "effects"]},
+                                       "tab": {"type": "string", "enum": ["samples", "instruments", "effects", "presets"]},
+                                       "place": {"type": "string", "enum": ["all", "favourites", "recent", "sound", "instrument",
+                                                                            "preset", "effect", "model", "project", "bank"]},
+                                       "branch": {"type": "string"},
+                                       "sub": {"type": "string"},
+                                       "installed": {"type": "boolean"},
+                                       "origins": {"type": "array", "items": {"type": "string"}},
+                                       "devices": {"type": "array", "items": {"type": "string"}},
+                                       "select": {"type": "string"},
+                                       "listen": {"type": "boolean"},
+                                       "phrase": {"type": "integer"},
+                                       "material": {"type": "integer"},
+                                       "favourite": {"type": "boolean"},
+                                       "load": {"type": ["boolean", "integer"]},
+                                       "pick": {"type": "string", "enum": ["device", "instrument", "pad", "track"]},
+                                       "note": {"type": "integer"},
+                                       "limit": {"type": "integer"},
+                                       "maximised": {"type": "boolean"},
                                        "detached": {"type": "boolean"},
                                        "query": {"type": "string"},
                                        "semantic": {"type": "boolean"},

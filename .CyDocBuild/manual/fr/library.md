@@ -1,19 +1,23 @@
 ---
 id: library
 title: Bibliothèque sonore et banques d’usine
-description: Trouver des sons, installer des banques et gérer les favoris.
+description: Trouver, écouter et charger sons, instruments, préréglages, effets et modèles de sons.
 order: 30
 kind: guide
 previous: welcome
 next: resynthesis
 section: Manuel / Instruments et effets
 parent: devices
-sourceRevision: 56f3698116858b84
+sourceRevision: a744770de9c56c8e
 ---
 
 ## Vue d’ensemble {#overview}
 
-Le Navigateur réunit dossiers personnels et banques installées. Samples, Instruments et Périphériques sont des recherches différentes. Ajouter un dossier indexe ses fichiers sans forcément les copier au projet. Téléchargements, cache et sources ont des durées de vie distinctes.
+Une seule bibliothèque réunit tout ce qui se parcourt : sons, instruments, préréglages, effets, modèles de sons, projets modèles et banques. Elle a trois formes, avec le même contenu et les mêmes gestes. F9 l'ouvre en grand ; le Navigateur, à droite du Studio, est la même bibliothèque en étroit ; les boutons +, les pads et les conteneurs ouvrent une petite liste réduite à ce qui peut aller là. La grande fenêtre et le Navigateur partagent l'endroit, la recherche et l'élément choisi : passer de l'une à l'autre ne fait rien perdre.
+
+L'arbre, à gauche, dit où l'on est : Favoris, Récents, Tout, puis chaque sorte avec ses catégories et leurs nombres, et ce qui est sur le disque (banques et dossiers personnels). La liste est au milieu. Le volet de droite décrit l'élément choisi : aperçu, catégorie, origine, auteur, licence, état, et un bouton qui dit exactement ce que le chargement fera.
+
+Ajouter un dossier indexe ses fichiers sans forcément les copier au projet. Téléchargements, cache et sources ont des durées de vie distinctes.
 
 
 ~~~image
@@ -24,12 +28,17 @@ Le Navigateur réunit dossiers personnels et banques installées. Samples, Instr
 
 
 ## Chercher et classer {#search}
-Ajouter les sources par le menu dossier. Filtrer famille, catégorie, instrument, banque et texte ; trier et marquer les favoris. L'analyse prépare en arrière-plan durée, niveaux, onde, tempo/tonalité si pertinents et cache les fichiers inchangés. Un scan incomplet ne prouve pas une disparition. Une catégorie choisie par l'utilisateur prime les règles de noms/dossiers.
+Le champ de recherche cherche à l'endroit montré. Depuis Tout, il cherche dans toutes les sortes à la fois et groupe les réponses ; « tout voir » ouvre un groupe. Les boutons au-dessus de la liste ajoutent des filtres, plusieurs valeurs à la fois : origine, instrument, type, tonalité, tempo et durée pour les sons, origine ou appareil ailleurs. « Installés seulement » cache ce qui reste à télécharger. Quand rien ne correspond, un bouton efface la recherche et les filtres. L'étoile marque un favori de n'importe quelle sorte.
 
-Écouter puis glisser vers clip audio, sampler, platine ou emplacement Fonderie/Cinéma voulu. Un enregistrement sur piste audio n'est pas un instrument échantillonné accordé. Les notes d'instruments peuvent utiliser leurs métadonnées plutôt que détecter un tempo de morceau.
+Ajouter un dossier de sons se fait en bas de l'arbre. L'analyse prépare en arrière-plan durée, niveaux, onde, tempo/tonalité si pertinents et cache les fichiers inchangés. Un scan incomplet ne prouve pas une disparition. Une catégorie choisie par l'utilisateur prime les règles de noms/dossiers.
+
+## Écouter puis charger {#listen}
+Un clic choisit et fait entendre : un son tel quel, ou au tempo du projet si c'est une boucle ; un instrument, un préréglage ou un modèle de son par une courte phrase, une note ou un accord ; un effet sur un son d'essai ou sur le dernier son écouté. Le projet, son historique d'annulation et le transport ne changent pas. Les plugins externes, les projets modèles et les assemblages d'instruments s'écoutent une fois chargés. Les flèches parcourent la liste. « Écouter en cliquant » se décoche en bas.
+
+Un double-clic, ou Entrée, charge là où la ligne du bas le dit. Sur une piste instrument, un instrument prend la place de celui qui joue, et les effets et les clips restent ; « Sur une nouvelle piste » est le deuxième bouton. Clic droit pour toutes les actions possibles, ou glisser l'élément sur une piste, ses périphériques, un slot du lanceur ou un pad. Un son va aussi vers un clip audio, un sampler, une platine ou un emplacement Fonderie/Cinéma. Un enregistrement sur piste audio n'est pas un instrument échantillonné accordé. Les notes d'instruments peuvent utiliser leurs métadonnées plutôt que détecter un tempo de morceau.
 
 ## Banques et recherche sémantique {#banks}
-Options > Banques de sons affiche disponibilité, téléchargements et sources/licences. Télécharger avant d'utiliser les instruments échantillonnés. Une carte sans média ne sonne pas. Distinguer archives/caches et sources déjà utilisées par un projet.
+« Banques de sons », dans l'arbre ou dans Options, liste les banques avec leur auteur, licence, provenance, taille et état, et en télécharge ou en supprime une. Un élément absent montre dans la liste la taille à récupérer ; sa licence s'affiche à côté du bouton, et rien ne se télécharge sans un clic. Une carte sans média ne sonne pas. Distinguer archives/caches et sources déjà utilisées par un projet.
 
 La recherche sémantique facultative utilise un modèle audio/texte via le compagnon Python pour descriptions et similarité. CLAP désigne ici le modèle audio-langage, pas le format plugin. Sans lui la recherche nom/catégorie reste disponible. Installer modèle/dépendances par les réglages et lire les informations ; qualité liée au modèle et aux sons indexés.
 
