@@ -80,6 +80,43 @@ La commande `graph_edit` donne les mêmes gestes à distance (insérer sur un c�
 déplacer ou courber un câble, enlever en gardant le lien, copier, aligner,
 commenter, éteindre, écouter seule).
 
+### Voir un signal
+
+Une sonde (`EditorProbe`) est une prise gardée en vue. L'éditeur demande au graphe
+où ce signal se trouve dans le moteur (`editorSignalAt`, à travers les modules
+ouverts), puis `GraphProbes` lit ce que le moteur publie déjà : une prise de son
+(anneau d'échantillons de `NativeDspRuntime`), la dernière valeur d'un nœud de
+contrôle, ou les évènements MIDI d'un étage (`engine::MidiTap`). Le fil audio
+n'alloue rien, n'attend rien, et n'écrit que pour les prises regardées ; une sonde
+hors de l'écran, ou fermée, n'en demande pas. Une carte calculée dans chaque voix
+n'a pas un signal unique : la sonde le dit (`in_voices`).
+
+### Fonctions
+
+Une fonction est une classe de module dont la clé commence par `function-`. Chaque
+graphe garde la sienne avec ses autres modules : un projet s'ouvre sans la
+bibliothèque. `Studio::followFunctions()` compare, une fois par image, l'empreinte
+de chaque fonction dans tous les graphes de la session (`functionStamp`, qui ignore
+la place des cartes) et porte aux autres graphes celle qui vient de changer, dans le
+même pas d'annulation. La bibliothèque tient un fichier `.cydawfunction` par
+fonction, écrit seulement quand on le demande. `editorMakeFunctionOwn` donne à une
+utilisation une classe à elle.
+
+### Ce que l'éditeur dessine
+
+`GraphScene` garde les cartes et les câbles jusqu'au changement suivant.
+`PaneCache` garde le dessin des affichages : dans une image, ceux que l'on regarde
+(sous le pointeur, choisis, tenus) sont refaits d'abord, les autres à tour de rôle
+dans un temps borné ; ceux qui attendent sont redessinés tels qu'ils étaient.
+`graph_tidy` range un graphe par couches (cycles ouverts, croisements réduits,
+chaîne principale droite) sans rien savoir de l'interface.
+
+Un câble peut porter un nom (`Connection::link`) : l'éditeur écrit le nom à ses deux
+bouts au lieu du tracé, le moteur n'en sait rien.
+
+`tests/GraphFunctionTests.cpp` vérifie le modèle, `tests/v2_graph_reading_check.py`
+le reste dans l'application.
+
 Un cycle DSP est refusé sauf s'il traverse une primitive déclarée comme cassant
 le cycle (par exemple un délai d'au moins un échantillon). Un cycle de dépendance
 entre deux définitions de Graph est toujours refusé.

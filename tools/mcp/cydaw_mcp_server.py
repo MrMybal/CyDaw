@@ -561,7 +561,15 @@ TOOLS = [
                         "maximum, takeover, replace}, unassign {target}, learn {on, target}, "
                         "targets {filter}, value {target}, apply {target, value 0..1}, feedback, "
                         "monitor {count}, show {tab devices|hardware|assignments, device, control, "
-                        "center}. OSC : /cydaw/<cible> valeur bouge la cible directement."),
+                        "center}. Profils et fichiers : profiles, apply_profile {profile, input, "
+                        "output}, dismiss_profile {input}, save_profile {device, name, description, "
+                        "ports}, remove_profile {profile}, import_profile {file}, export_virtual "
+                        "{device, file}, import_virtual {file, input, output}. surface : ce que "
+                        "montre une surface a faders motorises (protocole Mackie Control). Adresses "
+                        "fines : cc14/<canal>/<0..31>, nrpn/<canal>/<n>, rpn/<canal>/<n>, nrpnstep/, "
+                        "rpnstep/, sysex/<octets en hexadecimal, vv a la place de la valeur>. Cibles "
+                        "par rang : strip/<n>/volume|pan|mute|solo|arm|select, scene/<n>. OSC : "
+                        "/cydaw/<cible> valeur bouge la cible directement."),
         "inputSchema": {"type": "object",
                         "properties": {"action": {"type": "string"}, "device": {"type": "string"},
                                        "control": {"type": "string"}, "target": {"type": "string"},
@@ -577,7 +585,44 @@ TOOLS = [
                                        "replace": {"type": "boolean"}, "filter": {"type": "string"},
                                        "count": {"type": "integer"}, "cydawAddresses": {"type": "boolean"},
                                        "input": {"type": "string"}, "output": {"type": "string"},
+                                       "profile": {"type": "string"}, "file": {"type": "string"},
+                                       "description": {"type": "string"},
+                                       "ports": {"type": "array", "items": {"type": "string"}},
                                        "tab": {"type": "string"}, "center": {"type": "boolean"}}},
+    },
+    {
+        "name": "external_synth",
+        "description": ("Un synthe materiel joue par une piste instrument (la carte External Synth, "
+                        "posee par insert ou par insert_device external-synth : elle prend la place "
+                        "de l'instrument, qui reste dessous). action : status (defaut), insert, "
+                        "remove, set {port (nom ou id d'une sortie MIDI, vide : aucune), channel "
+                        "1..16, programChannel 0 : le meme, bankHigh, bankLow, program 0..127 (-1 : "
+                        "non envoye), clock, transport, return (nom de l'entree de la carte son par "
+                        "ou son son revient, vide : aucune), afterEffects, latencyMs}, synth {synth : "
+                        "un id de synths, ou content : la description elle-meme}, knob {index ou "
+                        "name, value : la valeur du message}, edit_knob {index, name, group, address "
+                        "cc/<n>|cc14/<n>|nrpn/<n>|rpn/<n>|bend|pressure|sysex/<octets, vv>, minimum, "
+                        "maximum, default, step, unit, channel, values}, send (programme et potards "
+                        "envoyes a nouveau), measure (cinq notes jouees, lecture arretee ; le "
+                        "resultat dans status.measure), synths, save_synth {name}, export_synth "
+                        "{file}, import_synth {file}, remove_synth {synth}. Chaque potard donne son "
+                        "binding, pour add_automation et modulate. Un rendu hors ligne d'une telle "
+                        "piste est refuse : bounce_midi ou export_mix, en temps reel."),
+        "inputSchema": {"type": "object",
+                        "properties": {"track": {"description": "nom ou index de la piste instrument"},
+                                       "action": {"type": "string"}, "port": {"type": "string"},
+                                       "channel": {"type": "integer"}, "programChannel": {"type": "integer"},
+                                       "bankHigh": {"type": "integer"}, "bankLow": {"type": "integer"},
+                                       "program": {"type": "integer"}, "clock": {"type": "boolean"},
+                                       "transport": {"type": "boolean"}, "return": {"type": "string"},
+                                       "afterEffects": {"type": "boolean"}, "latencyMs": {"type": "number"},
+                                       "synth": {"type": "string"}, "content": {"type": "object"},
+                                       "index": {"type": "integer"}, "name": {"type": "string"},
+                                       "value": {"type": "number"}, "group": {"type": "string"},
+                                       "address": {"type": "string"}, "minimum": {"type": "number"},
+                                       "maximum": {"type": "number"}, "default": {"type": "number"},
+                                       "step": {"type": "number"}, "unit": {"type": "string"},
+                                       "values": {"type": "array"}, "file": {"type": "string"}}},
     },
     {
         "name": "foundry",
@@ -1105,13 +1150,15 @@ TOOLS = [
     },
     {
         "name": "insert_device",
-        "description": ("Place un periphérique sur une piste par sa cle : un "
-                        "prereglage remplace le graphe (instrument), un module "
-                        "ou un noeud s'insere avant la sortie. track = \"master\" : "
-                        "un effet sur la piste master (avant son fader ; un "
-                        "limiteur y est de base)."),
+        "description": ("Place un periphérique sur une piste par sa cle, sans rien retirer de la "
+                        "piste : un effet ou une chaine entiere (kind preset) va apres ce qui "
+                        "est la, un effet MIDI avant l'instrument, un instrument a la place de "
+                        "celui que la piste joue, ses effets gardes. replace true : la chaine a la "
+                        "place des effets. track = \"master\" : un effet sur la piste master (avant "
+                        "son fader ; un limiteur y est de base)."),
         "inputSchema": {"type": "object",
-                        "properties": {"track": TRACK, "key": {"type": "string"}},
+                        "properties": {"track": TRACK, "key": {"type": "string"},
+                                       "replace": {"type": "boolean", "description": "Default false: nothing is removed."}},
                         "required": ["track", "key"]},
     },
     {
@@ -1399,8 +1446,9 @@ TOOLS = [
         "description": ("Regle un clip MIDI : startBeats (sa place dans "
                         "l'arrangement), scene (le ranger dans cette case du lanceur, "
                         "-1 pour le rendre a l'arrangement), longueur, bouclage (la boucle "
-                        "va de loopStartBeats a loopEndBeats, dans le clip ; plus long que sa "
-                        "boucle, un clip de l'arrangement la rejoue jusqu'a sa fin), name, "
+                        "va de loopStartBeats a loopEndBeats, en temps de son contenu ; plus long que sa "
+                        "boucle, un clip de l'arrangement joue ce qui la precede puis la rejoue jusqu'a sa fin ; "
+                        "ses notes hors de ses bords sont gardees, sans etre entendues), name, "
                         "colour (#rrggbb)."),
         "inputSchema": {"type": "object",
                         "properties": {"track": TRACK,
@@ -1434,17 +1482,17 @@ TOOLS = [
     },
     {
         "name": "clip_lanes",
-        "description": ("L'automation d'un clip audio (jouee avec lui, sa boucle comprise) : track, "
-                        "scene (un clip du lanceur) ou clipId (de l'arrangement) ; lanes {nom: "
-                        "[[secondes du clip, valeur], ...]} les pose couloir par couloir (une liste "
+        "description": ("L'automation d'un clip audio ou MIDI (jouee avec lui, sa boucle comprise) : track, "
+                        "scene (un clip du lanceur), clipId ou clip (nom d'un clip MIDI) ; lanes {nom: "
+                        "[[secondes du clip, ou temps pour un clip MIDI, valeur], ...]} les pose couloir par couloir (une liste "
                         "vide en retire un). Noms : volume (dB sur le fader), pan (-1..1), le binding "
                         "d'un potard de carte. Sans lanes : les lit. event (id d'un son du clip) : les "
                         "couloirs propres a ce son, en ses secondes : volume (dB), pan (-1..1), pitch "
                         "(demi-tons ; sans effet en repitch et raw)."),
         "inputSchema": {"type": "object",
                         "properties": {"track": TRACK, "scene": {"type": "integer"},
-                                       "clipId": {"type": "string"}, "event": {"type": "string"},
-                                       "lanes": {"type": "object"}},
+                                       "clipId": {"type": "string"}, "clip": {"type": "string"},
+                                       "event": {"type": "string"}, "lanes": {"type": "object"}},
                         "required": ["track"]},
     },
     {
@@ -1626,7 +1674,8 @@ TOOLS = [
         "name": "add_midi_clip",
         "description": ("Cree un clip MIDI vide : name, startBeats (sa place dans "
                         "l'arrangement) ou scene (la case du lanceur qui le garde, "
-                        "0 a 255 ; l'arrangement ne le joue pas), lengthBeats, looping, "
+                        "0 a 255 ; l'arrangement ne le joue pas), lengthBeats, looping, loopBeats "
+                        "(une boucle de cette longueur, repetee jusqu'a la fin du clip), "
                         "colour (#rrggbb). Sur une piste audio, la piste devient hybride : "
                         "un instrument compagnon joue ses notes (\"<nom>@midi\" le designe)."),
         "inputSchema": {"type": "object",
@@ -1635,6 +1684,7 @@ TOOLS = [
                                        "scene": {"type": "integer"},
                                        "lengthBeats": {"type": "number"},
                                        "looping": {"type": "boolean"},
+                                       "loopBeats": {"type": "number"},
                                        "colour": {"type": "string"}},
                         "required": ["track"]},
     },
@@ -1751,13 +1801,30 @@ TOOLS = [
                         "move (nodeIds, dx, dy) ; align (nodeIds, how) ; bypass (nodeIds, on) ; "
                         "comment (commentId ou rien pour un nouveau, title, x, y, width, height, colour #rrggbb) ; "
                         "points (points = [[x, y], ...] par ou passe le cable) ; "
-                        "listen (nodeId : cette carte seule ; 0 : tout le graphe)."),
+                        "listen (nodeId : cette carte seule ; 0 : tout le graphe) ; "
+                        "probe (nodeId, port, input, on : garder en vue le signal d'une prise) et probes (ce qu'elles lisent : "
+                        "niveau, valeur, derniers evenements MIDI) ; states (cartes ou rien n'arrive, qui ne menent nulle part) ; "
+                        "find (text : cartes, reglages, commentaires, noms de cables) ; tidy (nodeIds ou rien : ranger selon le signal) ; "
+                        "link (un cable, ou nodeId + port pour tous ceux d'une sortie, name : dit par un nom sans ligne ; vide : retrace) ; "
+                        "port_default (nodeId, port, value : la valeur d'une entree sans cable) ; "
+                        "palette (text, kind, into : les noeuds dans l'ordre propose) ; "
+                        "add_socket (kind, input, channels, title), rename_socket (nodeId, title), move_boundary (nodeId, by) et "
+                        "remove_socket (nodeId) : les entrees et sorties du graphe lui-meme ; "
+                        "functions (celles de la session et de la bibliotheque), function_create (nodeIds, name), "
+                        "function_insert (key ou name, x, y), function_own (nodeId : cette utilisation devient independante), "
+                        "function_save, function_take et function_forget (key : vers la bibliotheque, depuis elle, l'en oter). "
+                        "Changer une fonction change toutes ses utilisations. undo / redo : ceux de l'atelier (track = workshop)."),
         "inputSchema": {"type": "object",
                         "properties": {"track": TRACK,
                                        "action": {"type": "string",
                                                   "enum": ["status", "insert", "splice", "move_cable", "cut", "move_socket",
                                                            "cut_socket", "remove", "copy", "cut_cards", "paste", "duplicate",
-                                                           "move", "align", "bypass", "comment", "points", "listen"]},
+                                                           "move", "align", "bypass", "comment", "points", "listen",
+                                                           "probe", "probes", "states", "find", "tidy", "link",
+                                                           "port_default", "palette", "add_socket", "rename_socket",
+                                                           "move_boundary", "remove_socket", "functions", "function_create",
+                                                           "function_insert", "function_own", "function_save",
+                                                           "function_take", "function_forget", "undo", "redo"]},
                                        "source": {"type": "integer"}, "destination": {"type": "integer"},
                                        "sourcePort": {"type": "integer"}, "destinationPort": {"type": "integer"},
                                        "key": {"type": "string"},
@@ -1771,6 +1838,10 @@ TOOLS = [
                                        "how": {"type": "string", "enum": ["left", "right", "top", "bottom", "column", "row",
                                                                           "spread_across", "spread_down", "level"]},
                                        "title": {"type": "string"}, "colour": {"type": "string"},
+                                       "text": {"type": "string"}, "name": {"type": "string"},
+                                       "value": {"type": "number"}, "by": {"type": "integer"},
+                                       "kind": {"type": "string", "enum": ["audio", "midi", "control", "value", "transport"]},
+                                       "into": {"type": "boolean"}, "channels": {"type": "integer"},
                                        "x": {"type": "number"}, "y": {"type": "number"},
                                        "dx": {"type": "number"}, "dy": {"type": "number"},
                                        "width": {"type": "number"}, "height": {"type": "number"},
@@ -2008,8 +2079,11 @@ TOOLS = [
     },
     {
         "name": "set_audio_clip_bounds",
-        "description": ("Bornes de lecture et boucle d'un clip audio : duration, "
-                        "playStart, playEnd, loopStart, loopEnd, looping."),
+        "description": ("Les bords et la boucle d'un clip audio de l'arrangement, en secondes de son "
+                        "contenu (0 : son bord gauche tel qu'il est) : duration, playStart (deplace le "
+                        "bord gauche, la musique reste en place), loopStart, loopEnd, looping. Plus long "
+                        "que sa boucle, il la rejoue jusqu'a son bord droit ; ce qui la precede est "
+                        "joue une fois. Raccourcir ne perd rien : le contenu reste sous le bord."),
         "inputSchema": {"type": "object",
                         "properties": {"track": TRACK, "clipId": {"type": "string"},
                                        "duration": {"type": "number"},
@@ -2138,17 +2212,21 @@ TOOLS = [
     {
         "name": "arrangement_edit",
         "description": ("Les gestes de l'arrangement sur plusieurs clips, audio et MIDI ensemble : "
-                        "select, copy, cut, paste, duplicate, split, delete, trim (action, defaut "
+                        "select, copy, cut, paste, duplicate, split, delete, trim, repeat (le bord droit "
+                        "tire en repetant le contenu), loop_end (la fin de sa boucle), slide (le contenu "
+                        "glisse sous les bords), stretch (etire jusque la), double (deux fois son "
+                        "contenu), consolidate (un clip sans boucle qui sonne pareil) (action, defaut "
                         "status). clips choisit la selection, [{track, clip : son id, midi}] ; sans "
                         "lui, la selection courante sert. track (rang parmi les pistes montrees, ou "
                         "nom) : la piste choisie, ou coller. at, en secondes : ou coller, couper, ou "
-                        "poser le bord edge (left ou right) de trim ; paste et split prennent sinon "
+                        "poser le bord edge (left ou right) de trim ou stretch, ou la poignee des autres ; paste et split prennent sinon "
                         "la tete de lecture. Repond la selection et le nombre de clips copies ; "
                         "chaque geste s'annule avec undo."),
         "inputSchema": {"type": "object",
                         "properties": {"action": {"type": "string",
                                                   "enum": ["status", "select", "copy", "cut", "paste",
-                                                           "duplicate", "split", "delete", "trim"]},
+                                                           "duplicate", "split", "delete", "trim", "repeat",
+                                                           "loop_end", "slide", "stretch", "double", "consolidate"]},
                                        "clips": {"type": "array",
                                                  "items": {"type": "object",
                                                            "properties": {"track": {"type": ["integer", "string"]},

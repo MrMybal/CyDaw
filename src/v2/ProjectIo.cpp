@@ -1,7 +1,9 @@
 #include <cydaw/base/Utilities.h>
 #include <cydaw/base/LegacyPluginState.h>
 #include <cydaw/base/File.h>
+#include "ExternalSynths.h"
 #include "Studio.h"
+#include "ClipWindow.h"
 
 #include "JsonValue.h"
 #include "ProjectRecovery.h"
@@ -808,6 +810,8 @@ cydaw::base::Value eventsToVar(const std::vector<Engine::AudioEvent>& events, co
     return values;
 }
 
+constexpr const char* clipWindowKey = "window";
+
 cydaw::base::Value audioClipToVar(const Engine::AudioClip& clip, const cydaw::base::File& projectFile)
 {
     auto value = makeObject();
@@ -821,6 +825,9 @@ cydaw::base::Value audioClipToVar(const Engine::AudioClip& clip, const cydaw::ba
     value->setProperty(keys::loopEnd, clip.loopEndSeconds);
     value->setProperty(keys::loop, clip.looping);
     value->setProperty(keys::eventTimeline, clip.usesEventTimeline);
+    // Its loop is heard, and its fades over the sounds it holds. (Neither
+    // was before: a clip without this is opened as it sounded.)
+    value->setProperty(clipWindowKey, true);
     value->setProperty(keys::sourceDuration, clip.sourceDurationSeconds);
     value->setProperty(keys::sourceTempo, clip.sourceTempoBpm);
     value->setProperty(keys::stretchMode, static_cast<int>(clip.stretchMode));
@@ -1215,12 +1222,25 @@ void restoreAudioClip(Engine& engine, const std::size_t trackIndex, const cydaw:
                 replaced.failed())
                 warn(warnings, "Audio events could not be restored: " + replaced.getErrorMessage());
     }
-    const auto playStart = numberOr(clip, keys::playStart, 0.0);
-    const auto playEnd = numberOr(clip, keys::playEnd, durationSeconds);
-    const auto loopStart = numberOr(clip, keys::loopStart, playStart);
-    const auto loopEnd = numberOr(clip, keys::loopEnd, playEnd);
-    (void) engine.setAudioClipTimelineBounds(trackIndex, clipId, durationSeconds, playStart, playEnd, loopStart, loopEnd,
-                                             static_cast<bool>(clip.getProperty(keys::loop)));
+    // Its edges, its loop, its fades over the sounds it holds.
+    if (auto now = engine.audioClip(trackIndex, clipId)) {
+        const auto heard = static_cast<bool>(clip.getProperty(clipWindowKey));
+        now->durationSeconds = std::max(app::clip_window::shortestAudio, durationSeconds);
+        if (now->usesEventTimeline && heard) {
+            now->fadeInSeconds = fadeInSeconds;
+            now->fadeOutSeconds = fadeOutSeconds;
+        }
+        const auto looping = static_cast<bool>(clip.getProperty(keys::loop));
+        const auto loopStart = numberOr(clip, keys::loopStart, 0.0);
+        const auto loopEnd = numberOr(clip, keys::loopEnd, durationSeconds);
+        const auto before = *now;
+        if (!app::clip_window::setLoop(*now, looping, loopStart, loopEnd)
+            || (!heard && app::clip_window::loopOf(*now).turn > 0.0)) {
+            *now = before;
+            (void) app::clip_window::setLoop(*now, false, loopStart, loopEnd);
+        }
+        (void) engine.replaceAudioClip(trackIndex, std::move(*now));
+    }
     restoreGainPoints(
         clip.getProperty(keys::gainAutomation),
         [&](const double seconds, const float valueDb) {
@@ -1633,11 +1653,6 @@ void restoreMidiClip(Engine& engine, const std::uint64_t trackId, const cydaw::b
                                                                                  : -1);
     if (clipId == 0)
         return;
-    const auto playStart = numberOr(clip, keys::playStartBeats, 0.0);
-    const auto playEnd = numberOr(clip, keys::playEndBeats, length);
-    const auto loopStart = numberOr(clip, keys::loopStartBeats, playStart);
-    const auto loopEnd = numberOr(clip, keys::loopEndBeats, playEnd);
-    (void) engine.setMidiClipTimelineBounds(trackId, clipId, length, playStart, playEnd, loopStart, loopEnd, looping);
     if (const auto* notes = clip.getProperty(keys::notes).getArray())
         for (const auto& noteValue : *notes)
             if (const auto* note = noteValue.getDynamicObject())
@@ -1665,6 +1680,18 @@ void restoreMidiClip(Engine& engine, const std::uint64_t trackId, const cydaw::b
         [&](const std::uint64_t pointId, const Engine::AutomationCurve curve, const float amount) {
             (void) engine.setMidiClipAutomationPointCurve(trackId, clipId, pointId, curve, amount);
         });
+    if (auto lanes = readClipLanes(clip); !lanes.empty())
+        (void) engine.setMidiClipLanes(trackId, clipId, std::move(lanes));
+    // Its bounds last: its edges may hide notes, which made it longer. (The
+    // arrangement's play from edge to edge.)
+    const auto launched = clip.hasProperty(keys::launcherScene);
+    const auto playStart = launched ? numberOr(clip, keys::playStartBeats, 0.0) : 0.0;
+    const auto playEnd = launched ? numberOr(clip, keys::playEndBeats, length) : length;
+    const auto loopStart = numberOr(clip, keys::loopStartBeats, playStart);
+    // (0: to the clip's end.)
+    const auto savedEnd = numberOr(clip, keys::loopEndBeats, 0.0);
+    const auto loopEnd = savedEnd > loopStart ? savedEnd : playEnd;
+    (void) engine.setMidiClipTimelineBounds(trackId, clipId, length, playStart, playEnd, loopStart, loopEnd, looping);
 }
 
 // Returns the armed track's id, 0 when none is.
@@ -1701,6 +1728,8 @@ std::uint64_t restoreMidiTrack(Studio& studio, const cydaw::base::Object& saved,
     }
     if (const auto output = saved.getProperty("midiOutput").toString(); output.isNotEmpty())
         engine.setMidiTrackOutput(trackId, output);
+    // The hardware synth it plays (its External Synth card).
+    studio.externalSynths().restore(trackId, saved.getProperty("externalSynth"));
     if (auto points = readGainPoints(saved.getProperty(keys::gainAutomation)); !points.empty())
         engine.replaceMidiAutomationPoints(trackId, std::move(points));
     const auto graph = saved.getProperty(keys::nodeGraph);
@@ -1913,6 +1942,8 @@ cydaw::base::Value midiTrackToVar(Studio& studio, const Engine::MidiTrackInfo& i
         track->setProperty("midiInputs", inputs);
         if (const auto output = engine.midiTrackOutput(info.id); output.isNotEmpty())
             track->setProperty("midiOutput", output);
+        if (const auto synth = studio.externalSynths().toValue(info.id); synth.isObject())
+            track->setProperty("externalSynth", synth);
     }
     // CyDAW 2's own keys; CyDAW 1 ignores them.
     track->setProperty(keys::colour, static_cast<std::int64_t>(
@@ -1948,6 +1979,8 @@ cydaw::base::Value midiTrackToVar(Studio& studio, const Engine::MidiTrackInfo& i
             clip->setProperty(keys::launcherScene, clipInfo.launcherScene);
         clip->setProperty(keys::notes, midiNotesToVar(clipInfo.notes));
         clip->setProperty(keys::gainAutomation, automationPointsToVar(clipInfo.automation));
+        if (!clipInfo.lanes.empty())
+            clip->setProperty(keys::clipLanes, clipLanesToVar(clipInfo.lanes));
         clips.add(cydaw::base::Value(clip.get()));
     }
     track->setProperty(keys::clips, clips);

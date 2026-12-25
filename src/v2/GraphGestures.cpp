@@ -232,31 +232,11 @@ void GraphEditor::alignMenu(app::GraphDocument& graph)
 
 void GraphEditor::arrangeCards(GraphSlot& slot)
 {
-    auto& graph = slot.graph();
-    readScene(slot);
-    // Each comment goes round what it held.
-    std::vector<std::pair<EditorComment, std::vector<std::uint64_t>>> held;
-    for (const auto& comment : scene_.comments())
-        held.push_back({ comment, cardsIn(comment) });
-    {
-        const app::GraphDocument::EditorGroup one(graph);
-        graph_layout::arrange(graph);
-        readScene(slot);
-        for (const auto& [comment, cards] : held) {
-            auto low = ImVec2(1.0e9f, 1.0e9f);
-            auto high = ImVec2(-1.0e9f, -1.0e9f);
-            for (const auto id : cards)
-                if (const auto* card = scene_.card(id)) {
-                    const auto at = worldOf(card->node->position);
-                    low = ImVec2(std::min(low.x, at.x), std::min(low.y, at.y));
-                    high = ImVec2(std::max(high.x, at.x + card->size.x), std::max(high.y, at.y + card->size.y));
-                }
-            if (low.x < high.x)
-                (void) graph.editorSetComment(comment.id, comment.title, worldToFraction(ImVec2(low.x - 20.0f, low.y - 44.0f)),
-                                              worldToFraction(ImVec2(high.x - low.x + 40.0f, high.y - low.y + 64.0f)), true);
-        }
-    }
-    view_->framed = false;
+    // Several cards picked: those, where they are; else all of them.
+    const auto some = selection_.size() > 1;
+    if (graph_layout::arrange(slot.graph(), some ? std::vector<std::uint64_t>(selection_.begin(), selection_.end()) : std::vector<std::uint64_t> {})
+        && !some)
+        view_->framed = false;
 }
 
 // ---- Cards ------------------------------------------------------------------------------------
@@ -482,6 +462,12 @@ void GraphEditor::cableMenu(GraphSlot& slot)
     }
     if (ImGui::MenuItem(L("Redresser le câble", "Straighten the cable"), nullptr, false, !wire->points.empty()))
         (void) graph.editorSetCablePoints(*wire, {}, true);
+    if (ImGui::MenuItem(wire->link.isEmpty() ? L("Le dire par un nom…", "Tell it by a name…") : L("Changer son nom…", "Change its name…"), "N"))
+        nameCable(*wire);
+    if (wire->link.isNotEmpty() && ImGui::MenuItem(L("Le tracer de nouveau", "Draw it again")))
+        setCableName(graph, *wire, {});
+    if (wire->kind < 3 && ImGui::MenuItem(L("Garder son signal en vue", "Keep its signal in view"), "P"))
+        toggleProbe(graph, { wire->source, wire->sourcePort }, false);
     if (!showingModulation_ && wire->kind == 0 && ImGui::MenuItem(L("Écouter ici", "Listen here")))
         if (!studio_.listenAt(slot, wire->source, wire->sourcePort))
             listen(slot, wire->source);
@@ -490,6 +476,33 @@ void GraphEditor::cableMenu(GraphSlot& slot)
         (void) graph.editorDisconnect(wire->source, wire->sourcePort, wire->destination, wire->destinationPort);
         selectedWire_.reset();
         cableMenuWire_.reset();
+    }
+    ImGui::EndPopup();
+}
+
+void GraphEditor::cableNamePopup(GraphSlot& slot)
+{
+    if (!ImGui::BeginPopup("##cableName"))
+        return;
+    ImGui::TextUnformatted(L("Nom du câble", "The cable's name"));
+    if (ImGui::IsWindowAppearing())
+        ImGui::SetKeyboardFocusHere();
+    ImGui::SetNextItemWidth(dp(220.0f));
+    const auto entered = ImGui::InputText("##name", cableName_, sizeof(cableName_), ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+    ImGui::Checkbox(L("Tous ceux de cette sortie", "All those of this output"), &nameAll_);
+    ImGui::TextDisabled("%s", L("Écrit à ses deux bouts, sans ligne entre eux.", "Written at both its ends, with no line between."));
+    if (ui::primaryButton("OK") || entered) {
+        const auto name = cydaw::base::Text::fromUTF8(cableName_).trim();
+        if (namingCable_ && name.isNotEmpty()) {
+            if (nameAll_)
+                (void) slot.graph().editorSetSocketLink(namingCable_->source, namingCable_->sourcePort, false, name);
+            else
+                setCableName(slot.graph(), *namingCable_, name);
+            selectedWire_.reset();
+        }
+        namingCable_.reset();
+        nameAll_ = false;
+        ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();
 }
@@ -685,6 +698,18 @@ void GraphEditor::nodeContextMenu(GraphSlot& slot)
             bypassSelection(graph);
         if (ImGui::MenuItem(L("Réunir en un périphérique", "Make one device of them"), "Ctrl+G"))
             groupSelection(slot);
+        if (!showingModulation_) {
+            const auto function = app::GraphDocument::isFunctionKey(found->typeKey);
+            if (selection_.size() < 2 && function) {
+                if (ImGui::MenuItem(L("Faire de celle-ci la sienne", "Make this one its own")))
+                    (void) graph.editorMakeFunctionOwn(found->id);
+                ui::tooltip(L("Cette carte garde son graphe et ne suit plus les autres.", "This card keeps its graph and no longer follows the others."));
+                if (const auto kept = studio_.function(found->typeKey))
+                    libraryActions(*kept);
+            } else if (ImGui::MenuItem(L("En faire une fonction…", "Make it a function…"), "Ctrl+Shift+G")) {
+                makeFunction(slot);
+            }
+        }
         if (ImGui::MenuItem(L("Renommer", "Rename"), "F2"))
             startRename(*found);
         ImGui::Separator();
@@ -700,6 +725,11 @@ void GraphEditor::nodeContextMenu(GraphSlot& slot)
         }
     }
     ImGui::Separator();
+    if (!found->ports.empty() && ImGui::MenuItem(L("Garder son signal en vue", "Keep its signal in view"), "P"))
+        if (const auto socket = socketInHand())
+            toggleProbe(graph, socket->first, socket->second);
+    if (selection_.size() > 1 && ImGui::MenuItem(L("Ranger ces cartes", "Tidy these cards"), "A"))
+        arrangeCards(slot);
     alignMenu(graph);
     if (ImGui::MenuItem(L("Commenter", "Comment"), "C"))
         commentSelection(graph);
@@ -729,6 +759,8 @@ void GraphEditor::handleKeys(GraphSlot& slot)
     const auto pressed = [](const ImGuiKey key) { return ImGui::IsKeyPressed(key, false); };
     const auto plain = !io.KeyCtrl && !io.KeyShift && !io.KeyAlt;
     const auto shift = io.KeyShift && !io.KeyCtrl && !io.KeyAlt;
+    // Tab is the palette's here, not a step to the next button.
+    ImGui::SetKeyOwner(ImGuiKey_Tab, ImGui::GetID("##graphKeys"));
     if (pressed(ImGuiKey_Tab))
         openSearch(ImGui::IsMousePosValid() ? io.MousePos : ImVec2((canvasMin_.x + canvasMax_.x) * 0.5f, canvasMin_.y + dp(60.0f)),
                    std::nullopt);
@@ -752,8 +784,14 @@ void GraphEditor::handleKeys(GraphSlot& slot)
         }
         if (pressed(ImGuiKey_V))
             paste(graph);
-        if (pressed(ImGuiKey_G))
-            groupSelection(slot);
+        if (pressed(ImGuiKey_G)) {
+            if (io.KeyShift)
+                makeFunction(slot);
+            else
+                groupSelection(slot);
+        }
+        if (pressed(ImGuiKey_F))
+            openFind();
     }
     if (plain) {
         if (pressed(ImGuiKey_F)) {
@@ -769,6 +807,23 @@ void GraphEditor::handleKeys(GraphSlot& slot)
             commentSelection(graph);
         if (pressed(ImGuiKey_Q))
             align(graph, Align::level);
+        if (pressed(ImGuiKey_P))
+            if (const auto socket = socketInHand())
+                toggleProbe(graph, socket->first, socket->second);
+        if (pressed(ImGuiKey_N)) {
+            // The cable pointed at, picked, or those of the output pointed at.
+            if (hoveredWire_ != nullptr)
+                nameCable(*hoveredWire_->cable);
+            else if (hoveredName_ || selectedWire_)
+                nameCable(hoveredName_ ? *hoveredName_ : *selectedWire_);
+            else if (hoveredSocket_ && !hoveredSocket_->second)
+                for (const auto& cable : scene_.cables())
+                    if (cable.source == hoveredSocket_->first.node && cable.sourcePort == hoveredSocket_->first.port) {
+                        nameCable(cable);
+                        nameAll_ = true;
+                        break;
+                    }
+        }
         if (pressed(ImGuiKey_B) && !selection_.empty())
             bypassSelection(graph);
         if (pressed(ImGuiKey_S) && !showingModulation_) {
@@ -817,6 +872,7 @@ void GraphEditor::gestureList()
     section(L("Vue", "View"));
     line(L("Molette", "Wheel"), L("zoomer autour du pointeur", "zoom around the pointer"));
     line(L("Glisser le fond", "Drag the background"), L("déplacer la vue", "move the view"));
+    line("Ctrl+F", L("trouver une carte, un réglage, un commentaire", "find a card, a setting, a comment"));
     line("F", L("voir les cartes choisies, ou toutes ; encore F : le graphe entier", "see the cards picked, or all; F again: the whole graph"));
     section(L("Nœuds", "Nodes"));
     line(L("Tab, double-clic, clic droit", "Tab, double click, right click"), L("chercher un nœud", "search a node"));
@@ -827,13 +883,16 @@ void GraphEditor::gestureList()
     line("B", L("éteindre ou rallumer", "switch off or back on"));
     line("S", L("écouter cette carte seule", "hear this card alone"));
     line("F2, Ctrl+G", L("renommer, réunir en un périphérique", "rename, make one device"));
+    line("Ctrl+Shift+G", L("faire une fonction, la même partout", "make a function, the same everywhere"));
+    line("P", L("garder en vue le signal d'une prise ou d'un câble", "keep a socket's or a cable's signal in view"));
     section(L("Câbles", "Cables"));
     line(L("Glisser dans le vide", "Drag into the void"), L("choisir ce qu'on y branche", "choose what to plug there"));
     line(L("Glisser le câble", "Drag the cable"), L("le courber ; double-clic : ajouter ou ôter un point", "bend it; double click: add or remove a point"));
     line(L("Ctrl+glisser une prise", "Ctrl+drag a socket"), L("déplacer tous ses câbles", "move all its cables"));
     line(L("Alt+clic", "Alt+click"), L("couper le câble, ou ceux d'une prise", "cut the cable, or a socket's"));
+    line("N", L("dire un câble par un nom, sans ligne", "tell a cable by a name, without a line"));
     section(L("Rangement", "Tidying"));
-    line("A", L("ranger selon le signal", "arrange by signal flow"));
+    line("A", L("ranger les cartes choisies, ou toutes, selon le signal", "arrange the cards picked, or all, by signal flow"));
     line("Q", L("redresser les câbles des cartes choisies", "straighten the cables of the cards picked"));
     line(L("Maj+W / S / A / D", "Shift+W / S / A / D"), L("aligner en haut, en bas, à gauche, à droite", "align top, bottom, left, right"));
     line("C", L("mettre un commentaire autour des cartes choisies", "put a comment around the cards picked"));

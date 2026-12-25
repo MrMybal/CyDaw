@@ -293,6 +293,10 @@ struct UiState {
     // The piano roll's velocity (or gain) lane, as tall as dragged (dp; 0:
     // its usual height).
     float velocityLaneHeight {};
+    // A MIDI clip's automation, under it: shown, and as tall as dragged (dp;
+    // 0: as tall as it needs).
+    bool midiClipLanes { true };
+    float midiClipLanesHeight {};
     // What the launcher shows, from its options' column (as Bitwig's): the
     // clips, then over each strip the devices, the sends, the inputs and
     // outputs.

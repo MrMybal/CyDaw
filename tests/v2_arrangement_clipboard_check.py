@@ -9,8 +9,8 @@
   were done in, clips, notes and devices alike.
 * Cut leaves the clips' place empty; the copies outlive their originals.
 * A selection duplicated comes right after itself, its gaps kept.
-* A MIDI clip split: a note across the cut sounds on both sides, its curve with it; its left
-  edge moved in then out: the notes keep their place in the song; undone, all as before.
+* A MIDI clip split: each half shows its part of the notes, the others kept under its edges;
+  its left edge moved in then out: the notes keep their place in the song; undone, as before.
 * One colour for the clips picked, audio and MIDI, undone together.
 * A track removed comes back with its clips, in its place, by one undo.
 
@@ -73,11 +73,15 @@ def near(a: float, b: float, by: float = 0.01) -> bool:
     return abs(a - b) <= by
 
 
+def shown(clip: dict) -> list[tuple]:
+    """Its notes between its edges, cut there: (start, length, note) in its beats."""
+    return [(round(start, 3), round(end - start, 3), note["note"]) for note in clip["notes"]
+            if (end := min(note["start"] + note["length"], clip["lengthBeats"])) > (start := max(0.0, note["start"]))]
+
+
 def heard(track: str) -> list[tuple]:
-    """Each note where it sounds in the song (what starts in its clip)."""
-    return sorted((round(clip["startBeats"] + note["start"], 3),
-                   round(min(note["length"], clip["lengthBeats"] - note["start"]), 3), note["note"])
-                  for clip in midi(track) for note in clip["notes"] if note["start"] < clip["lengthBeats"])
+    """Each note where it sounds in the song (between its clip's edges)."""
+    return sorted((round(clip["startBeats"] + start, 3), length, note) for clip in midi(track) for start, length, note in shown(clip))
 
 
 def undo(command: str = "undo") -> bool:
@@ -194,24 +198,25 @@ def main() -> int:
         halves = [clip for clip in midi(keys) if clip["name"] == "Riff"]
         check(len(halves) == 2 and len(state["selected"]) == 2 and near(halves[0]["lengthBeats"], 2) and near(halves[1]["startBeats"], origin + 2)
               and near(halves[1]["lengthBeats"], 2), "split in two")
-        left, right = (clip["notes"] for clip in halves)
-        check(halves[0]["id"] == riff["id"] and [note["note"] for note in left] == [60, 64] and [note["note"] for note in right] == [64, 67]
-              and near(left[1]["length"], 0.5) and near(right[0]["start"], 0) and near(right[0]["length"], 0.5) and near(right[1]["start"], 1),
+        left, right = (shown(clip) for clip in halves)
+        check(halves[0]["id"] == riff["id"] and left == [(0, 1, 60), (1.5, 0.5, 64)] and right == [(0, 0.5, 64), (1, 1, 67)],
               f"the note across the cut sounds on both sides ({left}, {right})")
-        gains = [right[0].get("gain"), left[1].get("gain")]
-        check(all(gains) and near(float(gains[1][-1][1]), -6.0, 0.2) and near(float(gains[0][0][1]), -6.0, 0.2),
-              f"its curve goes on ({gains})")
+        where = origin + 2.0
+        parts = sorted(part for start, length, note in whole for part in (
+            [(start, round(where - start, 3), note), (where, round(start + length - where, 3), note)]
+            if start < where < start + length else [(start, length, note)]))
+        check(heard(keys) == parts, f"the song is the same, that note in two ({heard(keys)})")
         check(undo() and heard(keys) == whole, "undone: the clip as it was")
 
         # Its left edge in, then out again, past the start.
         edit("trim", edge="left", at=(origin + 2.0) * 0.5)
         clip = [clip for clip in midi(keys) if clip["name"] == "Riff"][0]
-        check(near(clip["startBeats"], origin + 2) and near(clip["lengthBeats"], 2) and [note["note"] for note in clip["notes"]] == [64, 67]
-              and near(clip["notes"][1]["start"], 1), f"its left edge moved in: the notes stay in place ({clip['notes']})")
+        check(near(clip["startBeats"], origin + 2) and near(clip["lengthBeats"], 2) and shown(clip) == [(0, 0.5, 64), (1, 1, 67)]
+              and len(clip["notes"]) == 3, f"its left edge moved in: the notes stay in place, none lost ({clip['notes']})")
         edit("trim", edge="left", at=(origin - 1.0) * 0.5)
         clip = [clip for clip in midi(keys) if clip["name"] == "Riff"][0]
-        check(near(clip["startBeats"], origin - 1) and near(clip["lengthBeats"], 5) and near(clip["notes"][-1]["start"], 4),
-              "then out: room before them")
+        check(near(clip["startBeats"], origin - 1) and near(clip["lengthBeats"], 5)
+              and shown(clip) == [(1, 1, 60), (2.5, 1, 64), (4, 1, 67)], f"then out: all of them again, room before them ({shown(clip)})")
         edit("trim", edge="right", at=(origin + 3.0) * 0.5)
         clip = [clip for clip in midi(keys) if clip["name"] == "Riff"][0]
         check(near(clip["lengthBeats"], 4), "its right edge too")
@@ -234,8 +239,8 @@ def main() -> int:
               and [track["name"] for track in need({"cmd": "status"}, "status")["order"]] == order,
               f"a removed track undone: back in its place with its notes ({order}, {gone})")
         # A clip's own gain, a straight fall over it, cut in the middle: each
-        # half keeps its part of the fall. (Written in the project: nothing
-        # draws one from here.)
+        # half keeps the whole fall, shifted under its edges. (Written in the
+        # project: nothing draws one from here.)
         need({"cmd": "new_project"}, "new")
         need({"cmd": "add_midi_track", "name": "Fall"}, "track")
         need({"cmd": "add_midi_clip", "track": "Fall", "name": "Fall", "startBeats": 0, "lengthBeats": 8}, "clip")
@@ -268,7 +273,7 @@ def main() -> int:
         edit("split", at=2.0)
         need({"cmd": "save_project", "path": str(song)}, "save")
         curves = [[(round(point["time"], 3), round(point["valueDb"], 2)) for point in clip["gainAutomation"]] for clip in fall_clips(song)]
-        check(curves == [[(0.0, 0.0), (2.0, -20.0)], [(0.0, -20.0), (2.0, -40.0)]], f"a clip's gain curve cut in two ({curves})")
+        check(curves == [[(0.0, 0.0), (4.0, -40.0)], [(-2.0, 0.0), (2.0, -40.0)]], f"a clip's gain curve cut in two ({curves})")
         errors = need({"cmd": "status"}, "status").get("imguiErrorCount", 0)
         check(errors == 0, "no interface error")
     finally:

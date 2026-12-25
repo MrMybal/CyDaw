@@ -25,7 +25,7 @@ bool soundsOnlyFromItsInput(const engine::NativeDspNodeKind kind) noexcept
         case Kind::reverbPro: case Kind::cabSim: case Kind::micSim: case Kind::pression: case Kind::multibandPro: case Kind::velours:
         case Kind::tranche: case Kind::finition: case Kind::halo: case Kind::deEsser: case Kind::utilitaire: case Kind::stereoscope:
         case Kind::fxChain: case Kind::fxLayer: case Kind::fxSelector: case Kind::midSideSplit: case Kind::stereoSplit:
-        case Kind::multiband2: case Kind::multiband3: case Kind::containerEnd: case Kind::containerTap:
+        case Kind::multiband2: case Kind::multiband3: case Kind::containerEnd: case Kind::containerTap: case Kind::externalSynth:
         case Kind::fournaise: case Kind::ampSim: case Kind::limiterPro: case Kind::decaleur: case Kind::corps: case Kind::resonateurs:
         case Kind::harmonie: case Kind::justesse: case Kind::vocoder:
             return true;

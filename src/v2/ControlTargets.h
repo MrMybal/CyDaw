@@ -13,6 +13,9 @@
 //
 //   transport/play, transport/stop, transport/record, transport/loop, transport/tempo
 //   track/selected/<what>, track/<track key>/<what>      what: volume, pan, mute, solo, arm
+//   strip/<n>/<what>                                      the n-th track of the project, from 1 (the same as a
+//                                                          track's, and select): for every project, whatever is there
+//   scene/<n>                                              a launcher's scene, from 1
 //   master/volume, master/pan
 //   param/<track key or master>/<binding>                 a card's knob, as its lane names it
 //   dj/<A..D>/<what>                                       play, cue, sync, gain, high, mid, low, filter,
@@ -71,6 +74,8 @@ public:
 
 private:
     [[nodiscard]] std::optional<TrackRef> trackOf(const std::string& part) const;
+    // The track of a "track/…", "strip/…" or "master/…" target.
+    [[nodiscard]] std::optional<TrackRef> mixedTrack(const std::vector<std::string>& parts) const;
     Studio& studio_;
     UiState& state_;
 };

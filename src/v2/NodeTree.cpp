@@ -116,6 +116,8 @@ std::vector<cydaw::base::Text> pathOf(const Type& type)
     const auto& category = type.categoryKey;
     const auto audio = Ls("Audio", "Audio");
     const auto control = Ls("Contrôle", "Control");
+    if (app::GraphDocument::isFunctionKey(key))
+        return { Ls("Fonctions", "Functions") };
     if (category == "nodes.category.instruments")
         return { audio, Ls("Instruments (voix)", "Instruments (voices)") };
     if (category == "nodes.category.generators")

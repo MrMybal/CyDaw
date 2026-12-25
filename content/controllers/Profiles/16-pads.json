@@ -1,0 +1,173 @@
+{
+  "format": "CyDAW controller",
+  "version": 1,
+  "name": "16 pads (scenes)",
+  "description": "Notes 36 to 51 on channel 10, as most pads send: each starts a scene of the launcher. Remove the assignments to play them as notes again.",
+  "ports": [],
+  "device": {
+    "controls": [
+      {
+        "id": "pad-1",
+        "name": "Pad 1",
+        "kind": "pad",
+        "address": "note/10/36"
+      },
+      {
+        "id": "pad-2",
+        "name": "Pad 2",
+        "kind": "pad",
+        "address": "note/10/37"
+      },
+      {
+        "id": "pad-3",
+        "name": "Pad 3",
+        "kind": "pad",
+        "address": "note/10/38"
+      },
+      {
+        "id": "pad-4",
+        "name": "Pad 4",
+        "kind": "pad",
+        "address": "note/10/39"
+      },
+      {
+        "id": "pad-5",
+        "name": "Pad 5",
+        "kind": "pad",
+        "address": "note/10/40"
+      },
+      {
+        "id": "pad-6",
+        "name": "Pad 6",
+        "kind": "pad",
+        "address": "note/10/41"
+      },
+      {
+        "id": "pad-7",
+        "name": "Pad 7",
+        "kind": "pad",
+        "address": "note/10/42"
+      },
+      {
+        "id": "pad-8",
+        "name": "Pad 8",
+        "kind": "pad",
+        "address": "note/10/43"
+      },
+      {
+        "id": "pad-9",
+        "name": "Pad 9",
+        "kind": "pad",
+        "address": "note/10/44"
+      },
+      {
+        "id": "pad-10",
+        "name": "Pad 10",
+        "kind": "pad",
+        "address": "note/10/45"
+      },
+      {
+        "id": "pad-11",
+        "name": "Pad 11",
+        "kind": "pad",
+        "address": "note/10/46"
+      },
+      {
+        "id": "pad-12",
+        "name": "Pad 12",
+        "kind": "pad",
+        "address": "note/10/47"
+      },
+      {
+        "id": "pad-13",
+        "name": "Pad 13",
+        "kind": "pad",
+        "address": "note/10/48"
+      },
+      {
+        "id": "pad-14",
+        "name": "Pad 14",
+        "kind": "pad",
+        "address": "note/10/49"
+      },
+      {
+        "id": "pad-15",
+        "name": "Pad 15",
+        "kind": "pad",
+        "address": "note/10/50"
+      },
+      {
+        "id": "pad-16",
+        "name": "Pad 16",
+        "kind": "pad",
+        "address": "note/10/51"
+      }
+    ]
+  },
+  "assignments": [
+    {
+      "control": "pad-1",
+      "target": "scene/1"
+    },
+    {
+      "control": "pad-2",
+      "target": "scene/2"
+    },
+    {
+      "control": "pad-3",
+      "target": "scene/3"
+    },
+    {
+      "control": "pad-4",
+      "target": "scene/4"
+    },
+    {
+      "control": "pad-5",
+      "target": "scene/5"
+    },
+    {
+      "control": "pad-6",
+      "target": "scene/6"
+    },
+    {
+      "control": "pad-7",
+      "target": "scene/7"
+    },
+    {
+      "control": "pad-8",
+      "target": "scene/8"
+    },
+    {
+      "control": "pad-9",
+      "target": "scene/9"
+    },
+    {
+      "control": "pad-10",
+      "target": "scene/10"
+    },
+    {
+      "control": "pad-11",
+      "target": "scene/11"
+    },
+    {
+      "control": "pad-12",
+      "target": "scene/12"
+    },
+    {
+      "control": "pad-13",
+      "target": "scene/13"
+    },
+    {
+      "control": "pad-14",
+      "target": "scene/14"
+    },
+    {
+      "control": "pad-15",
+      "target": "scene/15"
+    },
+    {
+      "control": "pad-16",
+      "target": "scene/16"
+    }
+  ]
+}

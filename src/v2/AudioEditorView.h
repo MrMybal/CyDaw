@@ -117,6 +117,17 @@ private:
     [[nodiscard]] float xOf(double seconds) const;
     [[nodiscard]] double secondsAt(float x) const;
     [[nodiscard]] double viewLength(const AudioClip& clip, const std::vector<AudioEvent>& events) const;
+    // How far out the wheel zooms: all the content, what its edges hide too.
+    [[nodiscard]] double closestZoomOut(const AudioClip& clip, const std::vector<AudioEvent>& events) const;
+    // The clip's play range and loop: from edge to edge in the arrangement.
+    [[nodiscard]] AudioClipBounds boundsOf(const AudioClip& clip) const;
+    // Its content, all of it: for a clip of one sound, what its file has on
+    // each side of the edges too.
+    [[nodiscard]] static std::vector<AudioEvent> hiddenContent(const AudioClip& clip, const std::vector<AudioEvent>& events);
+    // An arrangement clip's edges and loop, moved over its content.
+    bool setWindow(const TrackRef& track, const AudioClip& clip, const AudioClipBounds& next);
+    // The content moved in the clip: the view, the cursor, the selection too.
+    void followContent(double by);
     // How far before the content's start the view goes (room to move the
     // start there).
     [[nodiscard]] double minScroll(const AudioClip& clip, const std::vector<AudioEvent>& events) const;

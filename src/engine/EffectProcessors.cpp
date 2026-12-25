@@ -2,6 +2,7 @@
 #include <cydaw/engine/ContainerProcessors.h>
 #include <cydaw/engine/DspHistory.h>
 #include <cydaw/engine/EffectProcessors.h>
+#include <cydaw/engine/ExternalSynth.h>
 #include <cydsp/math/DspMath.h>
 
 #include <cydaw/engine/AudioBuffer.h>
@@ -29,6 +30,9 @@ bool jumps(const EffectParameter& parameter) noexcept
         return true;
     if (!parameter.unit.empty())
         return false;
+    // A hardware synth's knobs leave as they are: some are a list's values.
+    if (key.starts_with("synth-knob-"))
+        return true;
     for (const auto whole : { "pedal", "mic-a", "mic-b", "auto", "delta", "target", "steep", "punish", "thump", "true-peak",
                               "dc-filter", "unity", "align", "noise-follow", "channels", "channel", "routing", "pattern",
                               "preamp", "dither", "shaping", "link", "audition", "freeze", "auto-release", "auto-gain",
@@ -1366,6 +1370,7 @@ std::unique_ptr<AudioProcessor> makeEffectProcessor(const NativeDspNode& node)
     case NativeDspNodeKind::monoToStereo: processor = std::make_unique<MonoToStereo>(*effect); break;
     case NativeDspNodeKind::stereoToMono: processor = std::make_unique<StereoToMono>(*effect); break;
     case NativeDspNodeKind::spectrometer: processor = std::make_unique<Spectrometer>(*effect); break;
+    case NativeDspNodeKind::externalSynth: processor = makeExternalSynthCard(*effect); break;
     case NativeDspNodeKind::fxChain:
     case NativeDspNodeKind::fxLayer:
     case NativeDspNodeKind::fxSelector:

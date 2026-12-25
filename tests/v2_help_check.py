@@ -10,7 +10,7 @@ def main():
  manual_row, shortcuts_row=(67,126) if a.assistant_enabled else (43,104)
  with tempfile.TemporaryDirectory(prefix='cydaw-help-') as tmp:
   scratch=Path(tmp);locations=scratch/'locations.json'
-  locations.write_text(json.dumps(dict(format='CyDAW Locations',version=1,folders={k:str(scratch/k) for k in ('cache','devices','pluginExports','presets','mixes','foundry','banks','downloads','companion','aiModels','soundModels','processings')})),encoding='utf-8')
+  locations.write_text(json.dumps(dict(format='CyDAW Locations',version=1,folders={k:str(scratch/k) for k in ('cache','devices','pluginExports','presets','mixes','foundry','banks','downloads','companion','aiModels','soundModels','processings','controllers')})),encoding='utf-8')
   env=dict(os.environ,APPDATA=str(scratch/'Roaming'),LOCALAPPDATA=str(scratch/'Local'),CYDAW_NO_RECOVERY='1',CYDAW_SINGLE_VIEWPORT='1',CYDAW_LOCATIONS_FILE=str(locations),CYDAW_DJ_COLLECTION_FILE=str(scratch/'dj.json'),CYDAW_DJ_PROCESSING_FILE=str(scratch/'processing.json'),CYDAW_VIRTUAL_IO_FILE=str(scratch/'io.json'))
   startup=subprocess.STARTUPINFO();startup.dwFlags|=subprocess.STARTF_USESHOWWINDOW;startup.wShowWindow=0
   with (a.output/'app.log').open('w',encoding='utf-8') as log:

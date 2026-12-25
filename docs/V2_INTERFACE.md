@@ -965,7 +965,11 @@ transparent, la gate se ferme…).
 - **Transport** : Espace lecture/pause, R enregistrer (piste armée ou sélectionnée), L boucle,
   Origine retour au début, Ctrl+Z / Ctrl+Y dans le panneau actif.
 - **Arrangement** : clic sélectionne, glisser déplace (aimanté à la grille, Alt pour libérer), bords
-  pour rogner, glisser vers une autre piste du même type pour changer de piste, S scinde à la tête de
+  pour rogner (rien n'est perdu : le clip est une fenêtre sur son contenu), bas du bord droit pour le
+  répéter, fin du premier tour pour la longueur de sa boucle, Alt+glisser un bord pour étirer,
+  Ctrl+glisser pour décaler le contenu sous les bords, Ctrl+Maj+J pour consolider (`src/app/ClipWindow.*`,
+  `cydaw/engine/ClipLoop.h` ; contenu à 0 = bord gauche, il peut être négatif ou dépasser la fin),
+  glisser vers une autre piste du même type pour changer de piste, S scinde à la tête de
   lecture, Ctrl+D duplique, Suppr supprime, rectangle de sélection dans le vide, double-clic sur une
   piste instrument vide crée un clip, double-clic sur un clip l'ouvre dans l'éditeur. Molette défile
   les pistes (sur les clips comme sur les en-têtes ; une barre verticale à droite), Maj+molette en
@@ -1037,7 +1041,10 @@ transparent, la gate se ferme…).
   une ligne de temps, la **bande à saisir** au-dessus des mesures (à gauche/droite : se déplacer ; vers
   le bas : zoomer ; vers le haut : dézoomer ; double-clic : tout le clip) et, à droite des notes, la
   bande des hauteurs (haut/bas : défiler ; gauche : rangées plus hautes ; double-clic : taille normale).
-  Modes Hauteur / Volume : voir « Expressions par note ».
+  Modes Hauteur / Volume : voir « Expressions par note ». **Automation** : les couloirs du clip sous les
+  vélocités (`MidiClip::lanes`, en temps ; `src/v2/ClipLanes.*`), joués avec sa boucle, dans
+  l'arrangement et le lanceur. Port de contrôle : `clip_lanes {track, clipId | clip | scene, lanes}`.
+  Les notes hors des bords d'un clip de l'arrangement sont grisées et ne jouent pas.
 - **Clip audio** : la source entière d'abord, puis la même bande à saisir au-dessus de ses secondes
   (Ctrl+molette zoome au pointeur, molette déplace).
 - **Potards, faders, champs** : glisser verticalement à trois vitesses — normale, **Ctrl lente**

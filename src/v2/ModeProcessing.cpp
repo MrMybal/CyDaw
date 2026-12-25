@@ -103,6 +103,18 @@ ModeProcessing::ModeProcessing(ImGuiHost *host) : host_(host)
             studio_.engine().trackNodePeaks(t.audioIndex, n, l, r);
     };
     source.tempo = [this] { return studio_.engine().tempoNow(); };
+    source.wantNotes = [this](bool, const TrackRef &t, std::uint32_t stages) {
+        if (t.midi)
+            studio_.engine().setMidiTapStages(t.midiId, stages);
+    };
+    source.readNotes = [this](bool, const TrackRef &t, std::uint64_t from, std::vector<engine::MidiTap::Event> &into, std::uint32_t &now) {
+        return t.midi ? studio_.engine().readMidiTap(t.midiId, from, into, now) : from;
+    };
+    source.controls = [this](bool, const TrackRef &t) {
+        return t.master ? studio_.engine().masterControlValues()
+               : t.midi ? studio_.engine().midiTrackControlValues(t.midiId)
+                        : studio_.engine().trackControlValues(t.audioIndex);
+    };
     source.stillThere = [this](const TrackRef &t) { return t.master || studio_.isValid(t); };
     signals_ = std::make_unique<DeviceSignals>(std::move(source));
     devices_ = std::make_unique<DevicesView>(studio_, state_, *signals_);

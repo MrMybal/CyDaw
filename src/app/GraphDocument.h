@@ -273,6 +273,7 @@ public:
     cydaw::base::Text typeTitle;
     cydaw::base::Text alias;
     cydaw::base::Text category;
+    cydaw::base::Text categoryKey; // the catalogue's
     cydaw::base::Text description;
     base::Colour colour;
     base::Point<float> position; // canvas fractions, as stored
@@ -302,6 +303,9 @@ public:
     // Where the cable is led through, from its source to its destination
     // (canvas fractions, as the cards' positions).
     std::vector<base::Point<float>> points;
+    // Drawn as this name at each of its ends rather than as a line; empty, a
+    // line.
+    cydaw::base::Text link;
 
     [[nodiscard]] bool sameEnds(const EditorConnection &other) const noexcept {
       return source == other.source && destination == other.destination &&
@@ -392,6 +396,10 @@ public:
   [[nodiscard]] bool editorCanUndo() const noexcept;
   [[nodiscard]] std::uint64_t editorHistorySteps() const noexcept {
     return historySteps_;
+  }
+  // A setting is being turned: its undo step is not taken yet.
+  [[nodiscard]] bool editorTurning() const noexcept {
+    return parameterHistoryPending_;
   }
   [[nodiscard]] bool editorCanRedo() const noexcept;
   [[nodiscard]] bool editorLocked() const noexcept { return editingLocked_; }
@@ -678,6 +686,102 @@ public:
   bool editorSetCablePoints(const EditorConnection &cable,
                             const std::vector<base::Point<float>> &points,
                             bool commit);
+
+  // What a graph says of itself to be read (GraphDocumentFunctions.cpp).
+  // A cable drawn as a name at each of its ends; empty, a line again.
+  bool editorSetCableLink(const EditorConnection &cable,
+                          const cydaw::base::Text &name);
+  // The same for every cable of a socket; how many it has.
+  int editorSetSocketLink(std::uint64_t node, std::uint64_t port, bool input,
+                          const cydaw::base::Text &name);
+  // A socket whose signal is kept in view beside it, `offset` from it
+  // (canvas fractions).
+  struct EditorProbe {
+    std::uint64_t node{};
+    std::uint64_t port{};
+    bool input{};
+    base::Point<float> offset;
+
+    [[nodiscard]] bool sameSocket(const EditorProbe &other) const noexcept {
+      return node == other.node && port == other.port;
+    }
+  };
+  static constexpr std::size_t mostProbes = 24;
+  [[nodiscard]] std::vector<EditorProbe> editorProbes() const;
+  bool editorSetProbe(const EditorProbe &probe, bool shown);
+  // What an input takes while nothing is plugged into it.
+  bool editorSetPortDefault(std::uint64_t node, std::uint64_t port,
+                            double value);
+  // One of the graph's own inputs or outputs, that many places down among
+  // those of its side.
+  bool editorMoveBoundary(std::uint64_t node, int by);
+
+  // Functions: a graph kept under one name, every use of it in a graph being
+  // the same cards; `document` is what a library keeps of one.
+  [[nodiscard]] static bool isFunctionKey(const cydaw::base::Text &key);
+  struct EditorFunction {
+    cydaw::base::Text key;
+    cydaw::base::Text name;
+    cydaw::base::Text description;
+    int uses{}; // in what this graph plays, inside its devices too
+  };
+  [[nodiscard]] std::vector<EditorFunction> editorFunctions() const;
+  [[nodiscard]] bool editorHasClass(const cydaw::base::Text &key) const;
+  // Cards made a function, its card in their place: an input for each signal
+  // that comes in, an output for each that goes out. Its id, 0 when it cannot
+  // be done (`error`).
+  std::uint64_t editorCreateFunction(const std::vector<std::uint64_t> &ids,
+                                     const cydaw::base::Text &name,
+                                     cydaw::base::Text &error);
+  // A device already made becomes one.
+  bool editorMakeFunction(std::uint64_t node, const cydaw::base::Text &name,
+                          cydaw::base::Text &error);
+  // This use no longer follows the others: a device of its own (its key).
+  cydaw::base::Text editorMakeFunctionOwn(std::uint64_t node);
+  [[nodiscard]] cydaw::base::Value
+  editorFunctionDocument(const cydaw::base::Text &key) const;
+  // What tells two versions of a function apart, wherever its cards are.
+  [[nodiscard]] static cydaw::base::Text
+  functionStamp(const cydaw::base::Value &document);
+  [[nodiscard]] cydaw::base::Text
+  editorFunctionStamp(const cydaw::base::Text &key) const;
+  [[nodiscard]] static bool
+  functionReadable(const cydaw::base::Value &document);
+  // Whether a function is that one, or uses it: it cannot go inside it.
+  [[nodiscard]] static bool functionHolds(const cydaw::base::Value &document,
+                                          const cydaw::base::Text &key);
+  std::uint64_t editorInsertFunction(const cydaw::base::Value &document,
+                                     base::Point<float> position,
+                                     cydaw::base::Text &error);
+  // Every use of it here made what `document` says; false when this graph
+  // does not have it, or has it so already.
+  bool editorTakeFunction(const cydaw::base::Value &document);
+
+  // Where in the engine the signal at a socket is made: the native nodes, by
+  // their keys (NativeDspNode::key), `path` being the devices opened down to
+  // the graph the card is in (none: this graph's own cards).
+  struct EditorSignal {
+    struct Source {
+      std::uint64_t key{};
+      cydaw::base::Text type; // the card that makes it
+      cydaw::base::Text port; // the output it comes from
+      bool entry{};           // what the graph is given
+    };
+    int kind{-1};
+    bool fed{};              // an input: something is plugged into it
+    std::vector<Source> sources;
+    std::uint64_t into{};    // the card itself, for the sum it receives
+    std::vector<std::uint64_t> midiEffects; // that the notes went through
+  };
+  static constexpr std::size_t mostSignalSources = 8;
+  [[nodiscard]] EditorSignal
+  editorSignalAt(const std::vector<std::uint64_t> &path, std::uint64_t node,
+                 std::uint64_t port, bool input) const;
+  // The engine's nodes, by key: { key, id }.
+  [[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint64_t>>
+  editorEngineNodes() const;
+  [[nodiscard]] static std::uint64_t
+  editorCardKey(const std::vector<std::uint64_t> &path, std::uint64_t card);
   // Cards, their cables, comments and the devices they are made of, to be
   // pasted in this graph or another; void when there is nothing to copy.
   [[nodiscard]] cydaw::base::Value
@@ -834,6 +938,8 @@ private:
     // knob keeps its value, the cable moves it by `amount` of its range).
     std::uint8_t mode{};
     float amount{0.25f};
+    // Editor-only: told by a name at each end rather than drawn.
+    cydaw::base::Text link;
   };
   struct GraphComment {
     std::uint64_t id{};
@@ -923,6 +1029,10 @@ private:
     cydaw::base::Text author;
     cydaw::base::TextList tags;
     cydaw::graph::GraphRole role{cydaw::graph::GraphRole::generic};
+    // What its graph has beside its cards (comments, the sockets kept in
+    // view), as its editor wrote them.
+    cydaw::base::Value commentsJson;
+    cydaw::base::Value probesJson;
     // The value this class was parsed from, held so that restoring the
     // same value again can reuse the class instead of building it a second
     // time, and so that serialising it again can hand back the very same
@@ -1184,6 +1294,24 @@ private:
   std::vector<Node> nodes_;
   std::vector<Connection> connections_;
   std::vector<GraphComment> comments_;
+  std::vector<EditorProbe> probes_;
+  [[nodiscard]] cydaw::base::Value serialiseProbes() const;
+  void restoreProbes(const cydaw::base::Value &state);
+  [[nodiscard]] static ModuleNode moduleNodeOf(const Node &node);
+  // Cards into a class of their own, a function or a device.
+  std::uint64_t moduleFromCards(const std::vector<std::uint64_t> &ids,
+                                const cydaw::base::Text &name, bool function,
+                                cydaw::base::Text &error);
+  // The card made of another class with the same sockets.
+  void useModule(std::uint64_t node, const cydaw::base::Text &key);
+  // Whether it compiles.
+  [[nodiscard]] bool plays() const;
+  [[nodiscard]] std::set<cydaw::base::Text>
+  classesWithin(const cydaw::base::Text &key) const;
+  int dropLostCables();
+  // The setting that is that input's value; empty when there is none.
+  [[nodiscard]] cydaw::base::Text knobOfPort(const Node &node,
+                                             const NodePort &port) const;
   std::vector<Node> copiedNodes_;
   std::vector<Connection> copiedConnections_;
   int clipboardPasteCount_{};

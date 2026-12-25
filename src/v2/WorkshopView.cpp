@@ -972,8 +972,26 @@ void WorkshopView::drawPalette()
         ImGui::PopTextWrapPos();
         return;
     }
-    if (nodeTypesSlot_ != slot || nodeTypes_.empty() || nodeTypesLanguage_ != ui::languageRevision()) {
+    const auto functions = studio_.functions();
+    std::size_t functionsAre {};
+    for (const auto& function : functions)
+        functionsAre = functionsAre * 31u + std::hash<std::string> {}((function.key + function.name + function.description).toStdString());
+    if (nodeTypesSlot_ != slot || nodeTypes_.empty() || nodeTypesLanguage_ != ui::languageRevision() || nodeTypesFunctions_ != functionsAre) {
         nodeTypes_ = slot->graph().editorNodeTypes();
+        nodeTypesFunctions_ = functionsAre;
+        // The functions of the library and of the session, not only those
+        // this graph already uses.
+        std::erase_if(nodeTypes_, [](const auto& type) { return app::GraphDocument::isFunctionKey(type.key); });
+        for (const auto& function : functions) {
+            app::GraphDocument::EditorNodeType type;
+            type.key = function.key;
+            type.title = function.name;
+            type.category = ui::Ls("Fonctions", "Functions");
+            type.description = function.description;
+            type.colour = cydaw::base::Colour(0xff4f8dff);
+            type.module = true;
+            nodeTypes_.push_back(std::move(type));
+        }
         nodeTypesSlot_ = slot;
         nodeTypesLanguage_ = ui::languageRevision();
         nodeTreeQuery_.reset();

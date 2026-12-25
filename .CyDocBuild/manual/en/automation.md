@@ -8,7 +8,7 @@ order: 7
 kind: guide
 previous: audio
 next: mixing
-revision: 49d8f12b179aaebe
+revision: fefc1019460fff33
 ---
 
 ## Overview {#overview}
@@ -25,6 +25,9 @@ Automation stores changes against the timeline; modulation produces changing con
 
 ## Create lanes {#lanes}
 Use a parameter's context menu to automate it, or a track's A controls to choose its destination. Add points where the value must be defined. Put endpoints around a change to preserve other passages. Track volume, device controls and master targets have different bindings: name lanes clearly. Studio, Foundry and Cinema use their own time contexts.
+
+## Lanes of a clip {#clip-lanes}
+An audio or MIDI clip also carries lanes of its own, in the Editor. Use them for a movement that belongs to the pattern (a filter opening on every turn), and the track's for what belongs to the song. They are counted from the clip's content, in beats for a MIDI clip, and turn with its loop.
 
 ## Shape curves {#curves}
 Select points before moving, copying or deleting. Choose interpolation: step for switches, linear for ramps, smooth/Bezier/B-spline where offered. Tangents and segment bends change the path between points. Check units and scales: frequency often needs logarithmic perception, time and gain their own ranges. Undo follows the editor owning the gesture.

@@ -8,7 +8,7 @@ order: 5
 kind: guide
 previous: studio
 next: audio
-revision: d5d387c1cf3b661a
+revision: b25b3d986ac310db
 ---
 
 ## Overview {#overview}
@@ -29,8 +29,11 @@ Double-click adds/removes a note; right-click erases. Select notes before mouse 
 ## Playability and expression {#expression}
 Set sensible polyphony. Poly permits overlaps; Mono and Legato change held-note interaction and glide. Draw pitch/gain expression per note for individual bends or dynamics. Sustain and release affect what continues after note-off. Ctrl+K toggles computer-keyboard notes; its octave may put notes outside a sampler's mapped range. A MIDI keyboard sounds the same whatever its channel; an MPE controller, which gives each note one, keeps its bends note by note.
 
+## Automation of a clip {#clip-automation}
+**Automation** above the piano roll opens lanes under the velocities: volume, pan or any setting of the track's devices, one lane each. Their curves belong to the clip: they follow its beats and its loop, go with it when it is moved or copied, and work in the Launcher too. Outside the clip, the setting takes its own value or the track's automation again. See [curves](doc:automation#clip-lanes).
+
 ## Transform and reuse {#transform}
-In the arrangement, a clip with **Loop** on that is longer than its loop plays it again until the clip ends, as it is drawn: drag its right edge to add turns. Cut in the middle of a turn, it keeps the same notes, written out.
+In the arrangement, a clip with **Loop** on that is longer than its loop plays it again until the clip ends, as it is drawn: drag the lower part of its right edge to add turns. Notes outside its edges stay there, dimmed in the piano roll, and are not played. See [edges and loop of a clip](doc:studio#window).
 
 Duplicate clips for variations, then edit their notes. Note processings humanise, strum, adjust duration or add echoes in an undoable application. Arpège, Accords, Gamme and Écho de notes instead transform incoming MIDI before the instrument; they differ from offline edits rewriting stored notes.
 

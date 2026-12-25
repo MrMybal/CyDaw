@@ -51,6 +51,9 @@ public:
   double getCpuUsage() const;
   void setMidiInputDeviceEnabled(const base::Text &, bool);
   bool isMidiInputDeviceEnabled(const base::Text &) const;
+  // The inputs plugged in now, from time to time (control thread): those
+  // enabled that went are closed, and opened again once they are back.
+  void refreshMidiInputs(const base::Array<midi::DeviceInfo> &);
   void addMidiInputDeviceCallback(const base::Text &, midi::InputCallback *);
   void removeMidiInputDeviceCallback(const base::Text &, midi::InputCallback *);
 };

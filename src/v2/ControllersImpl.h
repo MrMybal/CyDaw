@@ -9,6 +9,8 @@
 // The controllers tool's inside, shared by Controllers.cpp (devices, routing,
 // files, commands) and ControllersView.cpp (the window, learn mode).
 
+#include "ControlProfiles.h"
+#include "ControlSurface.h"
 #include "ControlTargets.h"
 #include "Controllers.h"
 #include "NativeControllerInput.h"
@@ -17,9 +19,13 @@
 
 #include <cydaw/control/Control.h>
 #include <cydaw/control/ControlPluginABI.h>
+#include <cydaw/control/MidiReader.h>
 
 #include <cydaw/control/Osc.h>
 
+#include <cydaw/base/FileDialog.h>
+
+#include <array>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -70,6 +76,9 @@ public:
         double activity {};
         cydaw::base::Text error;
         std::unique_ptr<cydaw::midi::Output> output;
+        // How many times the output had been opened when it was last told
+        // everything (Output::openings).
+        std::uint32_t openings {};
         std::unique_ptr<OscPort> osc;
         // OSC: the /cydaw/ targets it touched (told back when they move).
         std::set<std::string> touched;
@@ -91,6 +100,11 @@ public:
     // OSC socket itself, a plug-in's device itself).
     [[nodiscard]] std::string feedbackFor(std::string_view inputDevice) const;
     void send(std::string_view device, const control::RawMessage& message);
+    // The bytes as they are, to a MIDI output (ControllersMidi.cpp).
+    void sendBytes(RawDevice& device, std::span<const std::uint8_t> bytes);
+    [[nodiscard]] bool openOutput(RawDevice& device);
+    // The outputs opened again since: told everything again.
+    void followOutputs();
     [[nodiscard]] static bool isInput(RawKind kind) noexcept { return kind != RawKind::midiOut; }
     [[nodiscard]] static bool isOutput(RawKind kind) noexcept { return kind != RawKind::midiIn && kind != RawKind::keyboard && kind != RawKind::mouse; }
     // A raw device's name as shown (the computer's keyboard in the language).
@@ -131,6 +145,9 @@ public:
         control::RawMessage message;
         cydaw::base::Text name;
         int plugin { -1 };
+        // It came from a MIDI port, where a control may say its value in
+        // several messages.
+        bool port {};
     };
     std::mutex queueLock;
     std::vector<Incoming> queue;
@@ -146,6 +163,19 @@ public:
     std::mutex gateLock;
     std::set<std::string> silentDevices;
     std::set<std::pair<std::string, std::string>> takenAddresses;
+    // The parameter each channel of an input has selected (its data entry
+    // belongs to it). The MIDI thread's, under gateLock.
+    struct SelectedParameter {
+        bool registered {};
+        int high { -1 };
+        int low { -1 };
+    };
+    std::map<std::string, std::array<SelectedParameter, 16>> selectedParameters;
+    // Puts each input's messages together (ControllersMidi.cpp).
+    std::mutex readersLock;
+    std::map<std::string, control::MidiReader> readers;
+    void watchSysex();
+    void flushReaders();
     void refreshGate();
     [[nodiscard]] bool gatePasses(const cydaw::base::Text& identifier, const cydaw::midi::Message& message);
 
@@ -204,11 +234,53 @@ public:
     // A control whose target is picked by a click in the interface.
     std::optional<std::pair<std::string, std::string>> pickTarget;
     cydaw::base::Text learnStatus;
+    using Learnt = control::AddressLearner::Learnt;
     void learnFrom(const std::string& rawDevice, const control::RawMessage& message);
+    void learnFrom(const std::string& rawDevice, const Learnt& learnt);
     // A message heard while a device's hardware or controls are learnt:
     // whether it was taken.
     bool learnDevice(const RawDevice& source, const control::RawMessage& message);
+    void learnControl(control::VirtualDevice& device, const std::string& rawDevice, const Learnt& learnt);
     void stopLearning();
+    // On a MIDI port, a moment is listened to before saying what the control
+    // sends (a pair, a parameter, an encoder's ticks).
+    control::AddressLearner learner;
+    std::string learnerDevice;
+    [[nodiscard]] bool learningFrom(const RawDevice& source);
+    // Whether it was kept for the learner.
+    bool hearLearnt(const RawDevice& source, const control::RawMessage& message);
+    void decideLearnt();
+
+    // ---- Motor fader surfaces, profiles, files (ControllersMidi.cpp) -----------------------
+    ControlSurfaces surfaces;
+    void setProtocol(control::VirtualDevice& device, const std::string& protocol);
+    [[nodiscard]] static cydaw::base::Value deviceVar(const control::VirtualDevice& device);
+    [[nodiscard]] static std::optional<control::VirtualDevice> deviceFrom(const cydaw::base::Value& value);
+    [[nodiscard]] static cydaw::base::Value assignmentValue(const control::Assignment& assignment);
+    [[nodiscard]] static std::optional<control::Assignment> assignmentOf(const cydaw::base::Value& value, bool project);
+    // The device as a file others can use: its rules without this machine's
+    // ports, its assignments and the graphs they need.
+    [[nodiscard]] cydaw::base::Value portable(const control::VirtualDevice& device) const;
+    struct Imported {
+        std::string device;
+        cydaw::base::Text error;
+        // Assignments to tracks this project does not have.
+        int skipped {};
+    };
+    Imported importDevice(const cydaw::base::Value& file, const std::string& input, const std::string& output);
+    ControlProfiles profiles;
+    Imported applyProfile(const std::string& id, const std::string& input, const std::string& output);
+    // The profiles made for ports plugged in that no device uses yet: said,
+    // never applied by themselves.
+    struct Proposal {
+        std::string input;
+        std::string profile;
+    };
+    [[nodiscard]] std::vector<Proposal> proposals() const;
+    std::set<std::string> dismissedProposals;
+    [[nodiscard]] cydaw::base::Value surfaceState() const;
+    // The control port's actions on all this; none when it is another's.
+    [[nodiscard]] std::optional<cydaw::base::Value> commandMore(const cydaw::base::Text& action, const cydaw::base::Value& request);
 
     // ---- The monitor ----------------------------------------------------------------------
     struct Seen {
@@ -242,6 +314,15 @@ public:
     void newDevice();
     void drawDevice(control::VirtualDevice& device);
     void drawHardware(control::VirtualDevice& device);
+    // ControllersFilesView.cpp: the profiles (their list, those proposed), a
+    // surface's strips, the files.
+    void drawProposals();
+    void drawProfileMenu(control::VirtualDevice* device);
+    void drawFileMenu(control::VirtualDevice& device);
+    void drawFileItems(control::VirtualDevice& device);
+    void drawProtocol(control::VirtualDevice& device, float label);
+    void drawSurface(control::VirtualDevice& device);
+    std::unique_ptr<cydaw::base::FileDialog> chooser;
     void drawControls(control::VirtualDevice& device);
     void drawControl(control::VirtualDevice& device, control::VirtualControl& control);
     void drawControlTargets(control::VirtualDevice& device, control::VirtualControl& control);

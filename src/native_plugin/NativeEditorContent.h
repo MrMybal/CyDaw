@@ -310,6 +310,19 @@ protected:
         const auto origin = ImGui::GetCursorScreenPos(), space = ImGui::GetContentRegionAvail();
         for (const auto &c : d.controls)
             control(c, origin, space.x, space.y);
+        // What it has to say, over the bottom of the window.
+        if (const auto notice = plugin_.notice(); !notice.empty())
+        {
+            const auto corner = ImGui::GetWindowPos();
+            const auto whole = ImGui::GetWindowSize();
+            const auto width = std::max(40.0f, whole.x - 24.0f);
+            const auto text = ImGui::CalcTextSize(notice.c_str(), nullptr, false, width);
+            const ImVec2 at(corner.x, corner.y + std::max(0.0f, whole.y - text.y - 16.0f));
+            auto *list = ImGui::GetForegroundDrawList();
+            list->AddRectFilled(at, ImVec2(corner.x + whole.x, corner.y + whole.y), IM_COL32(150, 42, 38, 245));
+            list->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(at.x + 12.0f, at.y + 8.0f),
+                          IM_COL32(255, 244, 240, 255), notice.c_str(), nullptr, width);
+        }
         ImGui::End();
         ImGui::PopStyleColor(2);
     }

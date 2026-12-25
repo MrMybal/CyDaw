@@ -1,10 +1,12 @@
 #include <cydaw/base/Text.h>
 #include "ControlTargets.h"
 
+#include "ExternalSynths.h"
 #include "Studio.h"
 #include "UiState.h"
 #include "Widgets.h"
 #include <cydaw/control/DirectMidiBridge.h>
+#include <cydaw/control/MidiReader.h>
 
 #include <cmath>
 
@@ -85,6 +87,23 @@ const char* deckLetter(const int deck)
     return deck >= 0 && deck < 4 ? letters[deck] : "?";
 }
 
+// How many strips and scenes a target may name.
+constexpr int maximumStrips = 256;
+constexpr int maximumScenes = 256;
+
+// A number from 1 to `most`; 0 for anything else.
+int numberFrom(const std::string& text, const int most)
+{
+    char* end = nullptr;
+    const auto number = std::strtol(text.c_str(), &end, 10);
+    return end != text.c_str() && *end == '\0' && number >= 1 && number <= most ? static_cast<int>(number) : 0;
+}
+
+bool isMixKey(const std::vector<std::string>& p)
+{
+    return ((p[0] == "track" || p[0] == "strip") && p.size() == 3) || (p[0] == "master" && p.size() == 2);
+}
+
 // Whether a toggle target goes on now: a button flips it at its press,
 // anything else puts it where it is.
 std::optional<bool> toggled(const bool now, const double value, const bool pressed, const bool momentary)
@@ -163,6 +182,17 @@ std::optional<TrackRef> ControlTargets::trackOf(const std::string& part) const
     return studio_.trackForKey(key);
 }
 
+std::optional<TrackRef> ControlTargets::mixedTrack(const std::vector<std::string>& p) const
+{
+    if (p[0] == "master")
+        return trackOf("master");
+    if (p[0] == "track")
+        return trackOf(p[1]);
+    const auto tracks = studio_.tracks();
+    const auto index = numberFrom(p[1], maximumStrips) - 1;
+    return index >= 0 && index < static_cast<int>(tracks.size()) ? std::optional(tracks[static_cast<std::size_t>(index)]) : std::nullopt;
+}
+
 std::optional<ControlTargets::Info> ControlTargets::describe(const std::string& key) const
 {
     if (control::DirectMidiBridge::isTarget(key))
@@ -182,13 +212,24 @@ std::optional<ControlTargets::Info> ControlTargets::describe(const std::string& 
         info.label = ui::Ls("Transport · ", "Transport · ") + info.label;
         return info;
     }
-    if ((p[0] == "track" && p.size() == 3) || (p[0] == "master" && p.size() == 2)) {
+    if (p[0] == "scene" && p.size() == 2) {
+        if (numberFrom(p[1], maximumScenes) == 0)
+            return std::nullopt;
+        info.label = ui::Ls("Sc\xc3\xa8ne ", "Scene ") + cydaw::base::Text(p[1]);
+        info.kind = Kind::trigger;
+        return info;
+    }
+    if (isMixKey(p)) {
         const auto& what = p.back();
         const auto master = p[0] == "master";
+        const auto strip = p[0] == "strip";
+        if (strip && numberFrom(p[1], maximumStrips) == 0)
+            return std::nullopt;
         cydaw::base::Text name = master ? cydaw::base::Text("Master")
+                            : strip          ? ui::Ls("Tranche ", "Strip ") + cydaw::base::Text(p[1])
                             : p[1] == "selected" ? ui::Ls("Piste sélectionnée", "Selected track")
                                                  : cydaw::base::Text();
-        if (!master && p[1] != "selected") {
+        if (!master && !strip && p[1] != "selected") {
             const auto track = trackOf(p[1]);
             if (!track)
                 return std::nullopt;
@@ -200,6 +241,7 @@ std::optional<ControlTargets::Info> ControlTargets::describe(const std::string& 
         else if (!master && what == "mute") { info.label = ui::Ls("Muet", "Mute"); info.kind = Kind::toggle; }
         else if (!master && what == "solo") { info.label = "Solo"; info.kind = Kind::toggle; }
         else if (!master && what == "arm") { info.label = ui::Ls("Armer", "Arm"); info.kind = Kind::toggle; }
+        else if (strip && what == "select") { info.label = ui::Ls("S\xc3\xa9lectionner", "Select"); info.kind = Kind::trigger; }
         else return std::nullopt;
         info.label = name + middleDot() + info.label;
         return info;
@@ -213,7 +255,7 @@ std::optional<ControlTargets::Info> ControlTargets::describe(const std::string& 
         if (!found)
             return std::nullopt;
         info.label = studio_.trackName(*track) + middleDot() + (found->card.isNotEmpty() ? found->card + middleDot() : cydaw::base::Text())
-                     + found->parameter.label;
+                     + studio_.externalSynths().label(*track, found->parameter.binding, found->parameter.label);
         info.project = !track->master;
         return info;
     }
@@ -262,10 +304,12 @@ std::optional<double> ControlTargets::value(const std::string& key) const
         if (p[1] == "tempo") return toUnit(engine.tempo(), tempoLow, tempoHigh);
         return std::nullopt;
     }
-    if ((p[0] == "track" && p.size() == 3) || (p[0] == "master" && p.size() == 2)) {
-        const auto track = p[0] == "master" ? trackOf("master") : trackOf(p[1]);
+    if (isMixKey(p)) {
+        const auto track = mixedTrack(p);
         if (!track)
             return std::nullopt;
+        if (p.back() == "select")
+            return state_.selectedTrack && *state_.selectedTrack == *track ? 1.0 : 0.0;
         const auto mix = studio_.trackMix(*track);
         const auto& what = p.back();
         if (what == "volume") return toUnit(mix.gainDb, volumeLow, volumeHigh);
@@ -322,8 +366,8 @@ std::optional<double> ControlTargets::value(const std::string& key) const
 bool ControlTargets::apply(const std::string& key, const double unit, const bool pressed, const bool released, const bool momentary)
 {
     if (control::DirectMidiBridge::isTarget(key)) {
-        const auto bytes=control::toMidi({control::DirectMidiBridge::midiAddress(key),unit});
-        studio_.engine().controllerMidiMessage(cydaw::midi::Message(bytes.data(),static_cast<int>(bytes.size())));
+        for (const auto& bytes : control::toMidiMessages({ control::DirectMidiBridge::midiAddress(key), unit }))
+            studio_.engine().controllerMidiMessage(cydaw::midi::Message(bytes.data(), static_cast<int>(bytes.size())));
         return true;
     }
     const auto p = parts(key);
@@ -357,10 +401,23 @@ bool ControlTargets::apply(const std::string& key, const double unit, const bool
             return false;
         return true;
     }
-    if ((p[0] == "track" && p.size() == 3) || (p[0] == "master" && p.size() == 2)) {
-        const auto track = p[0] == "master" ? trackOf("master") : trackOf(p[1]);
+    if (p[0] == "scene" && p.size() == 2) {
+        const auto scene = numberFrom(p[1], maximumScenes);
+        if (scene == 0)
+            return false;
+        if (pressed)
+            studio_.launchScene(scene - 1);
+        return true;
+    }
+    if (isMixKey(p)) {
+        const auto track = mixedTrack(p);
         if (!track)
             return false;
+        if (p.back() == "select") {
+            if (pressed && p[0] == "strip")
+                state_.selectTrack(*track);
+            return p[0] == "strip";
+        }
         auto mix = studio_.trackMix(*track);
         const auto& what = p.back();
         if (what == "volume")
@@ -463,7 +520,8 @@ std::vector<std::string> ControlTargets::list() const
                 if (!node.boundary)
                     for (const auto& parameter : node.parameters)
                         // The card a modulator belongs to is no setting.
-                        if (!parameter.binding.endsWith(".ownerLow") && !parameter.binding.endsWith(".ownerHigh"))
+                        if (!parameter.binding.endsWith(".ownerLow") && !parameter.binding.endsWith(".ownerHigh")
+                            && !studio_.externalSynths().unused(track, parameter.binding))
                             out.push_back(forParameter(key, parameter.binding));
     }
     for (int deck = 0; deck < app::DjEngine::deckCount; ++deck)
@@ -472,6 +530,12 @@ std::vector<std::string> ControlTargets::list() const
             out.push_back(forDeck(deck, what));
     out.push_back(forDj("crossfader"));
     out.push_back(forDj("master"));
+    // The strips and scenes there usually are; any other number can be written.
+    for (int strip = 1; strip <= 16; ++strip)
+        for (const auto* what : { "volume", "pan", "mute", "solo", "arm", "select" })
+            out.push_back("strip/" + std::to_string(strip) + "/" + what);
+    for (int scene = 1; scene <= 16; ++scene)
+        out.push_back("scene/" + std::to_string(scene));
     return out;
 }
 

@@ -25,7 +25,9 @@ struct DeviceManager::Impl final : audio::DeviceCallback, midi::InputCallback {
   std::optional<AudioDeviceSetup> lost;
   std::chrono::steady_clock::time_point retry{};
   mutable base::CriticalSection midiLock;
+  // The inputs asked for, open while they are plugged in.
   std::map<base::Text, std::unique_ptr<midi::Input>> inputs;
+  std::map<base::Text, base::Text> inputNames;
   std::vector<std::pair<base::Text, midi::InputCallback *>> midiCallbacks;
   explicit Impl(std::vector<std::unique_ptr<audio::DeviceType>> factories)
       : ownedTypes(std::move(factories)) {
@@ -409,7 +411,7 @@ std::unique_ptr<base::XmlElement> DeviceManager::createStateXml() const {
   for (const auto &[id, input] : impl_->inputs) {
     auto *child = xml->createNewChildElement("MIDIINPUT");
     child->setAttribute("identifier", id);
-    child->setAttribute("name", input->getName());
+    child->setAttribute("name", impl_->inputNames[id]);
   }
   return xml;
 }
@@ -421,6 +423,7 @@ void DeviceManager::setMidiInputDeviceEnabled(const base::Text &id,
     auto input = midi::Input::openDevice(id, impl_.get());
     if (input) {
       auto *raw = input.get();
+      impl_->inputNames[id] = raw->getName();
       impl_->inputs.emplace(id, std::move(input));
       raw->start();
     }
@@ -429,7 +432,25 @@ void DeviceManager::setMidiInputDeviceEnabled(const base::Text &id,
     if (i != impl_->inputs.end()) {
       auto input = std::move(i->second);
       impl_->inputs.erase(i);
-      input->stop();
+      if (input)
+        input->stop();
+    }
+  }
+}
+void DeviceManager::refreshMidiInputs(
+    const base::Array<midi::DeviceInfo> &present) {
+  for (auto &[id, input] : impl_->inputs) {
+    const auto there =
+        std::any_of(present.begin(), present.end(),
+                    [&](const auto &info) { return info.identifier == id; });
+    if (input && (!there || input->lost())) {
+      const auto gone = std::move(input);
+      gone->stop();
+    }
+    if (!input && there) {
+      input = midi::Input::openDevice(id, impl_.get());
+      if (input)
+        input->start();
     }
   }
 }

@@ -38,6 +38,7 @@ class KickView;
 class SynthView;
 class BatterieView;
 class RackView;
+class ExternalSynthView;
 class ClipEditorView;
 class BrowserView;
 class LibraryWindow;
@@ -460,6 +461,7 @@ private:
     std::unique_ptr<SynthView> synth_;
     std::unique_ptr<BatterieView> batterie_;
     std::unique_ptr<RackView> rack_;
+    std::unique_ptr<ExternalSynthView> externalSynth_;
     std::unique_ptr<DeviceEditorView> deviceEditor_;
     std::unique_ptr<Vst3Build> vst3Build_;
     std::unique_ptr<ContextMenus> contextMenus_;

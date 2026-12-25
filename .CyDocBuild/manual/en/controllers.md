@@ -7,7 +7,7 @@ kind: guide
 previous: welcome
 next: sync
 section: Manual / Connections and assistance
-revision: 9fceb317e72d3788
+revision: aa2fae59b0f622e5
 ---
 
 ## Overview {#overview}
@@ -33,6 +33,19 @@ Enable Learn in the device rules and move each control. Select a rule, name it a
 Input range, inversion, curve, relative-encoder decoding, toggle, threshold, dead zone, steps and output range act in order; feedback uses the inverse path where supported. Encoders need the correct relative format. Add one or several targets, by search or Click target in CyDAW. Set target range and pickup so a hardware fader can catch the current value without jumping.
 
 MIDI addresses include cc/channel/number, note/channel/note, pb/channel, at/channel and pc/channel/program. Keyboard uses key/Name; OSC uses its received address. Check the monitor to separate missing hardware events from a wrong target binding.
+
+## Fine values {#fine}
+Some controls say more than 128 values, in several messages: a pair of controllers (14 bits), an NRPN, an RPN, a maker's own system exclusive message. Learn recognises them: move the control and the rule takes the whole of it, never one half. Feedback is sent back the same way. Encoders that send steps are read as two's complement, around 64 or sign bit; an encoder's relative decoding can also be found as it turns.
+
+## Motor fader surfaces {#surfaces}
+A surface that speaks the **Mackie Control** protocol, or is set to it, is used through the **Mackie Control surface** profile (**Mackie Control extender** for an extension unit). Eight strips show eight tracks; several units make one row. Faders are the volumes and the master, and never fight a hand that touches them. V-Pots are the pans; PLUG-IN, EQ or INSTRUMENT gives them the settings of the selected track's devices, named on the displays. FLIP exchanges the two. REC, SOLO, MUTE, SELECT, BANK, CHANNEL, the transport, CYCLE and the wheel do what they say, with their lights; meters follow the tracks. HUI is not supported.
+
+## Profiles and files {#profiles}
+A profile is a ready-made controller: its rules and what they move. When hardware of a known name is plugged in, CyDAW proposes the profile; it is applied only when you choose **Use it**. **Profiles...** lists them all. Shipped: Mackie Control surfaces, 8 knobs + 8 faders, 16 pads playing scenes, encoders in each relative mode, and the 16n Faderbank from its published user guide. A brand's profile is shipped only when its maker publishes the messages; the file names the document.
+
+Right-click a device to keep it as a profile of yours, or to export it as a readable JSON file with its rules and assignments. On import, assignments to tracks the project lacks are left out and counted. A port unplugged and plugged again comes back by itself, and the hardware is told its lights, faders and displays again.
+
+A hardware synth played by a track is another matter: see [external synths](doc:synths#external).
 
 ## Direct MIDI and macros {#direct-midi}
 

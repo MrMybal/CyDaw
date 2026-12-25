@@ -4,20 +4,99 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_map>
 
 namespace cydaw::v2 {
 
-void DeviceSignals::update(const TrackRef& track, const GraphSlot& slot)
+void DeviceSignals::update(const TrackRef& track, const GraphSlot& slot, const GraphSlot* const shown, const std::vector<std::uint64_t>& path)
 {
-    updateTarget({ false, track }, slot);
+    updateTarget({ false, track, path }, slot, shown != nullptr ? *shown : slot);
 }
 
-void DeviceSignals::updateSimulation(const GraphSlot& slot)
+void DeviceSignals::updateSimulation(const GraphSlot& slot, const GraphSlot* const shown, const std::vector<std::uint64_t>& path)
 {
-    updateTarget({ true, {} }, slot);
+    updateTarget({ true, {}, path }, slot, shown != nullptr ? *shown : slot);
 }
 
-void DeviceSignals::updateTarget(const Target& target, const GraphSlot& slot)
+void DeviceSignals::watch(std::vector<app::NativeDspRuntime::TapRequest> taps, const std::uint32_t noteStages)
+{
+    watched_ = std::move(taps);
+    if (watched_.size() > mostWatched)
+        watched_.resize(mostWatched);
+    watchedStages_ = noteStages;
+    watchedFrame_ = ImGui::GetFrameCount();
+}
+
+bool DeviceSignals::readWatched(const std::uint64_t nodeId, const bool input, engine::AudioAnalysisFrame& frame) const
+{
+    return tapped_ && source_.readTap && source_.readTap(tapped_->simulation, tapped_->track, nodeId, input, frame);
+}
+
+std::uint64_t DeviceSignals::readNotes(const std::uint64_t from, std::vector<engine::MidiTap::Event>& into, std::uint32_t& now) const
+{
+    return tapped_ && source_.readNotes ? source_.readNotes(tapped_->simulation, tapped_->track, from, into, now) : from;
+}
+
+std::vector<std::pair<std::uint64_t, float>> DeviceSignals::controls() const
+{
+    return tapped_ && source_.controls ? source_.controls(tapped_->simulation, tapped_->track) : std::vector<std::pair<std::uint64_t, float>> {};
+}
+
+void DeviceSignals::carryControls(app::GraphDocument& shown) const
+{
+    std::vector<std::pair<std::uint64_t, float>> values;
+    if (!controlsInside_.empty()) {
+        std::unordered_map<std::uint64_t, float> now;
+        for (const auto& [id, value] : controls())
+            now.emplace(id, value);
+        for (const auto& [card, node] : controlsInside_)
+            if (const auto found = now.find(node); found != now.end())
+                values.emplace_back(card, found->second);
+    }
+    shown.setControlValues(values);
+}
+
+void DeviceSignals::readSpans(const Target& target, const GraphSlot& slot, const GraphSlot& shown)
+{
+    controlsInside_.clear();
+    if (target.path.empty()) {
+        spans_ = slot.graph().editorNativeSpans();
+        return;
+    }
+    // Inside a device: each card's sound and values, looked for in the graph
+    // that is played.
+    spans_.clear();
+    const auto& graph = slot.graph();
+    std::unordered_map<std::uint64_t, std::uint64_t> engine;
+    for (const auto& [key, id] : graph.editorEngineNodes())
+        engine.emplace(key, id);
+    for (const auto& node : shown.graph().editorNodes()) {
+        app::GraphDocument::EditorNativeSpan span;
+        for (const auto& port : node.ports) {
+            if (port.kind != 0 && (port.kind != 2 || port.input))
+                continue;
+            if (port.kind == 0 && port.input && !span.entries.empty())
+                continue;
+            const auto signal = graph.editorSignalAt(target.path, node.id, port.id, port.input);
+            if (port.input) {
+                if (const auto found = engine.find(signal.into); found != engine.end())
+                    span.entries.push_back(found->second);
+                continue;
+            }
+            for (const auto& source : signal.sources)
+                if (const auto found = engine.find(source.key); found != engine.end()) {
+                    if (port.kind == 2)
+                        controlsInside_.emplace_back(node.id, found->second);
+                    else if (std::ranges::find(span.exits, found->second) == span.exits.end())
+                        span.exits.push_back(found->second);
+                }
+        }
+        if (!span.exits.empty())
+            spans_.emplace(node.id, std::move(span));
+    }
+}
+
+void DeviceSignals::updateTarget(const Target& target, const GraphSlot& slot, const GraphSlot& shown)
 {
     // Once a frame, whichever view asks first.
     if (updatedFrame_ == ImGui::GetFrameCount() && tapped_ && *tapped_ == target && spansSlot_ == &slot)
@@ -32,8 +111,8 @@ void DeviceSignals::updateTarget(const Target& target, const GraphSlot& slot)
         spansSound_ = graph.editorSoundSerial();
         soundSettled_ = time + 0.25;
     }
-    if (spansSlot_ != &slot || spansShape_ != graph.editorShapeSerial() || (soundSettled_ > 0.0 && time >= soundSettled_)) {
-        spans_ = graph.editorNativeSpans();
+    if (spansSlot_ != &slot || (tapped_ && !(*tapped_ == target)) || spansShape_ != graph.editorShapeSerial() || (soundSettled_ > 0.0 && time >= soundSettled_)) {
+        readSpans(target, slot, shown);
         spansSlot_ = &slot;
         spansShape_ = graph.editorShapeSerial();
         soundSettled_ = 0.0;
@@ -43,8 +122,12 @@ void DeviceSignals::updateTarget(const Target& target, const GraphSlot& slot)
             source_.setTaps(where.simulation, where.track, taps);
     };
     if (tapped_ && !(*tapped_ == target)) {
-        if (tapped_->simulation || (source_.stillThere && source_.stillThere(tapped_->track)))
+        if (tapped_->simulation || (source_.stillThere && source_.stillThere(tapped_->track))) {
             setTaps(*tapped_, {});
+            if (stagesSet_ != 0 && source_.wantNotes)
+                source_.wantNotes(tapped_->simulation, tapped_->track, 0);
+        }
+        stagesSet_ = 0;
         taps_.clear();
         cards_.clear();
     }
@@ -52,15 +135,24 @@ void DeviceSignals::updateTarget(const Target& target, const GraphSlot& slot)
     takeLevels(target);
 
     // The cards in signal order, as far as the engine keeps taps.
-    if (const auto positions = slot.graph().editorPositionSerial();
-        orderSlot_ != &slot || orderRevision_ != slot.revision() || orderPositions_ != positions) {
-        orderSlot_ = &slot;
-        orderRevision_ = slot.revision();
+    if (const auto positions = shown.graph().editorPositionSerial();
+        orderSlot_ != &shown || orderRevision_ != shown.revision() || orderPositions_ != positions) {
+        orderSlot_ = &shown;
+        orderRevision_ = shown.revision();
         orderPositions_ = positions;
-        order_ = slot.graph().editorOpenCards();
+        order_ = shown.graph().editorOpenCards();
     }
-    std::vector<std::uint64_t> shown;
+    std::vector<std::uint64_t> cards;
     std::vector<app::NativeDspRuntime::TapRequest> wanted;
+    // What is looked at first, while it is.
+    const auto watching = ImGui::GetFrameCount() - watchedFrame_ <= 1;
+    if (watching)
+        wanted = watched_;
+    if (const auto stages = watching ? watchedStages_ : 0u; stages != stagesSet_) {
+        stagesSet_ = stages;
+        if (source_.wantNotes)
+            source_.wantNotes(target.simulation, target.track, stages);
+    }
     for (const auto id : order_) {
         const auto span = spans_.find(id);
         if (span == spans_.end() || span->second.exits.empty())
@@ -70,7 +162,7 @@ void DeviceSignals::updateTarget(const Target& target, const GraphSlot& slot)
         if (!span->second.instrument && !span->second.entries.empty())
             wanted.push_back({ span->second.entries.front(), true });
         wanted.push_back({ span->second.exits.front(), false });
-        shown.push_back(id);
+        cards.push_back(id);
     }
     const auto same = wanted.size() == taps_.size()
                       && std::equal(wanted.begin(), wanted.end(), taps_.begin(), [](const auto& a, const auto& b) {
@@ -85,7 +177,7 @@ void DeviceSignals::updateTarget(const Target& target, const GraphSlot& slot)
     const auto read = [this, &target](const std::uint64_t nodeId, const bool input, engine::AudioAnalysisFrame& frame) {
         return source_.readTap && source_.readTap(target.simulation, target.track, nodeId, input, frame);
     };
-    for (const auto id : shown) {
+    for (const auto id : cards) {
         const auto& span = spans_.at(id);
         auto& card = cards_[id];
         auto fresh = false;

@@ -1,4 +1,5 @@
 #include <cydaw/control/DirectMidiBridge.h>
+#include <cydaw/control/MidiReader.h>
 #include <algorithm>
 #include <cmath>
 
@@ -9,7 +10,7 @@ std::string DirectMidiBridge::midiAddress(std::string_view target) {
 }
 bool DirectMidiBridge::isTarget(std::string_view target) {
     const auto address = midiAddress(target);
-    return !address.empty() && !toMidi({address, 0.5}).empty();
+    return !address.empty() && !toMidiMessages({address, 0.5}).empty();
 }
 void DirectMidiBridge::emit(const std::vector<std::uint8_t>& bytes) {
     if (!bytes.empty() && sink_) { sink_(bytes); sent_.fetch_add(1, std::memory_order_relaxed); }
@@ -33,8 +34,17 @@ void DirectMidiBridge::receive(std::string_view source, const RawMessage& messag
     });
     const auto origin = std::string(source) + "|" + message.address;
     for (const auto& order : orders) {
-        const auto bytes = toMidi({midiAddress(order.target), order.value});
-        if (bytes.empty()) continue;
+        const auto messages = toMidiMessages({midiAddress(order.target), order.value});
+        // A pair, a parameter: all of its messages, when it moved.
+        if (messages.size() > 1 || midiAddress(order.target).starts_with("sysex/")) {
+            const auto before = values_.find(order.target);
+            if (before == values_.end() || toMidiMessages({midiAddress(order.target), before->second}) != messages)
+                for (const auto& part : messages) emit(part);
+            values_[order.target] = order.value;
+            continue;
+        }
+        if (messages.empty()) continue;
+        const auto& bytes = messages.front();
         if ((bytes[0] & 0xf0) == 0x90 || (bytes[0] & 0xf0) == 0x80) {
             const auto key = std::make_pair(origin, order.target);
             const bool on = order.momentary ? message.value > 0 && bytes.size() > 2 && bytes[2] > 0 : order.value >= 0.5;

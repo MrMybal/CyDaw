@@ -1,6 +1,7 @@
 #include <cydaw/base/Utilities.h>
 #include <cydaw/base/Text.h>
 #include "ClipEditorView.h"
+#include "../app/ClipWindow.h"
 #include "ClipReference.h"
 
 #include "AudioEditorView.h"
@@ -114,24 +115,32 @@ void clip_reference::draw(Studio& studio, const UiState& state, const TrackRef& 
                         if (clip.launcherScene >= 0 || xOfBeat(clip.startBeats + clip.lengthBeats) <= minimum.x
                             || xOfBeat(clip.startBeats) >= maximum.x)
                             continue;
-                        for (const auto& note : clip.notes) {
-                            const auto left = xOfBeat(clip.startBeats + note.startBeats);
-                            const auto right = xOfBeat(clip.startBeats + std::min(clip.lengthBeats, note.startBeats + note.durationBeats));
+                        clip.eachHeard([&](const auto& note, const double start, const double stop, double) {
+                            const auto left = xOfBeat(clip.startBeats + start);
+                            const auto right = xOfBeat(clip.startBeats + stop);
                             const auto y = yOf ? yOf(note.noteNumber) : center + (60 - note.noteNumber) * dp(.38f);
                             const auto height = yOf ? std::max(dp(2.0f), noteHeight * .52f) : dp(3.0f);
                             if (right >= minimum.x && left <= maximum.x && y + height >= minimum.y && y <= maximum.y)
                                 list.AddRectFilled(ImVec2(left, y), ImVec2(std::max(left + 1.0f, right), y + height),
                                                    theme::alpha(color, .42f), dp(1.5f));
-                        }
+                        });
                     }
                 return;
             }
             if (const auto* clips = engine.audioClipsView(part.audioIndex))
                 for (const auto& clip : *clips)
                     if (clip.usesEventTimeline) {
-                        for (const auto& event : clip.events)
-                            drawWave(event.sourceFile, clip.startSeconds + event.startSeconds, event.durationSeconds,
-                                     [&event](double seconds) { return app::AudioTrackController::eventSourceTime(event, seconds); });
+                        // What each turn of its loop lets hear of each sound.
+                        app::clip_window::loopOf(clip).each([&](const double contentFrom, const double contentTo, const double at) {
+                            for (const auto& event : clip.events) {
+                                const auto a = std::max(contentFrom, event.startSeconds);
+                                const auto b = std::min(contentTo, event.startSeconds + event.durationSeconds);
+                                if (b > a)
+                                    drawWave(event.sourceFile, clip.startSeconds + at + a - contentFrom, b - a, [&event, a](const double seconds) {
+                                        return app::AudioTrackController::eventSourceTime(event, a - event.startSeconds + seconds);
+                                    });
+                            }
+                        });
                     } else {
                         drawWave(clip.sourceFile, clip.startSeconds, clip.durationSeconds,
                                  [&clip](double seconds) { return app::AudioTrackController::clipSourceTime(clip, seconds); });
@@ -190,6 +199,13 @@ const app::AudioTrackController::AudioClip* findAudioClip(const app::AudioTrackC
             if (clip.id == clipId)
                 return &clip;
     return nullptr;
+}
+
+// Where a note may start: in the arrangement a clip keeps those its left edge
+// hides; the launcher's starts at its first beat.
+double startIn(const app::AudioTrackController::MidiClip& clip, const double beat)
+{
+    return clip.launcherScene >= 0 ? std::max(0.0, beat) : beat;
 }
 
 // What Ctrl+C took: notes (their starts from the first's) and the room
@@ -339,7 +355,7 @@ void curvePlaces(const std::vector<app::AudioTrackController::NoteExpressionPoin
 } // namespace
 
 ClipEditorView::ClipEditorView(Studio& studio, UiState& state, WaveformCache& waveforms, ImGuiHost& host)
-    : studio_(studio), state_(state), waveforms_(waveforms), host_(host)
+    : studio_(studio), state_(state), waveforms_(waveforms), host_(host), lanes_(studio, state)
 {
 }
 
@@ -369,7 +385,81 @@ double ClipEditorView::snapBeat(const double beat) const
 {
     if (!ui::snapping(state_.pianoRollSnap) || gridBeats_ <= 0.0)
         return beat;
-    return std::round(beat / gridBeats_) * gridBeats_;
+    return gridOrigin_ + std::round((beat - gridOrigin_) / gridBeats_) * gridBeats_;
+}
+
+double ClipEditorView::gridStart(const double beat) const
+{
+    if (!ui::snapping(state_.pianoRollSnap) || gridBeats_ <= 0.0)
+        return beat;
+    return gridOrigin_ + std::floor((beat - gridOrigin_) / gridBeats_ + 1.0e-9) * gridBeats_;
+}
+
+double ClipEditorView::gridOrigin(const MidiClip& clip) const
+{
+    if (clip.launcherScene >= 0)
+        return 0.0;
+    const auto bar = std::max(1.0, static_cast<double>(studio_.engine().beatsPerBar()));
+    const auto into = std::fmod(std::max(0.0, clip.startBeats), bar);
+    return into < 1.0e-6 || bar - into < 1.0e-6 ? 0.0 : -into;
+}
+
+void ClipEditorView::drawBeats(ImDrawList* list, const ImVec2 min, const ImVec2 max) const
+{
+    const auto& p = theme::palette();
+    const auto ppb = pixelsPerBeat_ * ImGui::GetStyle().FontScaleDpi;
+    const auto bar = std::max(1.0, static_cast<double>(studio_.engine().beatsPerBar()));
+    auto step = gridBeats_ > 0.0 ? gridBeats_ : 0.25;
+    while (step * ppb < 6.0)
+        step *= 2.0;
+    const auto on = [](const double beat, const double unit) { return std::abs(std::remainder(beat, unit)) < 1.0e-6; };
+    for (auto k = std::floor((xToBeat(min.x) - gridOrigin_) / step); gridOrigin_ + k * step < xToBeat(max.x); k += 1.0) {
+        const auto beat = k * step;
+        const auto x = beatToX(gridOrigin_ + beat);
+        list->AddLine(ImVec2(x, min.y), ImVec2(x, max.y), on(beat, bar) ? p.lineStrong : on(beat, 1.0) ? p.gridStrong : p.grid);
+    }
+}
+
+std::optional<double> ClipEditorView::playingBeat(const TrackRef& track, const MidiClip& clip) const
+{
+    // Where the launcher plays this clip (from its own start, as a stop and a
+    // play start it again), or where the arrangement does, while it plays.
+    auto& engine = studio_.engine();
+    if (!engine.isPlaying())
+        return std::nullopt;
+    if (clip.launcherScene < 0) {
+        const auto at = engine.beatAtTime(engine.position()) - clip.startBeats;
+        if (!engine.arrangementPlaybackEnabled() || at < 0.0 || at > clip.lengthBeats)
+            return std::nullopt;
+        return clip.loop().contentAt(at);
+    }
+    if (studio_.playingScene(track) != clip.launcherScene)
+        return std::nullopt;
+    auto at = clip.playStartBeats + engine.midiLauncherClipPositionSeconds(track.midiId) * std::max(1.0, engine.tempoNow()) / 60.0;
+    if (clip.looping && clip.loopEndBeats > clip.loopStartBeats && at > clip.loopEndBeats)
+        at = clip.loopStartBeats + std::fmod(at - clip.loopStartBeats, clip.loopEndBeats - clip.loopStartBeats);
+    return at >= 0.0 && at <= clip.lengthBeats ? std::optional(at) : std::nullopt;
+}
+
+MidiClipLanes::Timeline ClipEditorView::laneTimeline(const TrackRef& track, const MidiClip& clip) const
+{
+    const auto bounds = shownBounds(clip);
+    MidiClipLanes::Timeline timeline;
+    timeline.xOf = [this](const double beat) { return beatToX(beat); };
+    timeline.beatAt = [this](const float x) { return xToBeat(x); };
+    timeline.snap = [this](const double beat) { return snapBeat(beat); };
+    timeline.drawGrid = [this](ImDrawList* list, const ImVec2 min, const ImVec2 max) { drawBeats(list, min, max); };
+    timeline.gridStep = gridBeats_ > 0.0 ? gridBeats_ : 0.25;
+    timeline.gridOrigin = gridOrigin_;
+    timeline.beatSeconds = beatSeconds(studio_.engine(), clip);
+    timeline.beatsPerBar = std::max(1, static_cast<int>(std::lround(studio_.engine().beatsPerBar())));
+    timeline.playing = playingBeat(track, clip);
+    timeline.from = bounds.playStart;
+    timeline.to = bounds.playEnd;
+    timeline.looping = bounds.looping;
+    timeline.loopStart = bounds.loopStart;
+    timeline.loopEnd = bounds.loopEnd;
+    return timeline;
 }
 
 void ClipEditorView::playKey(const int note, const bool on)
@@ -457,12 +547,25 @@ void ClipEditorView::drawMidiToolbar(const TrackRef& track, const MidiClip& clip
     ImGui::TextDisabled("%s", L("Longueur", "Length"));
     ImGui::SameLine();
     auto length = static_cast<float>(clip.lengthBeats);
-    if (ui::dragNumber("##length", &length, 0.25f, 0.25f, 1024.0f, L("%.2f temps", "%.2f beats"), dp(96.0f))) {
+    const auto longer = ui::dragNumber("##length", &length, 0.25f, 0.25f, 1024.0f, L("%.2f temps", "%.2f beats"), dp(96.0f));
+    if (ImGui::IsItemActivated())
+        lengthDrag_ = engine.beginMidiEdit(track.midiId, clip.id);
+    if (longer) {
         const auto beats = std::max(0.25, static_cast<double>(length));
-        const auto loopEnd = clip.loopEndBeats > 0.0 ? std::min(clip.loopEndBeats, beats) : beats;
-        (void) engine.setMidiClipTimelineBounds(track.midiId, clip.id, beats, std::min(clip.playStartBeats, beats - 0.25), beats,
-                                                std::min(clip.loopStartBeats, loopEnd - 0.25), loopEnd, clip.looping);
+        const auto now = clipBounds(clip);
+        if (clip.launcherScene < 0) {
+            // Its right edge: further than its loop, it repeats.
+            (void) engine.setMidiClipTimelineBounds(track.midiId, clip.id, beats, 0.0, beats, now.loopStart, now.loopEnd, now.looping);
+        } else {
+            const auto loopEnd = clip.loopEndBeats > 0.0 ? std::min(clip.loopEndBeats, beats) : beats;
+            (void) engine.setMidiClipTimelineBounds(track.midiId, clip.id, beats, std::min(clip.playStartBeats, beats - 0.25), beats,
+                                                    std::min(clip.loopStartBeats, loopEnd - 0.25), loopEnd, clip.looping);
+        }
         studio_.markDirty();
+    }
+    if (lengthDrag_ && !ImGui::IsItemActive()) {
+        lengthDrag_ = false;
+        (void) engine.endMidiEdit();
     }
     ImGui::SameLine();
     auto looping = clip.looping;
@@ -531,6 +634,14 @@ void ClipEditorView::drawMidiToolbar(const TrackRef& track, const MidiClip& clip
     ui::tooltip(L("Appliquer un traitement MIDI (mode Traitements) : variations, décalages, swing… avant / après à l'écoute",
                   "Apply a MIDI processing (Processings mode): variations, offsets, swing… before / after by ear"));
 
+    // The clip's automation, under the notes.
+    ImGui::SameLine(0.0f, dp(2.0f));
+    (void) ui::toggle(MidiClipLanes::automated(clip) ? L("Automation \xe2\x97\x8f###midiLanes", "Automation \xe2\x97\x8f###midiLanes")
+                                                     : L("Automation###midiLanes", "Automation###midiLanes"),
+                      &state_.midiClipLanes, p.modulation, ImVec2(0.0f, 0.0f),
+                      L("Les courbes d'automation du clip, sous ses notes : volume, panoramique, potards de la piste (\xe2\x97\x8f : il en a)",
+                        "The clip's automation curves, under its notes: volume, pan, the track's knobs (\xe2\x97\x8f: it has some)"));
+
     ui::toolbarSeparator();
     ImGui::BeginDisabled(selection_.empty());
     if (ui::iconButton(icon::grid, L("Quantifier la sélection (Q)", "Quantise the selection (Q)"))) {
@@ -538,7 +649,7 @@ void ClipEditorView::drawMidiToolbar(const TrackRef& track, const MidiClip& clip
         for (const auto& note : clip.notes)
             if (selection_.contains(note.id))
                 (void) engine.updateMidiNote(track.midiId, clip.id, note.id, note.noteNumber,
-                                             std::max(0.0, std::round(note.startBeats / std::max(1.0e-3, gridBeats_)) * gridBeats_),
+                                             startIn(clip, gridOrigin_ + std::round((note.startBeats - gridOrigin_) / std::max(1.0e-3, gridBeats_)) * gridBeats_),
                                              note.durationBeats, note.velocity);
         (void) engine.endMidiEdit();
         studio_.markDirty();
@@ -605,7 +716,7 @@ void ClipEditorView::drawNoteBar(const TrackRef& track, const MidiClip& clip)
         for (std::size_t index = 0; index < picked.size(); ++index) {
             auto note = picked[index];
             change(note, index);
-            (void) engine.updateMidiNote(track.midiId, clip.id, note.id, std::clamp(note.noteNumber, 0, 127), std::max(0.0, note.startBeats),
+            (void) engine.updateMidiNote(track.midiId, clip.id, note.id, std::clamp(note.noteNumber, 0, 127), startIn(clip, note.startBeats),
                                          std::max(1.0 / 64.0, note.durationBeats), std::clamp(note.velocity, 1.0f / 127.0f, 1.0f));
         }
         (void) engine.endMidiEdit();
@@ -763,10 +874,17 @@ void ClipEditorView::drawMidi(const TrackRef& track, const MidiClip& clip)
         selection_.clear();
         scrollBeats_ = -0.25;
         scrollY_ = -1.0f;
+        lanes_.forget();
         (void) engine.setLiveMidiTrack(track.midiId);
     }
+    gridOrigin_ = gridOrigin(clip);
     drawMidiToolbar(track, clip);
-    drawNoteBar(track, clip);
+    // The values picked, in one row: the notes', or the points' of the
+    // automation lane clicked last.
+    if (!state_.midiClipLanes)
+        lanes_.release();
+    if (!lanes_.focused() || !lanes_.drawBar(track, clip, laneTimeline(track, clip)))
+        drawNoteBar(track, clip);
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGui::PushStyleColor(ImGuiCol_ChildBg, p.bg0);
@@ -801,13 +919,21 @@ void ClipEditorView::drawMidi(const TrackRef& track, const MidiClip& clip)
     const auto velocityHeight = state_.velocityLaneHeight > 0.0f
                                     ? std::clamp(dp(state_.velocityLaneHeight), dp(72.0f), std::max(dp(72.0f), size.y * 0.6f))
                                     : usualLane;
+    // Under it, the clip's automation: as tall as its rows need or as
+    // dragged, the notes keeping their room.
+    const auto rowsShown = state_.midiClipLanes ? lanes_.rows(clip).size() : 0;
+    const auto roomForLanes = std::max(0.0f, size.y - rulerHeight - velocityHeight - splitter * 2.0f - dp(80.0f));
+    const auto lanesHeight = rowsShown == 0 ? 0.0f
+                             : state_.midiClipLanesHeight > 0.0f
+                                 ? std::clamp(dp(state_.midiClipLanesHeight), std::min(dp(28.0f), roomForLanes), roomForLanes)
+                                 : std::min(dp(52.0f) * static_cast<float>(rowsShown), std::min(roomForLanes, std::max(dp(52.0f), size.y * 0.32f)));
+    const auto lanesTop = origin.y + size.y - lanesHeight;
+    const auto noteLaneBottom = lanesHeight > 0.0f ? lanesTop - splitter : lanesTop;
     gridMin_ = ImVec2(keysRight + rowsBandWidth, origin.y + rulerHeight);
-    gridMax_ = ImVec2(origin.x + size.x, origin.y + size.y - velocityHeight - splitter);
+    gridMax_ = ImVec2(origin.x + size.x, noteLaneBottom - velocityHeight - splitter);
     const ImVec2 laneMin(gridMin_.x, gridMax_.y + splitter);
-    const ImVec2 laneMax(gridMax_.x, origin.y + size.y);
+    const ImVec2 laneMax(gridMax_.x, noteLaneBottom);
     const auto rowH = dp(rowHeight_);
-    // As the launcher plays it now.
-    const auto spb = 60.0 / std::max(1.0, engine.tempoNow());
     const auto colour = theme::fromArgb(clip.colour != 0 ? clip.colour : 0xff4fd3aeu);
 
     // First view: the notes in the middle, or C4.
@@ -859,15 +985,7 @@ void ClipEditorView::drawMidi(const TrackRef& track, const MidiClip& clip)
     }
     // Columns.
     const auto ppb = pixelsPerBeat_ * ImGui::GetStyle().FontScaleDpi;
-    auto step = gridBeats_ > 0.0 ? gridBeats_ : 0.25;
-    while (step * ppb < 6.0)
-        step *= 2.0;
-    for (auto beat = std::floor(xToBeat(gridMin_.x) / step) * step; beat < xToBeat(gridMax_.x); beat += step) {
-        const auto x = beatToX(beat);
-        const auto bar = std::abs(std::fmod(beat, studio_.engine().beatsPerBar())) < 1.0e-6;
-        const auto whole = std::abs(beat - std::round(beat)) < 1.0e-6;
-        list->AddLine(ImVec2(x, gridMin_.y), ImVec2(x, gridMax_.y), bar ? p.lineStrong : whole ? p.gridStrong : p.grid);
-    }
+    drawBeats(list, gridMin_, gridMax_);
     // Each C's name at the grid's left edge, where the notes are.
     if (rowH >= dp(7.0f)) {
         ImGui::PushFont(theme::boldFont(), ui::currentFontBase() * 0.68f);
@@ -881,14 +999,14 @@ void ClipEditorView::drawMidi(const TrackRef& track, const MidiClip& clip)
         ImGui::PopFont();
     }
     // Outside the clip, shaded; the loop, marked.
-    const auto clipEnd = beatToX(clip.lengthBeats);
+    const auto bounds = shownBounds(clip);
+    const auto clipEnd = beatToX(bounds.length);
     list->AddRectFilled(ImVec2(clipEnd, gridMin_.y), gridMax_, IM_COL32(0, 0, 0, 90));
     list->AddRectFilled(gridMin_, ImVec2(beatToX(0.0), gridMax_.y), IM_COL32(0, 0, 0, 90));
     list->AddLine(ImVec2(clipEnd, gridMin_.y), ImVec2(clipEnd, gridMax_.y), theme::alpha(colour, 0.9f), dp(1.5f));
     {
         // What it plays: before its start and after its stop dimmed, its
         // loop tinted.
-        const auto bounds = shownBounds(clip);
         if (bounds.playStart > 0.0)
             list->AddRectFilled(ImVec2(beatToX(0.0), gridMin_.y), ImVec2(beatToX(bounds.playStart), gridMax_.y), IM_COL32(0, 0, 0, 55));
         if (bounds.playEnd < bounds.length)
@@ -1273,7 +1391,7 @@ void ClipEditorView::drawMidi(const TrackRef& track, const MidiClip& clip)
             selection_.erase(removed);
             under = nullptr;
         } else {
-            const auto start = std::max(0.0, gridBeats_ > 0.0 && ui::snapping(state_.pianoRollSnap) ? std::floor(mouseBeat / gridBeats_) * gridBeats_ : mouseBeat);
+            const auto start = mouseBeat >= 0.0 ? std::max(0.0, gridStart(mouseBeat)) : startIn(clip, gridStart(mouseBeat));
             beginEdit();
             const auto id = engine.addMidiNote(track.midiId, clip.id, mouseNote, start, lastLength_, defaultVelocity_);
             endEdit();
@@ -1344,7 +1462,8 @@ void ClipEditorView::drawMidi(const TrackRef& track, const MidiClip& clip)
                     auto deltaBeats = snapBeat(lead->second.startBeats + (mouseBeat - dragStartBeat_)) - lead->second.startBeats;
                     auto deltaNote = mouseNote - dragStartNote_;
                     for (const auto& [id, origin] : origins_) {
-                        deltaBeats = std::max(deltaBeats, -origin.startBeats);
+                        if (clip.launcherScene >= 0)
+                            deltaBeats = std::max(deltaBeats, -origin.startBeats);
                         deltaNote = std::clamp(deltaNote, -origin.noteNumber, 127 - origin.noteNumber);
                     }
                     for (const auto& [id, origin] : origins_)
@@ -1399,6 +1518,13 @@ void ClipEditorView::drawMidi(const TrackRef& track, const MidiClip& clip)
     // Notes (read again: this frame may have changed them).
     const auto* current = findMidiClip(engine, track.midiId, clip.id);
     const auto& notes = current != nullptr ? current->notes : clip.notes;
+    const auto heard = [&bounds](const MidiNote& note) {
+        const auto stop = note.startBeats + note.durationBeats;
+        const auto firstEnd = bounds.looping ? std::min(bounds.playEnd, bounds.loopEnd) : bounds.playEnd;
+        return (note.startBeats < firstEnd - 1.0e-9 && stop > bounds.playStart + 1.0e-9)
+               || (bounds.looping && bounds.loopEnd < bounds.playEnd - 1.0e-9 && note.startBeats < bounds.loopEnd - 1.0e-9
+                   && stop > bounds.loopStart + 1.0e-9);
+    };
     for (const auto& note : notes) {
         const auto x0 = beatToX(note.startBeats);
         const auto x1 = std::max(x0 + 3.0f, beatToX(note.startBeats + note.durationBeats));
@@ -1409,6 +1535,9 @@ void ClipEditorView::drawMidi(const TrackRef& track, const MidiClip& clip)
         auto fill = theme::mix(theme::mix(colour, p.bg0 | 0xff000000u, 0.55f), colour, 0.35f + 0.65f * note.velocity);
         if (curveMode)
             fill = theme::alpha(fill, 0.45f);
+        // Hidden by the clip's edges, or past its loop: there, not heard.
+        if (!heard(note))
+            fill = theme::alpha(fill, 0.3f);
         list->AddRectFilled(ImVec2(x0 + 0.5f, y0 + 1.0f), ImVec2(x1 - 0.5f, y0 + rowH - 1.0f), selected ? theme::brighter(fill, 0.25f) : fill,
                             dp(2.0f));
         // The note's gain along it, a thin line in its body.
@@ -1467,27 +1596,9 @@ void ClipEditorView::drawMidi(const TrackRef& track, const MidiClip& clip)
         list->AddRectFilled(a, b, theme::alpha(p.accent, 0.08f));
         list->AddRect(a, b, theme::alpha(p.accent, 0.7f));
     }
-    // Playhead: where the launcher plays this clip (a clip of the launcher,
-    // from its own start, as a stop and a play start it again), or where
-    // the arrangement does (a clip of the arrangement, while it plays).
-    std::optional<double> playing;
-    if (engine.isPlaying()) {
-        if (clip.launcherScene >= 0) {
-            if (studio_.playingScene(track) == clip.launcherScene)
-                playing = clip.playStartBeats + engine.midiLauncherClipPositionSeconds(track.midiId) / spb;
-        } else if (engine.arrangementPlaybackEnabled()) {
-            playing = engine.beatAtTime(engine.position()) - clip.startBeats;
-        }
-        if (playing && clip.looping && clip.loopEndBeats > clip.loopStartBeats && *playing > clip.loopEndBeats)
-            playing = clip.loopStartBeats + std::fmod(*playing - clip.loopStartBeats, clip.loopEndBeats - clip.loopStartBeats);
-    }
-    if (playing) {
-        const auto local = *playing;
-        if (local >= 0.0 && local <= clip.lengthBeats) {
-            const auto x = beatToX(local);
-            list->AddLine(ImVec2(x, gridMin_.y), ImVec2(x, gridMax_.y), p.play, dp(1.0f));
-        }
-    }
+    // Playhead: where it plays, in its content.
+    if (const auto playing = playingBeat(track, clip))
+        list->AddLine(ImVec2(beatToX(*playing), gridMin_.y), ImVec2(beatToX(*playing), gridMax_.y), p.play, dp(1.0f));
     // Hover hint: the note under the pointer.
     if (hovered && drag_ == Drag::none)
         list->AddRectFilled(ImVec2(gridMin_.x, noteToY(mouseNote)), ImVec2(gridMin_.x + dp(3.0f), noteToY(mouseNote) + rowH), p.accent);
@@ -1532,8 +1643,9 @@ void ClipEditorView::drawMidi(const TrackRef& track, const MidiClip& clip)
     auto labelStep = 1.0;
     while (labelStep * ppb < 34.0)
         labelStep *= 2.0;
-    for (auto beat = std::floor(xToBeat(gridMin_.x) / labelStep) * labelStep; beat < xToBeat(gridMax_.x); beat += labelStep) {
-        const auto x = beatToX(beat);
+    for (auto beat = std::floor((xToBeat(gridMin_.x) - gridOrigin_) / labelStep) * labelStep; gridOrigin_ + beat < xToBeat(gridMax_.x);
+         beat += labelStep) {
+        const auto x = beatToX(gridOrigin_ + beat);
         char text[24];
         // Before the clip too, as the audio editor counts them: -1, -2…
         // (dimmer).
@@ -1616,6 +1728,43 @@ void ClipEditorView::drawMidi(const TrackRef& track, const MidiClip& clip)
         for (auto dot = -2; dot <= 2; ++dot)
             list->AddCircleFilled(ImVec2(gridMin_.x + (gridMax_.x - gridMin_.x) * 0.5f + static_cast<float>(dot) * dp(6.0f), y), dp(1.5f),
                                   hot ? p.accent : p.textFaint);
+    }
+
+    // The clip's automation, under the lane; the bar between them dragged as
+    // the one above.
+    if (lanesHeight > 0.0f) {
+        ImGui::SetCursorScreenPos(ImVec2(origin.x, noteLaneBottom));
+        ImGui::InvisibleButton("##automationSplitter", ImVec2(std::max(1.0f, size.x), splitter));
+        const auto hot = ImGui::IsItemHovered() || ImGui::IsItemActive();
+        if (hot)
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+        if (ImGui::IsItemActive() && io.MouseDelta.y != 0.0f)
+            state_.midiClipLanesHeight = std::max(20.0f, (lanesHeight - io.MouseDelta.y) / dp(1.0f));
+        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+            state_.midiClipLanesHeight = 0.0f;
+        ui::tooltip(L("Glisser : agrandir ou réduire l'automation du clip · double-clic : sa taille de base",
+                      "Drag: make the clip's automation taller or shorter · double click: its usual size"));
+        const auto y = noteLaneBottom + splitter * 0.5f;
+        list->AddLine(ImVec2(origin.x, y), ImVec2(origin.x + size.x, y), hot ? p.accent : p.line, hot ? dp(2.0f) : dp(1.0f));
+        if (const auto* now = findMidiClip(engine, track.midiId, clip.id))
+            lanes_.draw(track, *now, laneTimeline(track, *now), ImVec2(origin.x, lanesTop), ImVec2(gridMin_.x, lanesTop),
+                        ImVec2(gridMax_.x, origin.y + size.y));
+        // The wheel there: along, or zoomed (Ctrl), as over the notes.
+        if (io.MouseWheel != 0.0f && ImGui::IsMouseHoveringRect(ImVec2(gridMin_.x, lanesTop), ImVec2(gridMax_.x, origin.y + size.y))
+            && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
+            const auto before = xToBeat(io.MousePos.x);
+            if (io.KeyCtrl) {
+                pixelsPerBeat_ = std::clamp(pixelsPerBeat_ * (io.MouseWheel > 0.0f ? 1.15f : 1.0f / 1.15f), 1.0e-6f, 600.0f);
+                scrollBeats_ = before - static_cast<double>(io.MousePos.x - gridMin_.x) / (pixelsPerBeat_ * ImGui::GetStyle().FontScaleDpi);
+            } else {
+                scrollBeats_ -= io.MouseWheel * 40.0 / ppb;
+            }
+        }
+        // A click elsewhere gives the keys back to the notes.
+        if (lanes_.focused() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)
+            && ImGui::IsMouseHoveringRect(ImVec2(origin.x, origin.y), ImVec2(gridMax_.x, noteLaneBottom))
+            && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem))
+            lanes_.release();
     }
 
     // The lane under the notes: what it shows picked on its left (as
@@ -1762,13 +1911,20 @@ ClipEditorView::ClipBounds ClipEditorView::clipBounds(const MidiClip& clip)
     // inside where it plays.
     ClipBounds bounds;
     bounds.length = std::max(0.25, clip.lengthBeats);
+    bounds.looping = clip.looping;
+    if (clip.launcherScene < 0) {
+        bounds.playEnd = bounds.length;
+        const auto held = clip.loopEndBeats > clip.loopStartBeats;
+        bounds.loopStart = held ? clip.loopStartBeats : 0.0;
+        bounds.loopEnd = held ? clip.loopEndBeats : bounds.length;
+        return bounds;
+    }
     bounds.playStart = std::clamp(clip.playStartBeats, 0.0, std::max(0.0, bounds.length - 0.03125));
     bounds.playEnd = std::clamp(clip.playEndBeats > bounds.playStart ? clip.playEndBeats : bounds.length, bounds.playStart + 0.03125,
                                 bounds.length);
     bounds.loopStart = std::clamp(clip.loopStartBeats, bounds.playStart, std::max(bounds.playStart, bounds.playEnd - 0.03125));
     bounds.loopEnd = std::clamp(clip.loopEndBeats > bounds.loopStart ? clip.loopEndBeats : bounds.playEnd, bounds.loopStart + 0.03125,
                                 bounds.playEnd);
-    bounds.looping = clip.looping;
     return bounds;
 }
 
@@ -1786,6 +1942,15 @@ void ClipEditorView::commitBounds(const TrackRef& track, const MidiClip& clip, c
                                             bounds.loopEnd, bounds.looping);
     (void) engine.endMidiEdit();
     studio_.markDirty();
+    if (clip.launcherScene >= 0)
+        return;
+    // Its left edge moved: the content's beats count from it, the view stays
+    // on the music.
+    if (const auto* now = findMidiClip(engine, track.midiId, clip.id)) {
+        auto looped = clip;
+        app::clip_window::setLoop(looped, bounds.looping, bounds.loopStart, bounds.loopEnd);
+        scrollBeats_ += app::clip_window::shiftFor(looped, now->startBeats - clip.startBeats);
+    }
 }
 
 void ClipEditorView::drawClipBar(const TrackRef& track, const MidiClip& clip, const ImVec2 min, const ImVec2 max)
@@ -1807,7 +1972,16 @@ void ClipEditorView::drawClipBar(const TrackRef& track, const MidiClip& clip, co
     // Below: the clip, where it plays, its flags (the start pointing in,
     // the stop).
     const auto colour = theme::fromArgb(clip.colour != 0 ? clip.colour : 0xff4fd3aeu);
-    list->AddRectFilled(ImVec2(beatToX(0.0), loopBottom + dp(3.0f)), ImVec2(beatToX(shown.length), max.y - dp(3.0f)), p.bg3);
+    // (An arrangement clip's content goes on past its edges.)
+    const auto launched = clip.launcherScene >= 0;
+    auto contentFrom = 0.0;
+    auto contentTo = shown.length;
+    if (!launched)
+        for (const auto& note : clip.notes) {
+            contentFrom = std::min(contentFrom, note.startBeats);
+            contentTo = std::max(contentTo, note.startBeats + note.durationBeats);
+        }
+    list->AddRectFilled(ImVec2(beatToX(contentFrom), loopBottom + dp(3.0f)), ImVec2(beatToX(contentTo), max.y - dp(3.0f)), p.bg3);
     const auto startX = beatToX(shown.playStart);
     const auto stopX = beatToX(shown.playEnd);
     list->AddRectFilled(ImVec2(startX, loopBottom + dp(4.0f)), ImVec2(stopX, max.y - dp(4.0f)), theme::alpha(colour, 0.65f));
@@ -1833,6 +2007,13 @@ void ClipEditorView::drawClipBar(const TrackRef& track, const MidiClip& clip, co
                   : at > shown.loopStart && at < shown.loopEnd ? L("La boucle : glissez pour la déplacer ; clic droit : son menu",
                                                                    "The loop: drag to move it; right click: its menu")
                                                                : L("La boucle (clic droit : son menu)", "The loop (right click: its menu)");
+        else if (!launched)
+            tip = near(startX)  ? L("Bord gauche du clip : glissez-le, la musique reste à sa place",
+                                    "The clip's left edge: drag it, the music stays in its place")
+                  : near(stopX) ? L("Bord droit du clip : glissez-le ; plus loin que la boucle, elle se répète",
+                                    "The clip's right edge: drag it; further than the loop, it repeats")
+                                : L("Ce que le clip fait entendre, entre ses deux bords. Le reste est caché, pas effacé ; la boucle est au-dessus.",
+                                    "What the clip plays, between its two edges. The rest is hidden, not erased; the loop is above.");
         else
             tip = near(startX)  ? L("Début : où le clip commence à jouer. Glissez-le.", "Start: where the clip starts playing. Drag it.")
                   : near(stopX) ? L("Fin : où le clip s'arrête (sans boucle). Glissez-la, au-delà : le clip s'allonge.",
@@ -1865,16 +2046,26 @@ void ClipEditorView::drawClipBar(const TrackRef& track, const MidiClip& clip, co
         // On the grid (Alt: free), never before the clip's own start; the
         // loop inside where it plays, as the engine keeps it.
         auto d = clipBounds(clip);
-        const auto value = std::max(0.0, snapBeat(at));
+        const auto value = startIn(clip, snapBeat(at));
         const auto least = 0.03125;
+        const auto shortest = app::clip_window::shortestMidi;
         switch (boundsDrag_) {
         case BoundsDrag::playStart:
+            if (!launched) {
+                // (Not before the song's start.)
+                d.playStart = std::clamp(value, -clip.startBeats, std::max(-clip.startBeats, d.playEnd - shortest));
+                break;
+            }
             d.playStart = std::min(value, d.playEnd - least);
             d.loopStart = std::max(d.loopStart, d.playStart);
             if (d.loopEnd <= d.loopStart + least)
                 d.loopEnd = d.playEnd;
             break;
         case BoundsDrag::playEnd:
+            if (!launched) {
+                d.playEnd = d.length = std::max(value, shortest);
+                break;
+            }
             d.playEnd = std::max(value, d.playStart + least);
             d.length = std::max(d.length, d.playEnd);
             d.loopEnd = std::min(d.loopEnd, d.playEnd);
@@ -1883,17 +2074,22 @@ void ClipEditorView::drawClipBar(const TrackRef& track, const MidiClip& clip, co
             break;
         case BoundsDrag::loopStart:
             d.loopStart = std::min(value, d.loopEnd - least);
-            d.playStart = std::min(d.playStart, d.loopStart);
+            if (launched)
+                d.playStart = std::min(d.playStart, d.loopStart);
             break;
         case BoundsDrag::loopEnd:
             d.loopEnd = std::max(value, d.loopStart + least);
+            if (!launched)
+                break;
             d.playEnd = std::max(d.playEnd, d.loopEnd);
             d.length = std::max(d.length, d.playEnd);
             break;
         case BoundsDrag::loopMove: {
-            const auto start = std::max(0.0, snapBeat(boundsOrigin_ + (at - boundsGrab_)));
+            const auto start = startIn(clip, snapBeat(boundsOrigin_ + (at - boundsGrab_)));
             d.loopStart = start;
             d.loopEnd = start + boundsSpan_;
+            if (!launched)
+                break;
             d.playStart = std::min(d.playStart, d.loopStart);
             d.playEnd = std::max(d.playEnd, d.loopEnd);
             d.length = std::max(d.length, d.playEnd);
@@ -1908,9 +2104,9 @@ void ClipEditorView::drawClipBar(const TrackRef& track, const MidiClip& clip, co
                           : boundsDrag_ == BoundsDrag::playEnd ? d.playEnd
                           : boundsDrag_ == BoundsDrag::loopEnd ? d.loopEnd
                                                                : d.loopStart;
-        const auto bar = static_cast<int>(std::floor(edge / beatsPerBar + 1.0e-9));
         char text[48];
-        std::snprintf(text, sizeof(text), "%d.%d  (%.2f)", bar + 1, static_cast<int>(edge - bar * beatsPerBar + 1.0e-9) + 1, edge);
+        std::snprintf(text, sizeof(text), "%s  (%.2f)",
+                      clip_lanes::barsBeats(edge - gridOrigin_, static_cast<int>(std::lround(beatsPerBar)), true).toRawUTF8(), edge);
         ImGui::SetTooltip("%s", text);
     }
     if (ImGui::IsItemDeactivated() && boundsDrag_ != BoundsDrag::none) {
@@ -1933,32 +2129,42 @@ void ClipEditorView::drawClipBar(const TrackRef& track, const MidiClip& clip, co
         const auto picked = last > first;
         const auto grid = gridBeats_ > 0.0 ? gridBeats_ : 0.25;
         if (picked) {
-            first = std::floor(first / grid + 1.0e-9) * grid;
-            last = std::ceil(last / grid - 1.0e-9) * grid;
+            first = gridOrigin_ + std::floor((first - gridOrigin_) / grid + 1.0e-9) * grid;
+            last = gridOrigin_ + std::ceil((last - gridOrigin_) / grid - 1.0e-9) * grid;
         }
         if (ImGui::MenuItem(L("Boucle", "Loop"), nullptr, now.looping)) {
             now.looping = !now.looping;
             commitBounds(track, clip, now);
         }
         if (ImGui::MenuItem(L("Boucle sur les notes choisies", "Loop the picked notes"), nullptr, false, picked)) {
-            now.loopStart = std::max(0.0, first);
+            now.loopStart = startIn(clip, first);
             now.loopEnd = last;
             now.looping = true;
-            now.playStart = std::min(now.playStart, now.loopStart);
-            now.playEnd = std::max(now.playEnd, now.loopEnd);
-            now.length = std::max(now.length, now.playEnd);
+            if (launched) {
+                now.playStart = std::min(now.playStart, now.loopStart);
+                now.playEnd = std::max(now.playEnd, now.loopEnd);
+                now.length = std::max(now.length, now.playEnd);
+            }
             commitBounds(track, clip, now);
         }
         if (ImGui::MenuItem(L("Jouer les notes choisies seules", "Play the picked notes alone"), nullptr, false, picked)) {
-            now.playStart = now.loopStart = std::max(0.0, first);
-            now.playEnd = now.loopEnd = last;
-            now.length = std::max(now.length, now.playEnd);
+            now.playStart = std::max(first, launched ? 0.0 : -clip.startBeats);
+            now.playEnd = last;
+            if (launched) {
+                now.loopStart = now.playStart;
+                now.loopEnd = now.playEnd;
+                now.length = std::max(now.length, now.playEnd);
+            }
             commitBounds(track, clip, now);
         }
         if (ImGui::MenuItem(L("Tout le clip joue", "The whole clip plays"))) {
             now.playStart = 0.0;
             now.playEnd = now.length;
-            if (!now.looping) {
+            if (!launched) {
+                // Out to all that its edges hide, by whole beats.
+                now.playStart = std::max(std::floor(contentFrom + 1.0e-9), -clip.startBeats);
+                now.playEnd = std::ceil(contentTo - 1.0e-9);
+            } else if (!now.looping) {
                 now.loopStart = 0.0;
                 now.loopEnd = now.length;
             }
@@ -2337,8 +2543,8 @@ void ClipEditorView::pasteNotes(const TrackRef& track, const MidiClip& clip)
     // last ones copied or pasted.
     auto at = pasteNext_;
     if (gridHovered_)
-        at = gridBeats_ > 0.0 && ui::snapping(state_.pianoRollSnap) ? std::floor(mouseBeat_ / gridBeats_) * gridBeats_ : mouseBeat_;
-    at = std::max(0.0, at);
+        at = gridStart(mouseBeat_);
+    at = startIn(clip, at);
     auto& engine = studio_.engine();
     std::set<std::uint64_t> pasted;
     (void) engine.beginMidiEdit(track.midiId, clip.id);
@@ -2623,7 +2829,7 @@ void ClipEditorView::humanise(const TrackRef& track, const MidiClip& clip)
     for (const auto& note : notes) {
         if (!selection_.empty() && !selection_.contains(note.id))
             continue;
-        const auto start = std::max(0.0, note.startBeats + soft() * humanTiming_ / 1'000.0 / beatSeconds(engine, clip, note.startBeats));
+        const auto start = startIn(clip, note.startBeats + soft() * humanTiming_ / 1'000.0 / beatSeconds(engine, clip, note.startBeats));
         const auto velocity = std::clamp(note.velocity * static_cast<float>(1.0 + soft() * humanVelocity_ / 100.0), 0.05f, 1.0f);
         const auto length = std::max(0.03, note.durationBeats * (1.0 + soft() * humanLength_ / 100.0));
         (void) engine.updateMidiNote(track.midiId, clip.id, note.id, note.noteNumber, start, length, velocity);
@@ -2635,7 +2841,8 @@ void ClipEditorView::humanise(const TrackRef& track, const MidiClip& clip)
 void ClipEditorView::handleMidiKeys(const TrackRef& track, const MidiClip& clip)
 {
     auto& io = ImGui::GetIO();
-    if (io.WantTextInput)
+    // (An automation lane clicked last has the keys: its points.)
+    if (io.WantTextInput || lanes_.focused())
         return;
     auto& engine = studio_.engine();
     const auto* current = findMidiClip(engine, track.midiId, clip.id);
@@ -2712,17 +2919,18 @@ void ClipEditorView::handleMidiKeys(const TrackRef& track, const MidiClip& clip)
         });
     if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true) && !selection_.empty())
         edit([&](const MidiNote& note) {
-            (void) engine.updateMidiNote(track.midiId, clip.id, note.id, note.noteNumber, std::max(0.0, note.startBeats - nudge),
+            (void) engine.updateMidiNote(track.midiId, clip.id, note.id, note.noteNumber, startIn(clip, note.startBeats - nudge),
                                          note.durationBeats, note.velocity);
         });
     if (!io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Q, false) && !selection_.empty())
         edit([&](const MidiNote& note) {
             (void) engine.updateMidiNote(track.midiId, clip.id, note.id, note.noteNumber,
-                                         std::max(0.0, std::round(note.startBeats / nudge) * nudge), note.durationBeats, note.velocity);
+                                         startIn(clip, gridOrigin_ + std::round((note.startBeats - gridOrigin_) / nudge) * nudge),
+                                         note.durationBeats, note.velocity);
         });
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_D, false) && !selection_.empty()) {
         auto first = 1.0e9;
-        auto last = 0.0;
+        auto last = -1.0e9;
         for (const auto& note : current->notes)
             if (selection_.contains(note.id)) {
                 first = std::min(first, note.startBeats);

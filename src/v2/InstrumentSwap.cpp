@@ -1,6 +1,7 @@
 #include "InstrumentSwap.h"
 
 #include <algorithm>
+#include <map>
 #include <set>
 #include <vector>
 
@@ -146,6 +147,114 @@ Result replace(Graph& graph, const Text& instrument)
             }
     }
     return Result::ok();
+}
+
+bool replaceWhole(Graph& graph, const std::function<void()>& put, const std::function<void()>& undo)
+{
+    auto instrument = graph.editorVoiceNodes();
+    if (const auto one = playing(graph); one != 0)
+        instrument.insert(one);
+    const auto cables = graph.editorConnections();
+    std::set<std::uint64_t> boundaries;
+    std::map<std::uint64_t, Text> types;
+    for (const auto& node : graph.editorNodes()) {
+        types[node.id] = node.typeKey;
+        if (node.boundary)
+            boundaries.insert(node.id);
+    }
+    const auto card = [&](const std::uint64_t id) { return !boundaries.contains(id) && !instrument.contains(id); };
+    // The effects its sound goes through, the MIDI cards its notes come
+    // through, and what only drives those.
+    std::set<std::uint64_t> kept;
+    for (auto grown = true; grown;) {
+        grown = false;
+        for (const auto& cable : cables) {
+            if (cable.kind == audioKind && card(cable.destination) && (instrument.contains(cable.source) || kept.contains(cable.source)))
+                grown = kept.insert(cable.destination).second || grown;
+            if (cable.kind == midiKind && card(cable.source) && (instrument.contains(cable.destination) || kept.contains(cable.destination)))
+                grown = kept.insert(cable.source).second || grown;
+            if (cable.kind != audioKind && cable.kind != midiKind && card(cable.source) && kept.contains(cable.destination))
+                grown = kept.insert(cable.source).second || grown;
+        }
+    }
+    const auto copied = kept.empty() ? base::Value() : graph.editorCopy({ kept.begin(), kept.end() });
+    const auto* saved = copied.getProperty("nodes", {}).getArray();
+    put();
+    if (saved == nullptr || saved->isEmpty())
+        return true;
+    const auto added = graph.editorPaste(copied, { 0.7f, 0.5f });
+    if (added.size() != static_cast<std::size_t>(saved->size())) {
+        undo();
+        return false;
+    }
+    // Which card is which now, and the ends of the new graph.
+    std::map<std::uint64_t, std::uint64_t> now;
+    for (std::size_t index = 0; index < added.size(); ++index)
+        now[static_cast<std::uint64_t>(static_cast<std::int64_t>((*saved)[static_cast<int>(index)].getProperty("id", 0)))] = added[index];
+    std::map<Text, std::uint64_t> ends;
+    std::set<std::uint64_t> newEnds;
+    for (const auto& node : graph.editorNodes())
+        if (node.boundary) {
+            ends.emplace(node.typeKey, node.id);
+            newEnds.insert(node.id);
+        }
+    const std::set<std::uint64_t> pasted(added.begin(), added.end());
+    std::vector<Graph::EditorConnection> toOutput, fromNotes;
+    for (const auto& cable : graph.editorConnections()) {
+        if (pasted.contains(cable.source) || pasted.contains(cable.destination))
+            continue;
+        if (cable.kind == audioKind && newEnds.contains(cable.destination))
+            toOutput.push_back(cable);
+        if (cable.kind == midiKind && newEnds.contains(cable.source))
+            fromNotes.push_back(cable);
+    }
+    const auto joined = [&graph](const std::uint64_t from, const std::uint64_t fromPort, const std::uint64_t to, const std::uint64_t toPort) {
+        return graph.editorConnect(from, fromPort, to, toPort).isEmpty();
+    };
+    auto good = !toOutput.empty();
+    auto sound = false; // through the effects
+    auto direct = false; // beside them
+    auto notes = false;
+    for (const auto& cable : cables) {
+        const auto from = kept.contains(cable.source);
+        const auto to = kept.contains(cable.destination);
+        sound = sound || (cable.kind == audioKind && to && instrument.contains(cable.source));
+        direct = direct || (cable.kind == audioKind && instrument.contains(cable.source) && boundaries.contains(cable.destination));
+        notes = notes || (cable.kind == midiKind && from && instrument.contains(cable.destination));
+    }
+    if (sound && !direct)
+        for (const auto& cable : toOutput)
+            (void) graph.editorDisconnect(cable.source, cable.sourcePort, cable.destination, cable.destinationPort);
+    if (notes)
+        for (const auto& cable : fromNotes)
+            (void) graph.editorDisconnect(cable.source, cable.sourcePort, cable.destination, cable.destinationPort);
+    std::set<std::pair<std::uint64_t, std::uint64_t>> fed, given;
+    for (const auto& cable : cables) {
+        const auto from = kept.contains(cable.source);
+        const auto to = kept.contains(cable.destination);
+        if (from == to)
+            continue;
+        if (to && cable.kind == audioKind && instrument.contains(cable.source)) {
+            // The new instrument's sound, where the old one's went in.
+            if (fed.emplace(cable.destination, cable.destinationPort).second)
+                for (const auto& end : toOutput)
+                    good = joined(end.source, end.sourcePort, now[cable.destination], cable.destinationPort) && good;
+        } else if (from && cable.kind == audioKind && boundaries.contains(cable.destination)) {
+            for (const auto& end : toOutput)
+                if (given.emplace(cable.source, end.destination).second)
+                    good = joined(now[cable.source], cable.sourcePort, end.destination, end.destinationPort) && good;
+        } else if (from && cable.kind == midiKind && instrument.contains(cable.destination)) {
+            for (const auto& end : fromNotes)
+                (void) joined(now[cable.source], cable.sourcePort, end.destination, end.destinationPort);
+        } else if (to && boundaries.contains(cable.source)) {
+            // The notes as they come in, a side chain's input.
+            if (const auto end = ends.find(types[cable.source]); end != ends.end())
+                (void) joined(end->second, cable.sourcePort, now[cable.destination], cable.destinationPort);
+        }
+    }
+    if (!good)
+        undo();
+    return good;
 }
 
 } // namespace cydaw::v2::instrument_swap

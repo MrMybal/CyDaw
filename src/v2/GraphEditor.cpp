@@ -40,17 +40,6 @@ constexpr float kKnobCellH = graph_layout::knobCellH;
 constexpr float kSocket = 5.0f;
 constexpr float kGridStep = 24.0f;
 
-cydaw::base::Text fold(const cydaw::base::Text& text)
-{
-    auto out = text.toLowerCase();
-    static const char* pairs[][2] = { { "é", "e" }, { "è", "e" }, { "ê", "e" }, { "ë", "e" }, { "à", "a" }, { "â", "a" },
-                                      { "ä", "a" }, { "î", "i" }, { "ï", "i" }, { "ô", "o" }, { "ö", "o" }, { "ù", "u" },
-                                      { "û", "u" }, { "ü", "u" }, { "ç", "c" } };
-    for (const auto& pair : pairs)
-        out = out.replace(cydaw::base::Text::fromUTF8(pair[0]), pair[1]);
-    return out;
-}
-
 ImU32 toImColour(const cydaw::base::Colour colour)
 {
     return IM_COL32(colour.getRed(), colour.getGreen(), colour.getBlue(), colour.getAlpha());
@@ -86,12 +75,6 @@ ImU32 GraphEditor::kindColour(const int kind)
         case 3: return p.modulation;
         default: return p.textDim;
     }
-}
-
-bool GraphEditor::simulatedHere(const GraphSlot& slot)
-{
-    simulated_ = inWorkshop() && studio_.simulatorActive() && &slot == studio_.workshopRoot();
-    return simulated_;
 }
 
 float GraphEditor::scale() const
@@ -138,6 +121,8 @@ void GraphEditor::draw()
     ioMenuId_ = ImGui::GetID("##ioMenu");
     cableMenuId_ = ImGui::GetID("##cableMenu");
     commentMenuId_ = ImGui::GetID("##commentMenu");
+    cableNameId_ = ImGui::GetID("##cableName");
+    functionNameId_ = ImGui::GetID("##functionName");
     std::optional<TrackRef> track;
     GraphSlot* slot = nullptr;
     if (inWorkshop()) {
@@ -171,8 +156,13 @@ void GraphEditor::draw()
         renamingComment_.reset();
         heldComment_.reset();
         heldPoint_.reset();
-        movingNodes_ = boxSelecting_ = false;
+        movingNodes_ = boxSelecting_ = finding_ = false;
+        hoveredSocket_.reset();
+        hoveredName_.reset();
+        namingCable_.reset();
+        renamingBoundary_.reset();
         addedRects_.clear();
+        panes_.clear();
         // What was listened to in the graph shown before is not any more.
         if (studio_.listening().slot != nullptr && studio_.listening().slot != slot)
             studio_.stopListening();
@@ -183,6 +173,7 @@ void GraphEditor::draw()
     }
     view_ = &views_[slot];
     drawToolbar(*slot, track);
+    functionBanner();
     if (!inWorkshop() && showDetails_) {
         const auto space = ImGui::GetContentRegionAvail();
         const auto width = std::min(dp(340.0f), space.x * 0.38f);
@@ -200,7 +191,9 @@ void GraphEditor::draw()
     } else drawCanvas(*slot, track);
     if (const auto popup = std::exchange(pendingPopup_, ImGuiID {}); popup != 0)
         ImGui::OpenPopup(popup);
-    searchPopup(*slot, track);
+    searchPopup(*slot);
+    functionNamePopup(*slot);
+    cableNamePopup(*slot);
     nodeContextMenu(*slot);
     newDeviceMenu(*slot, track);
     ioMenu(*slot);
@@ -208,6 +201,12 @@ void GraphEditor::draw()
     commentMenu(*slot);
     if (ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows))
         handleKeys(*slot);
+    if (std::exchange(pendingOwn_, false))
+        if (const auto own = studio_.makeWorkshopFunctionOwn(); own.failed())
+            refuse(own.getErrorMessage());
+    if (const auto take = std::exchange(pendingTake_, {}); take.isNotEmpty())
+        if (const auto taken = studio_.takeLibraryFunction(take); taken.failed())
+            refuse(taken.getErrorMessage());
     // Back out of devices, once the frame no longer draws their graphs.
     for (auto leave = std::exchange(pendingLeave_, 0); leave > 0; --leave)
         studio_.leaveWorkshopDevice();
@@ -273,17 +272,40 @@ void GraphEditor::addNode(const cydaw::base::Text& typeKey)
         const auto step = dp(28.0f) * static_cast<float>(addedInPlace_++ % 6);
         at = ImVec2(middle.x + step, middle.y + step);
     }
-    if (const auto id = slot->graph().editorAddNode(typeKey, worldToFraction(screenToWorld(at))); id != 0) {
+    if (const auto id = placeNode(*slot, typeKey, screenToWorld(at), std::nullopt); id != 0) {
         selection_ = { id };
         addedRects_.push_back({ at, ImVec2(at.x + size.x, at.y + size.y) });
     }
 }
 
-void GraphEditor::addBoundary(GraphSlot& slot, const cydaw::base::Text& typeKey, const bool input)
+std::uint64_t GraphEditor::placeNode(GraphSlot& slot, const cydaw::base::Text& key, const ImVec2 world, const std::optional<EditorConnection>& cable)
+{
+    auto& graph = slot.graph();
+    countNodeUse(studio_, key);
+    if (!app::GraphDocument::isFunctionKey(key)) {
+        if (!cable)
+            return graph.editorAddNode(key, worldToFraction(world));
+        insertOnCable(graph, key, *cable, world);
+        return selection_.size() == 1 ? *selection_.begin() : 0;
+    }
+    // A function may come from the library, or from another graph.
+    const app::GraphDocument::EditorGroup one(graph);
+    cydaw::base::Text error;
+    const auto id = studio_.insertFunction(slot, key, worldToFraction(world), error);
+    if (id != 0) {
+        selection_ = { id };
+        if (cable)
+            error = graph.editorSplice(id, *cable);
+    }
+    if (error.isNotEmpty())
+        refuse(error);
+    return id;
+}
+
+cydaw::base::Point<float> GraphEditor::boundaryPlace(const app::GraphDocument& graph, const bool input)
 {
     // At the edge of what is there: inputs on the left, outputs on the
     // right, under those of their side.
-    auto& graph = slot.graph();
     auto left = 1.0f;
     auto right = 0.0f;
     auto lowest = 0.0f;
@@ -298,8 +320,14 @@ void GraphEditor::addBoundary(GraphSlot& slot, const cydaw::base::Text& typeKey,
             found = true;
         }
     }
-    const cydaw::base::Point<float> at(input ? std::max(0.0f, left - (found ? 0.0f : 0.12f)) : std::min(0.95f, right + (found ? 0.0f : 0.12f)),
-                                found ? std::min(0.92f, lowest + 0.16f) : 0.3f);
+    return { input ? std::max(0.0f, left - (found ? 0.0f : 0.12f)) : right + (found ? 0.0f : 0.12f),
+             found ? lowest + 0.16f : 0.3f };
+}
+
+void GraphEditor::addBoundary(GraphSlot& slot, const cydaw::base::Text& typeKey, const bool input)
+{
+    auto& graph = slot.graph();
+    const auto at = boundaryPlace(graph, input);
     if (const auto id = graph.editorAddNode(typeKey, at); id != 0)
         selection_ = { id };
     else {
@@ -314,39 +342,16 @@ void GraphEditor::ioMenu(GraphSlot& slot)
         return;
     ImGui::TextDisabled("%s", L("Entrées et sorties du périphérique", "The device's inputs and outputs"));
     ImGui::Separator();
-    const auto widths = [&](const bool input) {
-        const auto key = [input](const int channels) {
-            return cydaw::base::Text(input ? "graph-audio-input-" : "graph-audio-output-") + cydaw::base::Text(channels);
-        };
-        if (ImGui::MenuItem("Mono"))
-            addBoundary(slot, key(1), input);
-        if (ImGui::MenuItem(L("Stéréo", "Stereo")))
-            addBoundary(slot, key(2), input);
-        for (const auto channels : { 3, 4, 5, 6, 8 })
-            if (ImGui::MenuItem((cydaw::base::Text(channels) + ui::Ls(" canaux", " channels")).toRawUTF8()))
-                addBoundary(slot, key(channels), input);
-    };
-    if (ImGui::BeginMenu(L("Entrée audio", "Audio input"))) {
-        widths(true);
+    if (ImGui::BeginMenu(L("Ajouter une entrée", "Add an input"))) {
+        boundaryItems(slot, true);
         ImGui::EndMenu();
     }
-    ui::tooltip(L("Une de plus pour un sidechain, ou plusieurs sons à mélanger.", "One more for a sidechain, or several sounds to mix."));
-    if (ImGui::BeginMenu(L("Sortie audio", "Audio output"))) {
-        widths(false);
+    ui::tooltip(L("Une prise sur la carte du périphérique : un sidechain, plusieurs sons à mélanger, un LFO ou une macro de l'extérieur.",
+                  "A socket on the device's card: a sidechain, several sounds to mix, an LFO or a macro from outside."));
+    if (ImGui::BeginMenu(L("Ajouter une sortie", "Add an output"))) {
+        boundaryItems(slot, false);
         ImGui::EndMenu();
     }
-    ImGui::Separator();
-    if (ImGui::MenuItem(L("Entrée MIDI", "MIDI input")))
-        addBoundary(slot, "graph-midi-input", true);
-    if (ImGui::MenuItem(L("Sortie MIDI", "MIDI output")))
-        addBoundary(slot, "graph-midi-output", false);
-    ImGui::Separator();
-    if (ImGui::MenuItem(L("Entrée de contrôle (valeur, LFO…)", "Control input (value, LFO…)")))
-        addBoundary(slot, "graph-value-input", true);
-    ui::tooltip(L("Une prise sur la carte du périphérique, où brancher un LFO ou une macro de l'extérieur.",
-                  "A socket on the device's card, to plug an LFO or a macro in from outside."));
-    if (ImGui::MenuItem(L("Sortie de contrôle", "Control output")))
-        addBoundary(slot, "graph-value-output", false);
     ImGui::EndPopup();
 }
 
@@ -374,6 +379,7 @@ void GraphEditor::newDeviceMenu(GraphSlot& slot, const std::optional<TrackRef>& 
     if (ImGui::MenuItem(L("Réunir les cartes choisies en un périphérique", "Make one device of the cards picked"), "Ctrl+G"))
         groupSelection(slot);
     ImGui::EndDisabled();
+    functionMenu(slot);
     if (!inWorkshop() && track) {
         if (track->midi && ImGui::MenuItem(L("Éditer l'instrument dans l'atelier", "Edit the instrument in the workshop"))) {
             state_.workshopRequest = WorkshopRequest { WorkshopRequest::Kind::trackDevice, *track, 0, {} };
@@ -484,7 +490,14 @@ void GraphEditor::drawToolbar(GraphSlot& slot, const std::optional<TrackRef>& tr
             ImGui::OpenPopup(ioMenuId_);
     }
     ImGui::SameLine(0.0f, dp(2.0f));
-    if (ui::iconButton(icon::grid, L("Ranger selon le signal (A)", "Arrange by signal flow (A)")))
+    if (ui::iconButton(icon::search, L("Trouver une carte (Ctrl+F)", "Find a card (Ctrl+F)"), finding_)) {
+        if (finding_)
+            closeFind(false);
+        else
+            openFind();
+    }
+    ImGui::SameLine(0.0f, dp(2.0f));
+    if (ui::iconButton(icon::grid, L("Ranger selon le signal, les cartes choisies ou toutes (A)", "Arrange by signal flow, the cards picked or all (A)")))
         arrangeCards(slot);
     ImGui::SameLine(0.0f, dp(2.0f));
     if (ui::iconButton(icon::fullScreen, L("Tout voir (F)", "Frame all (F)"))) {
@@ -631,6 +644,8 @@ void GraphEditor::drawCanvas(GraphSlot& slot, const std::optional<TrackRef>& tra
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGui::PushStyleColor(ImGuiCol_ChildBg, p.bg0);
+    if (std::exchange(focusCanvas_, false))
+        ImGui::SetNextWindowFocus();
     const auto open = ImGui::BeginChild("##graphCanvas", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None,
                                         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse
                                             | ImGuiWindowFlags_NoMove);
@@ -699,15 +714,11 @@ void GraphEditor::drawCanvas(GraphSlot& slot, const std::optional<TrackRef>& tra
     cyui::drawCanvasGrid({ canvasMin_, canvasMax_ }, cyui::CanvasView { { view_->scroll.x, view_->scroll.y }, s }, kGridStep);
     scene_.place({ canvasMin_, canvasMax_, view_->scroll, s });
 
-    // What plays through the cards: a track's, or the workshop's device as
-    // the simulator plays it (not the devices opened inside it).
-    levels_ = true;
-    if (track && !showingModulation_)
-        signals_.update(*track, slot);
-    else if (simulatedHere(slot))
-        signals_.updateSimulation(slot);
-    else
-        levels_ = false;
+    // What plays through the cards: a track's, or the workshop's device
+    // where it is played, the devices opened inside it too. (What the pointer
+    // was on last frame says which signals are looked at closer.)
+    followSignals(slot, track);
+    panes_.begin();
     modulated_ = graph.editorModulatedParameters();
 
     const auto mouse = ImGui::GetIO().MousePos;
@@ -733,6 +744,8 @@ void GraphEditor::drawCanvas(GraphSlot& slot, const std::optional<TrackRef>& tra
 
     drawComments(graph, list);
     drawWires(graph, list);
+    drawNames(graph, list);
+    hoveredSocket_.reset();
 
     // Cards, the selected ones on top. One being dragged is drawn wherever it
     // goes: off the canvas, its button gone, the drag would never end.
@@ -748,11 +761,13 @@ void GraphEditor::drawCanvas(GraphSlot& slot, const std::optional<TrackRef>& tra
         }
     for (const auto* card : stack_) {
         drawNode(graph, *card, list);
+        drawFlow(*card, list);
         drawSockets(graph, *card, list);
     }
     for (const auto* card : stack_)
         if (const auto& heard = studio_.listening(); heard.slot == &slot && heard.node == card->node->id)
             drawHeard(*card, list);
+    drawProbes(graph, list);
     findWireTarget(graph);
     if (wire_)
         drawHeldWire(graph, list);
@@ -760,13 +775,14 @@ void GraphEditor::drawCanvas(GraphSlot& slot, const std::optional<TrackRef>& tra
 
     if (dropped && dragged) {
         if (spliceTarget_)
-            insertOnCable(graph, *dragged, *spliceTarget_, screenToWorld(mouse));
-        else if (const auto id = graph.editorAddNode(*dragged, worldToFraction(screenToWorld(mouse))); id != 0)
+            (void) placeNode(slot, *dragged, screenToWorld(mouse), *spliceTarget_);
+        else if (const auto id = placeNode(slot, *dragged, screenToWorld(mouse), std::nullopt); id != 0)
             selection_ = { id };
     }
 
     if (showMinimap_)
         drawMinimap(list);
+    drawFind();
 
     // Empty graph: how to start.
     if (scene_.nodes().empty())
@@ -785,11 +801,15 @@ void GraphEditor::drawWires(app::GraphDocument& graph, ImDrawList* list)
     const auto now = static_cast<float>(ImGui::GetTime());
     auto flowing = false;
     auto flowIndex = 0;
+    const auto apart = hoveredWire_ != nullptr || (selectedWire_ && std::ranges::any_of(scene_.wires(), [this](const auto& wire) {
+        return !wire.named() && selectedWire_->sameEnds(*wire.cable);
+    })) || (!movingNodes_ && !selection_.empty() && selection_.size() * 3 < scene_.cards().size() + 3);
+    for (const auto passes : { false, true })
     for (const auto& wire : scene_.wires()) {
         const auto& cable = *wire.cable;
         if (cable.kind == 0)
             ++flowIndex;
-        if (!wire.visible)
+        if (!wire.visible || wire.named())
             continue;
         // In hand: drawn from where it is held.
         if (wire_ && wire_->taken && wire_->taken->sameEnds(cable))
@@ -801,22 +821,29 @@ void GraphEditor::drawWires(app::GraphDocument& graph, ImDrawList* list)
         const auto hovered = hoveredWire_ == &wire;
         const auto linked = selection_.contains(cable.source) || selection_.contains(cable.destination);
         const auto emphasised = selected || hovered || linked;
+        // The ones that matter over the others.
+        if (emphasised != passes)
+            continue;
         const auto base = kindColour(cable.kind);
-        auto colour = emphasised ? base : theme::alpha(base, 0.8f);
+        // Those of what is picked or pointed at come forward, the others step
+        // back.
+        const auto back = !emphasised && apart;
+        auto colour = emphasised ? base : theme::alpha(base, back ? 0.30f : 0.85f);
         // A sound's cable shows how loud it is: from -60 dB to full.
         const auto level = cable.kind == 0 && levels_ ? signals_.outputLevel(cable.source) : std::nullopt;
         const auto decibels = level ? 20.0f * std::log10(std::max({ level->left, level->right, 1.0e-6f })) : -120.0f;
         const auto loud = std::clamp((decibels + 60.0f) / 60.0f, 0.0f, 1.0f);
-        if (level && !emphasised)
+        if (level && !emphasised && !back)
             colour = theme::brighter(theme::alpha(base, 0.55f + 0.45f * loud), 0.25f * loud);
         const auto thickness = std::max(1.2f, (cable.kind == 0 ? 2.8f : 2.0f) * s) + (selected || hovered ? 1.2f : 0.0f);
         const auto draw = [&wire, list](const ImU32 with, const float width) {
             for (const auto& part : wire.curves)
                 list->AddBezierCubic(part.a, part.c1, part.c2, part.b, with, width);
         };
-        // A dark edge under each cable, so it reads over the cards' shadows.
+        // An edge of the canvas's colour under each cable: where two cross,
+        // one passes over the other.
         if (!far)
-            draw(IM_COL32(0, 0, 0, 120), thickness + std::max(2.0f, 2.5f * s));
+            draw(back ? theme::alpha(p.bg0, 0.6f) : p.bg0, thickness + std::max(3.0f, 4.0f * s));
         if (selected)
             draw(theme::alpha(p.text, 0.30f), thickness + 4.0f);
         if (spliceTarget_ && spliceTarget_->sameEnds(cable))
@@ -896,9 +923,13 @@ void GraphEditor::drawWires(app::GraphDocument& graph, ImDrawList* list)
                                                            + cydaw::base::Text(cydaw::base::roundToInt(cable.amount * 100.0f)) + " %"
                                                      : ui::Ls("Règle la valeur du bouton", "Sets the knob's value"))
                                         + "\n";
-            ImGui::SetTooltip("%s%s", what.toRawUTF8(),
+            ImGui::BeginTooltip();
+            readingTip({ cable.source, cable.sourcePort }, false, cable.kind);
+            ImGui::Text("%s%s", what.toRawUTF8(),
                               L("Glisser : le courber. Double-clic : ajouter un point. Alt+clic : couper. Clic droit : le menu",
                                 "Drag: bend it. Double click: add a point. Alt+click: cut. Right click: its menu"));
+            ImGui::TextDisabled("%s", L("P : garder son signal en vue", "P: keep its signal in view"));
+            ImGui::EndTooltip();
         }
     }
     if (flowing)
@@ -980,13 +1011,28 @@ void GraphEditor::drawSockets(app::GraphDocument& graph, const Card& card, ImDra
             if (ui::spotRecordingOn())
                 ui::recordSpot("socket:" + std::to_string(id) + ":" + std::to_string(port->id) + (inputs ? ":in" : ":out"));
             const auto hovered = ImGui::IsItemHovered();
-            if (inputs && ImGui::BeginPopupContextItem("##socketActions")) {
-                ImGui::TextDisabled("%s", port->name.toRawUTF8());
+            if (hovered)
+                hoveredSocket_ = std::pair { SocketRef { id, port->id }, inputs };
+            if (ImGui::BeginPopupContextItem("##socketActions")) {
+                ImGui::TextDisabled("%s", socket.label.c_str());
                 ImGui::Separator();
-                if (ImGui::MenuItem("Create Input"))
-                    promoteValue(graph, id, port->id, {}, true);
-                if (port->kind == 2 && ImGui::MenuItem("Create Variable"))
-                    promoteValue(graph, id, port->id, {}, false);
+                const auto probes = graph.editorProbes();
+                const auto watched = std::ranges::any_of(probes, [&](const auto& probe) { return probe.node == id && probe.port == port->id; });
+                if (port->kind < 3 && ImGui::MenuItem(L("Garder son signal en vue", "Keep its signal in view"), "P", watched))
+                    toggleProbe(graph, { id, port->id }, inputs);
+                if (!inputs && socket.cabled && ImGui::MenuItem(L("Dire ses câbles par un nom…", "Tell its cables by a name…"), "N"))
+                    for (const auto& cable : scene_.cables())
+                        if (cable.source == id && cable.sourcePort == port->id) {
+                            nameCable(cable);
+                            nameAll_ = true;
+                            break;
+                        }
+                if (inputs) {
+                    if (ImGui::MenuItem(L("En faire une entrée du graphe", "Make it an input of the graph")))
+                        promoteValue(graph, id, port->id, {}, true);
+                    if (port->kind == 2 && ImGui::MenuItem(L("En faire une variable", "Make it a variable")))
+                        promoteValue(graph, id, port->id, {}, false);
+                }
                 if (socket.cabled && ImGui::MenuItem(L("Couper ses câbles", "Cut its cables"), L("Alt+clic", "Alt+click")))
                     (void) graph.editorCutSocketCables(id, port->id, true);
                 ImGui::EndPopup();
@@ -995,10 +1041,7 @@ void GraphEditor::drawSockets(app::GraphDocument& graph, const Card& card, ImDra
             const auto big = wire_ ? fit == 1 || (wireTarget_ && *wireTarget_ == SocketRef { id, port->id }) : hovered;
             // Nothing for the cable in hand here: it steps back.
             const auto colour = wire_ && fit == 0 ? theme::alpha(kindColour(port->kind), 0.35f) : kindColour(port->kind);
-            list->AddCircleFilled(centre, radius + (big ? 1.5f : 0.0f), socket.cabled || big ? colour : p.bg0, 16);
-            list->AddCircle(centre, radius + (big ? 1.5f : 0.0f), colour, 16, std::max(1.0f, 1.4f * s));
-            if (port->channels > 1 && port->kind == 0)
-                list->AddCircleFilled(centre, radius * 0.38f, p.bg0, 10);
+            drawPin(list, *port, centre, radius + (big ? 1.5f : 0.0f), colour, socket.cabled || big, std::max(1.0f, 1.4f * s));
             if (ImGui::IsItemActivated() && !wire_) {
                 selectedWire_.reset();
                 // A fed input gives its cable; Ctrl takes all of a socket's,
@@ -1025,15 +1068,19 @@ void GraphEditor::drawSockets(app::GraphDocument& graph, const Card& card, ImDra
                 ImGui::BeginTooltip();
                 ImGui::TextColored(theme::vec(kindColour(port->kind)), "%s", socket.label.c_str());
                 const char* kinds[] = { "audio", "MIDI", L("contrôle", "control"), "transport" };
+                ImGui::SameLine();
                 ImGui::TextDisabled("%s%s", kinds[std::clamp(port->kind, 0, 3)],
                                     port->kind == 0 && port->channels > 1 ? (port->channels == 2 ? L(" stéréo", " stereo") : "") : "");
+                readingTip({ id, port->id }, inputs, port->kind);
+                if (port->kind < 3)
+                    ImGui::TextDisabled("%s", L("P : garder son signal en vue", "P: keep its signal in view"));
                 if (socket.cabled)
                     ImGui::TextDisabled("%s", L("Ctrl+glisser : déplacer ses câbles. Alt+clic : les couper",
                                                 "Ctrl+drag: move its cables. Alt+click: cut them"));
                 ImGui::EndTooltip();
             }
             // Labels inside the card.
-            if (s > 0.55f && !card.node->collapsed) {
+            if (s > 0.55f && !card.node->collapsed && card.content->shape != graph_layout::Shape::sign) {
                 ImGui::PushFont(nullptr, ui::currentFontBase() * std::clamp(view_->zoom, 0.6f, 1.4f) * 0.8f);
                 const auto textSize = ImGui::CalcTextSize(socket.label.c_str());
                 const auto x = inputs ? centre.x + radius + dp(4.0f) * view_->zoom
@@ -1041,6 +1088,7 @@ void GraphEditor::drawSockets(app::GraphDocument& graph, const Card& card, ImDra
                 list->AddText(ImVec2(x, centre.y - textSize.y * 0.5f), p.textDim, socket.label.c_str());
                 ImGui::PopFont();
             }
+            drawSocketValue(graph, card, socket, list);
             ImGui::PopID();
         }
     ImGui::PopID();
@@ -1263,7 +1311,10 @@ void GraphEditor::drawNode(app::GraphDocument& graph, const Card& layout, ImDraw
     auto& io = ImGui::GetIO();
     const auto selected = selection_.contains(node.id);
     const auto colour = node.boundary ? p.bg5 : toImColour(node.colour);
-    const auto rounding = 7.0f * s;
+    // The header says its family; its display and knobs keep its own colour.
+    const auto family = node.boundary ? p.bg5 : familyColour(node);
+    const auto sign = layout.content->shape == graph_layout::Shape::sign;
+    const auto rounding = (sign ? 10.0f : 7.0f) * s;
     const auto far = s < 0.35f;
     // What keeps the graph from being heard, when it comes from this card.
     const auto* slot = static_cast<const GraphSlot*>(currentGraph_);
@@ -1287,11 +1338,12 @@ void GraphEditor::drawNode(app::GraphDocument& graph, const Card& layout, ImDraw
     const auto body = node.boundary ? p.bg3 : p.bg2;
     list->AddRectFilled(layout.min, layout.max, body, rounding);
     list->AddRectFilled(layout.min, ImVec2(layout.max.x, layout.min.y + layout.headerHeight),
-                        theme::mix(node.bypassed ? p.bg5 : colour, body | 0xff000000u, node.boundary ? 0.3f : 0.55f), rounding,
-                        ImDrawFlags_RoundCornersTop);
+                        theme::mix(node.bypassed ? p.bg5 : family, body | 0xff000000u, node.boundary ? 0.3f : sign ? 0.78f : 0.5f), rounding,
+                        sign ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersTop);
     // The card's colour, as a band along the header's foot.
-    list->AddRectFilled(ImVec2(layout.min.x, layout.min.y + layout.headerHeight - 2.5f * s),
-                        ImVec2(layout.max.x, layout.min.y + layout.headerHeight), node.bypassed ? p.bg5 : colour);
+    if (!sign)
+        list->AddRectFilled(ImVec2(layout.min.x, layout.min.y + layout.headerHeight - 2.5f * s),
+                            ImVec2(layout.max.x, layout.min.y + layout.headerHeight), node.bypassed ? p.bg5 : family);
     const auto border = broken ? p.record : silent ? p.warn : selected ? p.accent : theme::alpha(p.lineStrong, 0.9f);
     list->AddRect(layout.min, layout.max, border, rounding, selected || broken || silent ? 1.8f : 1.0f);
 
@@ -1366,6 +1418,8 @@ void GraphEditor::drawNode(app::GraphDocument& graph, const Card& layout, ImDraw
         } else if (ImGui::IsItemDeactivated()) {
             renaming_.reset();
         }
+    } else if (sign) {
+        drawSign(layout, list, family);
     } else if (s > 0.24f) {
         ImGui::PushFont(theme::boldFont(), ui::currentFontBase() * 0.92f * std::clamp(view_->zoom, 0.3f, 1.5f));
         // A graph's own ends, said shortly: the card is narrow.
@@ -1389,7 +1443,14 @@ void GraphEditor::drawNode(app::GraphDocument& graph, const Card& layout, ImDraw
             ui::centredText(list, ImVec2(centre.x - r, centre.y - r), ImVec2(centre.x + r, centre.y + r), p.bg0, "!");
             textLeft += 2.0f * r + 5.0f * s;
         }
-        if (node.composite && !node.boundary) {
+        if (app::GraphDocument::isFunctionKey(node.typeKey)) {
+            // A function: its letter, slanted.
+            const auto extent = ImGui::CalcTextSize("f");
+            const ImVec2 foot(textLeft, textTop);
+            list->AddText(foot, theme::brighter(family, 0.6f), "f");
+            list->AddText(ImVec2(foot.x + extent.x * 0.9f, foot.y + extent.y * 0.18f), theme::brighter(family, 0.6f), "x");
+            textLeft += extent.x + ImGui::CalcTextSize("x").x + 5.0f * s;
+        } else if (node.composite && !node.boundary) {
             // A module: a small stack before its name.
             const auto icon = ImVec2(textLeft, textTop + ImGui::GetFontSize() * 0.15f);
             const auto box = ImGui::GetFontSize() * 0.55f;
@@ -1404,11 +1465,11 @@ void GraphEditor::drawNode(app::GraphDocument& graph, const Card& layout, ImDraw
         ImGui::PopFont();
     }
     // Its switch, then the fold.
-    if (!node.boundary && s > 0.45f) {
+    if (!node.boundary && !sign && s > 0.45f) {
         const auto buttonSize = layout.headerHeight * 0.72f;
         const auto top = layout.min.y + (layout.headerHeight - buttonSize) * 0.5f;
         ImGui::PushFont(nullptr, ui::currentFontBase() * 0.8f * fontScale);
-        if (showSwitch) {
+        if (showSwitch && layout.content->shape == graph_layout::Shape::card) {
             ImGui::SetCursorScreenPos(ImVec2(layout.max.x - buttonSize * 2.0f - 6.0f * s, top));
             if (ui::iconButton(icon::power, node.bypassed ? L("Rallumer (B)", "Switch back on (B)") : L("Éteindre : le son passe sans elle (B)", "Switch off: the sound goes through untouched (B)"),
                                node.bypassed, p.record, ImVec2(buttonSize, buttonSize)))
@@ -1431,7 +1492,13 @@ void GraphEditor::drawNode(app::GraphDocument& graph, const Card& layout, ImDraw
                             p.modulation);
         host_.wake(2);
     }
-    if (node.collapsed || node.boundary || far) {
+    if (node.collapsed || node.boundary || far || sign) {
+        ImGui::PopID();
+        return;
+    }
+    if (layout.content->shape == graph_layout::Shape::small) {
+        if (s > 0.45f)
+            drawRows(graph, layout, list);
         ImGui::PopID();
         return;
     }
@@ -1444,7 +1511,22 @@ void GraphEditor::drawNode(app::GraphDocument& graph, const Card& layout, ImDraw
         state_.focused = panel();
     };
     auto top = layout.bodyTop;
-    if (card.pane) {
+    // Its display: worked out when it is looked at or its turn has come, as
+    // it was drawn last otherwise.
+    const ImVec2 paneAt(layout.min.x + 7.0f * s, top);
+    const ImVec2 paneSize(layout.max.x - layout.min.x - 14.0f * s, graph_layout::paneHeight * s);
+    const ImVec2 paneEnd(paneAt.x + paneSize.x, paneAt.y + paneSize.y);
+    const auto mouseIn = layout.holds(io.MousePos);
+    const auto held = ImGui::IsMouseDown(ImGuiMouseButton_Left) && heldPane_ == node.id;
+    auto version = scene_.versionOf(node.id) * 2 + (node.bypassed ? 1 : 0);
+    const auto alive = levels_ || liveValue.has_value() || !modulated_.empty();
+    const auto workedOut = card.pane && panes_.due(node.id, version, paneAt, s, mouseIn || held || (selected && selection_.size() < 5), alive);
+    if (card.pane && !workedOut)
+        (void) panes_.replay(node.id, list, paneAt, s);
+    if (card.pane && workedOut) {
+        if (mouseIn)
+            heldPane_ = node.id;
+        panes_.start(list);
         DeviceSignals::Histories histories;
         auto live = levels_ ? signals_.live(node.id, histories) : visual::Live {};
         live.modulated = &modulated_;
@@ -1454,8 +1536,8 @@ void GraphEditor::drawNode(app::GraphDocument& graph, const Card& layout, ImDraw
             live.running = live.running || studio_.engine().isPlaying();
         }
         ImGui::PushFont(nullptr, ui::currentFontBase() * fontScale);
-        const ImVec2 at(layout.min.x + 7.0f * s, top);
-        const ImVec2 size(layout.max.x - layout.min.x - 14.0f * s, graph_layout::paneHeight * s);
+        const auto at = paneAt;
+        const auto size = paneSize;
         auto expand = false;
         std::optional<CardFileScope> cardFile;
         if (state_.selectedTrack && !inWorkshop() && !showingModulation_)
@@ -1468,8 +1550,10 @@ void GraphEditor::drawNode(app::GraphDocument& graph, const Card& layout, ImDraw
         if (ImGui::IsMouseHoveringRect(at, ImVec2(at.x + size.x, at.y + size.y)))
             knobHovered_ = true;
         ImGui::PopFont();
-        top += (graph_layout::paneHeight + 8.0f) * s;
+        panes_.keep(node.id, list, paneAt, paneEnd, s, version);
     }
+    if (card.pane)
+        top += (graph_layout::paneHeight + 8.0f) * s;
     if (!card.knobs.empty() && s > 0.4f) {
         const auto cardWidth = layout.max.x - layout.min.x;
         const auto gridWidth = static_cast<float>(card.columns) * kKnobCellW * s;
@@ -1597,6 +1681,19 @@ float GraphEditor::frameAll(const bool selectionOnly, const bool whole)
         worldMax = ImVec2(std::max(worldMax.x, world.x + card.size.x), std::max(worldMax.y, world.y + card.size.y));
         ++count;
     }
+    // The signals kept in view with them.
+    if (const auto* shown = static_cast<const GraphSlot*>(currentGraph_); shown != nullptr && !selectionOnly)
+        for (const auto& probe : shown->graph().editorProbes())
+            if (const auto* card = scene_.card(probe.node); card != nullptr && card->max.x > card->min.x)
+                for (const auto& socket : probe.input ? card->inputs : card->outputs)
+                    if (socket.port->id == probe.port) {
+                        const auto world = fractionToWorld(card->node->position);
+                        const auto s = scale();
+                        const ImVec2 at(world.x + (socket.centre.x - card->min.x) / s + probe.offset.x * graph_layout::worldX,
+                                        world.y + (socket.centre.y - card->min.y) / s + probe.offset.y * graph_layout::worldY);
+                        worldMin = ImVec2(std::min(worldMin.x, at.x), std::min(worldMin.y, at.y));
+                        worldMax = ImVec2(std::max(worldMax.x, at.x + 160.0f), std::max(worldMax.y, at.y + 70.0f));
+                    }
     if (count == 0) {
         view_->zoom = 1.0f;
         view_->scroll = ImVec2(-40.0f, -40.0f);
@@ -1621,227 +1718,6 @@ float GraphEditor::frameAll(const bool selectionOnly, const bool whole)
             view_->scroll.y = worldMin.y - margin / zoom;
     }
     return fit;
-}
-
-// ---- Search --------------------------------------------------------------------------------
-
-void GraphEditor::openSearch(const ImVec2 screenPosition, std::optional<PendingWire> wire)
-{
-    searchScreen_ = screenPosition;
-    searchWorld_ = screenToWorld(screenPosition);
-    searchWire_ = wire;
-    searchCable_.reset();
-    searchTypes_.clear();
-    searchText_[0] = 0;
-    searchHighlight_ = 0;
-    focusSearch_ = true;
-    pendingPopup_ = searchMenuId_;
-}
-
-void GraphEditor::searchPopup(GraphSlot& slot, const std::optional<TrackRef>& track)
-{
-    const auto& p = theme::palette();
-    cydaw::base::ignoreUnused(track);
-    ImGui::SetNextWindowPos(searchScreen_, ImGuiCond_Appearing);
-    ImGui::SetNextWindowSize(ImVec2(dp(360.0f), dp(440.0f)), ImGuiCond_Appearing);
-    if (!ImGui::BeginPopup("##nodeSearch")) {
-        if (pendingPopup_ != searchMenuId_)
-            searchWire_.reset();
-        return;
-    }
-    auto& graph = slot.graph();
-    if (searchTypes_.empty())
-        searchTypes_ = graph.editorNodeTypes();
-    if (searchWire_) {
-        const char* kinds[] = { "audio", "MIDI", L("contrôle", "control"), "transport" };
-        ImGui::TextColored(theme::vec(kindColour(searchWire_->kind)), "%s %s", L("Nœuds qui acceptent :", "Nodes that accept:"),
-                           kinds[std::clamp(searchWire_->kind, 0, 3)]);
-    }
-    if (focusSearch_) {
-        ImGui::SetKeyboardFocusHere();
-        focusSearch_ = false;
-    }
-    ImGui::SetNextItemWidth(-1.0f);
-    const auto entered = ImGui::InputTextWithHint("##search", L("Rechercher un nœud…", "Search a node…"), searchText_,
-                                                  sizeof(searchText_), ImGuiInputTextFlags_EnterReturnsTrue);
-    const auto query = fold(cydaw::base::Text::fromUTF8(searchText_).trim());
-
-    // Candidates, ranked.
-    struct Candidate {
-        const EditorNodeType* type;
-        int score;
-    };
-    std::vector<Candidate> candidates;
-    for (const auto& type : searchTypes_) {
-        if (type.hidden)
-            continue;
-        // A modulation graph takes values only: no audio, no MIDI.
-        if (showingModulation_) {
-            const auto valuesOnly = [](const std::vector<int>& kinds) {
-                return std::all_of(kinds.begin(), kinds.end(), [](const int kind) { return kind == 2 || kind == 3; });
-            };
-            if ((type.inputKinds.empty() && type.outputKinds.empty()) || !valuesOnly(type.inputKinds) || !valuesOnly(type.outputKinds))
-                continue;
-        }
-        if (searchWire_) {
-            const auto& kinds = searchWire_->fromOutput ? type.inputKinds : type.outputKinds;
-            if (std::find(kinds.begin(), kinds.end(), searchWire_->kind) == kinds.end())
-                continue;
-        }
-        if (searchCable_) {
-            const auto has = [this](const std::vector<int>& kinds) {
-                return std::find(kinds.begin(), kinds.end(), searchCable_->kind) != kinds.end();
-            };
-            if (!has(type.inputKinds) || !has(type.outputKinds))
-                continue;
-        }
-        auto score = 1;
-        if (query.isNotEmpty()) {
-            const auto title = fold(type.title);
-            const auto category = fold(type.category);
-            if (title.startsWith(query))
-                score = 100;
-            else if (title.contains(query))
-                score = 60;
-            else if (fold(type.key).contains(query))
-                score = 40;
-            else if (category.contains(query))
-                score = 25;
-            else if (fold(type.description).contains(query))
-                score = 10;
-            else
-                continue;
-        }
-        candidates.push_back({ &type, score });
-    }
-    std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
-        if (a.score != b.score)
-            return a.score > b.score;
-        if (a.type->category != b.type->category)
-            return a.type->category < b.type->category;
-        return a.type->title < b.type->title;
-    });
-    const auto count = static_cast<int>(candidates.size());
-    if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, true))
-        searchHighlight_ = std::min(count - 1, searchHighlight_ + 1);
-    if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, true))
-        searchHighlight_ = std::max(0, searchHighlight_ - 1);
-    searchHighlight_ = std::clamp(searchHighlight_, 0, std::max(0, count - 1));
-
-    const EditorNodeType* chosen = nullptr;
-    if (entered && count > 0)
-        chosen = candidates[static_cast<std::size_t>(searchHighlight_)].type;
-
-    auto describe = count > 0 ? candidates[static_cast<std::size_t>(searchHighlight_)].type : nullptr;
-    const auto footer = ImGui::GetFontSize() * 3.2f;
-    cydaw::base::ignoreUnused(footer);
-    ImGui::BeginChild("##results", ImVec2(dp(344.0f), dp(330.0f)), ImGuiChildFlags_None);
-    // Nothing typed: the tree of nodes, to walk; typed: the ranked list.
-    if (query.isEmpty() && count > 0) {
-        std::vector<const node_tree::Type*> kept;
-        for (const auto& candidate : candidates)
-            kept.push_back(candidate.type);
-        const auto tree = node_tree::build(kept);
-        node_tree::draw(tree, false, [&](const node_tree::Type& type) {
-            const auto origin = ImGui::GetCursorScreenPos();
-            if (ImGui::Selectable("##type", false, ImGuiSelectableFlags_SpanAvailWidth, ImVec2(0.0f, ImGui::GetFontSize() * 1.35f)))
-                chosen = &type;
-            if (ImGui::IsItemHovered())
-                describe = &type;
-            auto* list = ImGui::GetWindowDrawList();
-            list->AddRectFilled(ImVec2(origin.x + dp(2.0f), origin.y + dp(4.0f)),
-                                ImVec2(origin.x + dp(6.0f), origin.y + ImGui::GetFontSize() * 1.1f), toImColour(type.colour), dp(1.5f));
-            list->AddText(ImVec2(origin.x + dp(12.0f), origin.y + dp(2.0f)), type.module ? p.accent : p.text, type.title.toRawUTF8());
-        });
-    }
-    for (auto index = 0; index < (query.isEmpty() ? 0 : count); ++index) {
-        const auto& type = *candidates[static_cast<std::size_t>(index)].type;
-        ImGui::PushID(index);
-        const auto highlighted = index == searchHighlight_;
-        const auto origin = ImGui::GetCursorScreenPos();
-        if (ImGui::Selectable("##type", highlighted, ImGuiSelectableFlags_None, ImVec2(0.0f, ImGui::GetFontSize() * 1.35f)))
-            chosen = &type;
-        if (highlighted && (ImGui::IsKeyPressed(ImGuiKey_DownArrow) || ImGui::IsKeyPressed(ImGuiKey_UpArrow)))
-            ImGui::SetScrollHereY(0.5f);
-        if (ImGui::IsItemHovered() && type.description.isNotEmpty())
-            ImGui::SetTooltip("%s", type.description.toRawUTF8());
-        auto* list = ImGui::GetWindowDrawList();
-        list->AddRectFilled(ImVec2(origin.x + dp(2.0f), origin.y + dp(4.0f)), ImVec2(origin.x + dp(6.0f), origin.y + ImGui::GetFontSize() * 1.1f),
-                            toImColour(type.colour), dp(1.5f));
-        list->AddText(ImVec2(origin.x + dp(12.0f), origin.y + dp(2.0f)), p.text, type.title.toRawUTF8());
-        if (query.isNotEmpty()) {
-            // Where it sits in the tree, its last level.
-            const auto path = node_tree::pathOf(type);
-            const auto where = path.empty() ? cydaw::base::Text() : path.back();
-            const auto width = ImGui::CalcTextSize(where.toRawUTF8()).x;
-            list->AddText(ImVec2(origin.x + ImGui::GetContentRegionAvail().x - width - dp(4.0f), origin.y + dp(2.0f)), p.textFaint,
-                          where.toRawUTF8());
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s", node_tree::pathText(type).toRawUTF8());
-        }
-        if (type.module) {
-            ImGui::PushFont(nullptr, ui::currentFontBase() * 0.75f);
-            const auto x = origin.x + dp(16.0f) + ImGui::CalcTextSize(type.title.toRawUTF8()).x * 1.2f;
-            list->AddText(ImVec2(x, origin.y + dp(4.0f)), p.accentDim, "MODULE");
-            ImGui::PopFont();
-        }
-        ImGui::PopID();
-    }
-    if (count == 0)
-        ImGui::TextDisabled("%s", L("Aucun nœud ne correspond.", "No node matches."));
-    ImGui::EndChild();
-    // What the highlighted node does.
-    ImGui::Separator();
-    if (describe != nullptr) {
-        ImGui::PushFont(theme::boldFont(), ui::currentFontBase() * 0.9f);
-        ImGui::TextColored(theme::vec(toImColour(describe->colour)), "%s", describe->title.toRawUTF8());
-        ImGui::PopFont();
-        ImGui::PushTextWrapPos(0.0f);
-        ImGui::PushFont(nullptr, ui::currentFontBase() * 0.85f);
-        ImGui::TextColored(theme::vec(p.textDim), "%s",
-                           describe->description.isNotEmpty() ? describe->description.toRawUTF8()
-                                                              : node_tree::pathText(*describe).toRawUTF8());
-        ImGui::PopFont();
-        ImGui::PopTextWrapPos();
-    }
-
-    if (chosen != nullptr) {
-        const auto key = chosen->key;
-        if (searchCable_) {
-            insertOnCable(graph, key, *searchCable_, searchWorld_);
-        } else {
-            // The card and its cable, one edit; its socket where the cable
-            // was dropped.
-            const app::GraphDocument::EditorGroup one(graph);
-            auto at = searchWorld_;
-            if (searchWire_)
-                at = ImVec2(searchWire_->fromOutput ? at.x : at.x - graph_layout::cardWidth, at.y - kHeader - kPortRow * 0.5f - 4.0f);
-            const auto id = graph.editorAddNode(key, worldToFraction(at));
-            if (id != 0)
-                selection_ = { id };
-            if (id != 0 && searchWire_) {
-                // Its first socket that takes the cable.
-                cydaw::base::Text error;
-                for (const auto& node : graph.editorNodes())
-                    if (node.id == id)
-                        for (const auto& port : node.ports) {
-                            if (port.kind != searchWire_->kind || port.input != searchWire_->fromOutput)
-                                continue;
-                            error = searchWire_->fromOutput ? graph.editorConnect(searchWire_->node, searchWire_->port, id, port.id)
-                                                            : graph.editorConnect(id, port.id, searchWire_->node, searchWire_->port);
-                            if (error.isEmpty())
-                                break;
-                        }
-                if (error.isNotEmpty())
-                    refuse(error);
-            }
-        }
-        searchWire_.reset();
-        ImGui::CloseCurrentPopup();
-    }
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape))
-        ImGui::CloseCurrentPopup();
-    ImGui::EndPopup();
 }
 
 void GraphEditor::promoteValue(app::GraphDocument& graph, std::uint64_t node, std::uint64_t port,
@@ -1946,7 +1822,7 @@ void GraphEditor::drawDetails()
             auto exposed=port.exposure==1 || (port.exposure<0 && !(port.input && port.kind==2));
             if(ImGui::Checkbox("##expose",&exposed)) graph.editorSetPortExposure(node.id,port.id,exposed);
             ImGui::SameLine(); ImGui::TextColored(theme::vec(kindColour(port.kind)),"%s %s",port.input?"IN":"OUT",port.name.toRawUTF8());
-            ImGui::SameLine(); ImGui::TextDisabled(port.kind==0?"audio %d ch":port.kind==1?"MIDI":port.kind==2?"valeur":"transport",port.channels);
+            ImGui::SameLine(); ImGui::TextDisabled(port.kind==0?"audio %d ch":port.kind==1?"MIDI":port.kind==2?L("valeur","value"):"transport",port.channels);
             auto& category=detailPortCategories_[{node.id,port.id}];
             if(field("##category",category.data(),category.size(),port.category))
                 (void)graph.editorSetPortDetails(node.id,port.id,port.name,cydaw::base::Text::fromUTF8(category.data()));
@@ -1959,40 +1835,6 @@ void GraphEditor::drawDetails()
         }
     if(node.boundary && ImGui::Button(L("Supprimer cette entrée/sortie","Delete this input/output"))) graph.editorRemoveBoundary(node.id);
     ImGui::PopID();
-}
-
-void GraphEditor::drawPorts()
-{
-    auto* slot=inWorkshop()?studio_.workshopGraph():(state_.selectedTrack?trackSlot(*state_.selectedTrack):nullptr);
-    if(!slot) return;
-    ui::sectionTitle(L("Contrat du graphe","Graph contract"));
-    ImGui::TextWrapped("%s",L("Ajoutez uniquement les entrées et sorties nécessaires. Leur nom devient celui de la prise du module.",
-                             "Add only the inputs and outputs needed. Their names become the module socket names."));
-    ImGui::SetNextItemWidth(-1); ImGui::InputTextWithHint("##ioName",L("Nom de la prise","Socket name"),boundaryName_,sizeof(boundaryName_));
-    ImGui::SetNextItemWidth(-1); ImGui::InputTextWithHint("##ioCategory",L("Catégorie / sous-catégorie","Category / subcategory"),boundaryCategory_,sizeof(boundaryCategory_));
-    ImGui::SetNextItemWidth(-1); ImGui::Combo("##ioDirection",&boundaryDirection_,L("Entrée\0Sortie\0","Input\0Output\0"));
-    ImGui::SetNextItemWidth(-1); ImGui::Combo("##ioType",&boundaryKind_,L("Audio\0MIDI\0Valeur / contrôle\0Transport\0","Audio\0MIDI\0Value / control\0Transport\0"));
-    if(boundaryKind_==0) { ImGui::SetNextItemWidth(-1); ImGui::SliderInt(L("Canaux","Channels"),&boundaryChannels_,1,8); }
-    if(ImGui::Button(L("Ajouter la prise","Add socket"),ImVec2(-1,0))) {
-        const auto in=boundaryDirection_==0;
-        const auto key=boundaryKind_==0?cydaw::base::Text(in?"graph-audio-input-":"graph-audio-output-")+cydaw::base::Text(boundaryChannels_)
-            :cydaw::base::Text(boundaryKind_==1?(in?"graph-midi-input":"graph-midi-output"):(boundaryKind_==2?(in?"graph-value-input":"graph-value-output"):(in?"graph-transport-input":"graph-transport-output")));
-        addBoundary(*slot,key,in);
-        if(!selection_.empty()) { const auto id=*selection_.begin();
-            if(boundaryName_[0]) slot->graph().editorSetAlias(id,cydaw::base::Text::fromUTF8(boundaryName_));
-            for(const auto& n:slot->graph().editorNodes()) if(n.id==id) for(const auto& p:n.ports)
-                slot->graph().editorSetPortDetails(id,p.id,boundaryName_[0]?cydaw::base::Text::fromUTF8(boundaryName_):p.name,cydaw::base::Text::fromUTF8(boundaryCategory_));
-        }
-    }
-    ImGui::Separator();
-    readScene(*slot);
-    for(const auto& n:scene_.nodes()) if(n.boundary) {
-        ImGui::PushID(static_cast<int>(n.id));
-        if(ImGui::Selectable(n.title.toRawUTF8(),selection_.contains(n.id))) selection_={n.id};
-        for(const auto& p:n.ports) if(p.category.isNotEmpty()) ImGui::TextDisabled("%s",p.category.toRawUTF8());
-        if(ImGui::SmallButton(L("Supprimer","Delete"))) { slot->graph().editorRemoveBoundary(n.id); ImGui::PopID(); break; }
-        ImGui::PopID();
-    }
 }
 
 void GraphEditor::drawPrograms()

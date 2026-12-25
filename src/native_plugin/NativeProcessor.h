@@ -8,6 +8,7 @@
 #include <cydaw/engine/VoiceAssetsFile.h>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <memory>
 #include <span>
 #include <unordered_map>
@@ -21,6 +22,8 @@ class EditorModel
     virtual double value(const char *) const = 0;
     virtual void edit(const char *, double) = 0;
     virtual bool analysis(uint64_t, bool, engine::AudioAnalysisFrame &) const = 0;
+    // What the window has to say (its samples are not there), or empty.
+    virtual std::string notice() const { return {}; }
 };
 struct NativeBlock
 {
@@ -59,6 +62,9 @@ class NativeProcessor final : public EditorModel
         return runtime_.readTap(node ? node : graph_.outputNodeId, input, frame);
     }
     std::function<void(uint32_t, double)> edited;
+    std::string notice() const override;
+    // Everything the plug-in plays is in memory when it returns: the first
+    // block already sounds whole, in an export as while playing.
     bool prepare(double, int);
     void reset();
     bool process(NativeBlock &);
@@ -115,7 +121,12 @@ class NativeProcessor final : public EditorModel
     std::shared_ptr<const engine::VoiceAssets> voice_;
     // The Replacers' instruments' voice data, kept as long as their plans.
     std::vector<std::shared_ptr<const engine::VoiceAssets>> replacerVoices_;
-    bool voiceTried_{};
+    // Every file of it was read; until then each prepare() tries again.
+    bool voiceLoaded_{};
+    // A file of it that could not be, for the window (its lock: the window
+    // reads it while the host starts the plug-in).
+    std::string voiceMissing_;
+    mutable std::mutex voiceMissingLock_;
     // The keys down now and the notes, as the graph's modulators hear them.
     std::array<bool, 128> down_{};
     int downCount_{};

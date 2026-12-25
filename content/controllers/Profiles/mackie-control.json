@@ -1,0 +1,15 @@
+{
+  "format": "CyDAW controller",
+  "version": 1,
+  "name": "Mackie Control surface",
+  "description": "A motor fader surface speaking the Mackie Control protocol, or set to it: volumes, pans, REC, SOLO, MUTE, SELECT, banks, transport, displays and meters. Several units are one row of strips, in the order of the devices.",
+  "ports": [
+    "Mackie Control",
+    "MCU"
+  ],
+  "device": {
+    "protocol": "mackie",
+    "controls": []
+  },
+  "assignments": []
+}

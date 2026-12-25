@@ -5,6 +5,8 @@
 #include "SignalAnalysis.h"
 #include "StudioTypes.h"
 
+#include <cydaw/engine/MidiEffects.h>
+
 #include <functional>
 
 #include <array>
@@ -46,14 +48,34 @@ public:
                            std::vector<float>& right)>
             peaks;
         std::function<double()> tempo;
+        // The notes that go through a track's MIDI effects (engine::MidiTap):
+        // the stages looked at, and those since `from`.
+        std::function<void(bool simulation, const TrackRef& track, std::uint32_t stages)> wantNotes;
+        std::function<std::uint64_t(bool simulation, const TrackRef& track, std::uint64_t from,
+                                    std::vector<engine::MidiTap::Event>& into, std::uint32_t& now)>
+            readNotes;
+        // What each control node gives now, by the engine's ids.
+        std::function<std::vector<std::pair<std::uint64_t, float>>(bool simulation, const TrackRef& track)> controls;
         // Whether taps left on a track are still to be taken off it (it is still there).
         std::function<bool(const TrackRef& track)> stillThere;
     };
     explicit DeviceSignals(Source source) : source_(std::move(source)) {}
 
-    void update(const TrackRef& track, const GraphSlot& slot);
+    // The track's own cards, or those of a device opened inside it (`shown`,
+    // `path` being the cards opened down to it).
+    void update(const TrackRef& track, const GraphSlot& slot, const GraphSlot* shown = nullptr, const std::vector<std::uint64_t>& path = {});
     // The same for the workshop's device as the simulator plays it.
-    void updateSimulation(const GraphSlot& slot);
+    void updateSimulation(const GraphSlot& slot, const GraphSlot* shown = nullptr, const std::vector<std::uint64_t>& path = {});
+    // Signals looked at beside the cards' displays, for as long as they are
+    // asked for each frame: served before the displays, no more than half of
+    // what the engine keeps.
+    static constexpr std::size_t mostWatched = app::NativeDspRuntime::tapCount / 2;
+    void watch(std::vector<app::NativeDspRuntime::TapRequest> taps, std::uint32_t noteStages);
+    [[nodiscard]] bool readWatched(std::uint64_t nodeId, bool input, engine::AudioAnalysisFrame& frame) const;
+    std::uint64_t readNotes(std::uint64_t from, std::vector<engine::MidiTap::Event>& into, std::uint32_t& now) const;
+    [[nodiscard]] std::vector<std::pair<std::uint64_t, float>> controls() const;
+    // What the control cards of the device opened give now, to its graph.
+    void carryControls(app::GraphDocument& shown) const;
     // Where a card runs in the engine, when it does.
     [[nodiscard]] const app::GraphDocument::EditorNativeSpan* span(std::uint64_t cardId) const;
     // A card's live data, its histories copied into `histories`.
@@ -73,12 +95,20 @@ private:
     struct Target {
         bool simulation {};
         TrackRef track;
+        std::vector<std::uint64_t> path; // the devices opened, in the simulator's
         [[nodiscard]] bool operator==(const Target& other) const noexcept
         {
-            return simulation == other.simulation && (simulation || track == other.track);
+            return simulation == other.simulation && path == other.path && (simulation || track == other.track);
         }
     };
-    void updateTarget(const Target& target, const GraphSlot& slot);
+    void updateTarget(const Target& target, const GraphSlot& slot, const GraphSlot& shown);
+    void readSpans(const Target& target, const GraphSlot& slot, const GraphSlot& shown);
+    // The cards of a device opened that give a value, and the engine's node.
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> controlsInside_;
+    std::vector<app::NativeDspRuntime::TapRequest> watched_;
+    std::uint32_t watchedStages_ {};
+    std::uint32_t stagesSet_ {};
+    int watchedFrame_ { -10 };
     struct Card {
         Card()
         {

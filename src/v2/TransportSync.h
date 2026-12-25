@@ -40,6 +40,8 @@ public:
     [[nodiscard]] std::uint64_t receivedCount() const;
     [[nodiscard]] std::uint64_t sentCount() const;
     [[nodiscard]] cydaw::base::Text statusText() const;
+    // The MIDI output it sends the clock to now (empty: none).
+    [[nodiscard]] cydaw::base::Text clockPort() const;
 
 private:
     class Impl;

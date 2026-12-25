@@ -1,4 +1,5 @@
 #include "LoopbackDevice.h"
+#include <cydaw/midi/SimulatedPorts.h>
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -66,6 +67,14 @@ class LoopbackDevice final : public audio::Device, audio::DeviceCallback {
       for (int n = 0; n < frames; ++n)
         back_[ch][n] = line_[ch][(write_ + std::size_t(n) + size - delay) % size];
       in[ch] = back_[ch].data();
+    }
+    if (wanted > 0) {
+      std::array<float *, 2> back{back_[0].data(), back_[1].data()};
+      if (midi::simulated::synthPlugged())
+        for (int ch = 0; ch < wanted; ++ch)
+          std::fill_n(back[ch], frames, 0.0f);
+      midi::simulated::playSynth(back.data(), wanted, frames,
+                                 getCurrentSampleRate(), inputLatency_);
     }
     callback_->audioDeviceIOCallbackWithContext(in.data(), wanted, out, outs,
                                                 frames, context);

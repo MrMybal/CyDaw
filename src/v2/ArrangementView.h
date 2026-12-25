@@ -1,6 +1,7 @@
 #include <cydaw/base/Text.h>
 #pragma once
 
+#include "ClipWindow.h"
 #include "CurveEditor.h"
 #include "DeviceVisuals.h"
 #include "Studio.h"
@@ -82,7 +83,8 @@ private:
         cydaw::base::Text lane;
         LaneScale scale;
     };
-    enum class Drag { none, move, trimLeft, trimRight, fadeIn, fadeOut, seek, loop, box, resizeLane, scrollbar, navigate };
+    enum class Drag { none, move, trimLeft, trimRight, loopRight, loopLength, slide, stretchLeft, stretchRight, fadeIn, fadeOut, seek,
+                      loop, box, resizeLane, scrollbar, navigate };
     struct AutomationEdit {
         TrackRef track;
         cydaw::base::Text lane;
@@ -150,10 +152,24 @@ private:
     void clipContextMenu();
     void grooveMenu(const ClipRef& clip);
     void trackContextMenu();
-    void beginDrag(Drag drag, const std::vector<ClipHit>& clips);
+    // (`grabbed`: the clip under the pointer.)
+    void beginDrag(Drag drag, const std::optional<ClipRef>& grabbed = {});
     void applyDrag(const std::vector<LaneHit>& lanes);
     // The dragged edge of the clip held, put at a time.
-    void applyTrim(double seconds);
+    // The handle held (an edge, the loop's, its content) put at a time.
+    void applyHandle(double seconds);
+    // Where a clip's loop first comes back, on screen; far off without one.
+    [[nodiscard]] float loopEndX(const ClipRef& ref) const;
+    // Its loop's turns told, and the corner its loop is pulled from.
+    template <class ToX>
+    void drawLoop(ImDrawList* list, const ClipHit& hit, const engine::ClipLoop& loop, const ToX& toX, float top, float bottom, ImU32 colour,
+                  bool hovered);
+    // The clips picked, each made what these give, one undo step.
+    void eachPicked(const std::function<app::AudioTrackController::AudioClip(const TrackRef&, app::AudioTrackController::AudioClip)>& audio,
+                    const std::function<app::AudioTrackController::MidiClip(const TrackRef&, app::AudioTrackController::MidiClip)>& midi);
+    [[nodiscard]] app::clip_window::Logarithmic logarithmicLanes(const TrackRef& track) const;
+    void consolidateSelection();
+    void doubleSelection();
     void endDrag(const std::vector<LaneHit>& lanes);
     void createMidiClipAt(const TrackRef& track, double seconds);
     // A bus track's clip of automation alone (its lanes move the bus's
@@ -187,19 +203,21 @@ private:
     float headerWidth_ {};
 
     Drag drag_ { Drag::none };
+    // What the pointer would take, or holds, of the clip under it.
+    Drag handleUnder_ { Drag::none };
+    // Ctrl pressed on a clip: whether it leaves the selection when it is let
+    // go without being dragged.
+    std::optional<bool> dropOnRelease_;
     ImVec2 dragStartMouse_ {};
     double dragStartTime_ {};
     struct Origin {
         ClipRef ref;
         double start {};
         double duration {};
-        double offset {};
-        double sourceDuration {};
-        double lengthBeats {};
-        // A MIDI clip as it was: its left edge moved starts again from it.
+        // The clip as it was (not when it is only moved): each move of a
+        // handle starts again from it.
         app::AudioTrackController::MidiClip midi;
-        double fadeIn {};
-        double fadeOut {};
+        app::AudioTrackController::AudioClip audio;
     };
     std::vector<Origin> dragOrigins_;
     std::optional<TrackRef> dragLaneTrack_;

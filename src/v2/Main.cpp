@@ -639,7 +639,8 @@ cydaw::base::Text effectsTest()
     }
     for (const auto& effect : engine::effectCatalogue) {
         // A modulator is no device of the chain: the modulator check has it.
-        if (effect.convertsChannels() || effect.midi || effect.control)
+        // An external synth is an instrument track's.
+        if (effect.convertsChannels() || effect.midi || effect.control || effect.kind == engine::NativeDspNodeKind::externalSynth)
             continue;
         const auto typeKey = cydaw::base::Text(std::string(effect.typeKey));
         const auto track = studio.addAudioTrack();

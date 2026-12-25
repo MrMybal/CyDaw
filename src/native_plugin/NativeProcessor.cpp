@@ -329,12 +329,16 @@ void NativeProcessor::prepareVoices()
 }
 void NativeProcessor::loadVoice()
 {
-    // Once, before the first block: a sampler's samples, a sound model.
-    if (voiceTried_)
+    // Before the first block: a sampler's samples, a sound model, whole. The
+    // host waits here, so that none is missing from the first note on. A file
+    // not there (a plug-in copied without its Resources folder) is said in
+    // the window, and looked for again at the next start.
+    if (voiceLoaded_)
         return;
-    voiceTried_ = true;
-    if (!definition_.voiceAssets.empty())
-        voice_ = sharedVoiceAssets(findResource(definition_.voiceAssets));
+    std::string missing;
+    if (!definition_.voiceAssets.empty() && voice_ == nullptr &&
+        (voice_ = sharedVoiceAssets(findResource(definition_.voiceAssets))) == nullptr)
+        missing = definition_.voiceAssets;
     if (voice_ != nullptr)
     {
         if (voice_->sampler != nullptr)
@@ -347,7 +351,11 @@ void NativeProcessor::loadVoice()
     {
         auto assets = sharedVoiceAssets(findResource(replacer.assets));
         if (assets == nullptr)
+        {
+            if (!replacer.assets.empty())
+                missing = replacer.assets;
             continue;
+        }
         for (auto &node : graph_.nodes)
             if (node.id == replacer.node && node.instrument != nullptr)
             {
@@ -358,8 +366,19 @@ void NativeProcessor::loadVoice()
                     plan->soundModel = assets->soundModel;
                 node.instrument = std::move(plan);
             }
-        replacerVoices_.push_back(std::move(assets));
+        if (std::find(replacerVoices_.begin(), replacerVoices_.end(), assets) == replacerVoices_.end())
+            replacerVoices_.push_back(std::move(assets));
     }
+    voiceLoaded_ = missing.empty();
+    const std::scoped_lock guard(voiceMissingLock_);
+    voiceMissing_ = std::move(missing);
+}
+std::string NativeProcessor::notice() const
+{
+    const std::scoped_lock guard(voiceMissingLock_);
+    return voiceMissing_.empty() ? std::string{}
+                                 : "Samples missing: " + voiceMissing_ +
+                                       " could not be read from this plug-in's Resources folder. Install the whole plug-in again.";
 }
 void NativeProcessor::reset()
 {

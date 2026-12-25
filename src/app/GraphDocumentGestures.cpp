@@ -433,6 +433,7 @@ cydaw::base::Text GraphDocument::editorMoveCable(
   const auto mode = held->mode;
   const auto amount = held->amount;
   auto points = held->routingPoints;
+  const auto link = held->link;
   EditorGroup group(*this);
   (void)editorDisconnect(cable.source, cable.sourcePort, cable.destination,
                          cable.destinationPort);
@@ -444,6 +445,7 @@ cydaw::base::Text GraphDocument::editorMoveCable(
   // What it was led through and how it drove a knob go with it.
   if (auto *now = findCable(moved)) {
     now->routingPoints = std::move(points);
+    now->link = link;
     if (now->kind == PortKind::control &&
         controlCableTarget(*now).has_value()) {
       now->mode = mode;

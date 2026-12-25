@@ -13,6 +13,7 @@
 #include <cydaw/engine/SynthMatch.h>
 #include <cydaw/engine/AudioRepair.h>
 #include <cydaw/engine/VoiceAssetsFile.h>
+#include <cydaw/engine/ClipLoop.h>
 #include <cydaw/control/Control.h>
 #include <cydaw/engine/PrismSynth.h>
 #include <cydaw/engine/EffectProcessors.h>
@@ -51,6 +52,7 @@
 #include <cydaw/realtime/SpscRing.h>
 
 #include <array>
+#include <random>
 #include <cmath>
 #include <atomic>
 #include <cstdlib>
@@ -5391,6 +5393,7 @@ void convolverMatchesDirectConvolution()
 #include "SilexTests.inc"
 #include "DjFoundryTests.inc"
 #include "VoiceAssetsTests.inc"
+#include "ClipLoopTests.inc"
 #include "ControlTests.inc"
 
 } // namespace
@@ -5486,6 +5489,7 @@ int main()
     samplerPlaysGrains();
     silexPlaysItsPieces();
     voiceAssetsTravelWithTheirSound();
+    clipsTurnInTheirLoopAndKeepTheirPlace();
     controlMidiAddressesGoBothWays();
     controlModifiersShapeAndGiveBack();
     controlRouterMovesTargetsAndFeedsBack();

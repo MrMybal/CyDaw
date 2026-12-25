@@ -46,6 +46,10 @@ bool isNodeName(const cydaw::base::Text& key)
 // tutorial from anywhere; CyDAW's own interface is what gets translated).
 bool isModuleText(const cydaw::base::Text& key)
 {
+    // The settings of the LFO, the macro and the value cards.
+    for (const auto* setting : { "rate", "depth", "offset", "shape", "value", "amount" })
+        if (key == cydaw::base::Text("modulation.") + setting)
+            return true;
     return isNodeName(key) || key.startsWith("effect.parameter.") || key.startsWith("node.parameter.")
            || key.startsWith("sampler.parameter.") || key.startsWith("model.parameter.") || key.startsWith("module.ui.")
            || key.startsWith("modulator.parameter.") || key.startsWith("container.parameter.");

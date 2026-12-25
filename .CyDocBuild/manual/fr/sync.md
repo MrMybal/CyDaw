@@ -8,7 +8,7 @@ kind: guide
 previous: controllers
 next: mcp
 section: Manuel / Connexions et assistance
-sourceRevision: 20f63acaa1293747
+sourceRevision: 007697aa453e7a64
 ---
 
 ## Vue d’ensemble {#overview}
@@ -35,6 +35,8 @@ MTC reconnaît 24, 25, 29,97 drop-frame et 30 images/s. Accorder cadence vidéo 
 
 ## Connecter une cible {#connect}
 Choisir Studio, document actif Fonderie/Cinéma ou platine A/B/C/D. Choisir Suivre/Piloter, point/serveur et éléments partagés ; Link est pair-à-pair. Activer ou Appliquer/reconnecter après modification. Les réglages restent, mais reconnecter après redémarrage. Bibliothèque/serveur JACK ou pilote MIDI réseau absent s'installe séparément. JACK Transport ne remplace pas la carte WASAPI/ASIO choisie.
+
+Un [synthé externe](doc:synths#external) peut recevoir l'horloge MIDI sur son propre port sans cette fenêtre. Si SYNC envoie déjà l'horloge à ce port, la carte n'en envoie pas une deuxième.
 
 ## Contrôler le fonctionnement {#check}
 Tester séparément lecture, arrêt, position et tempo. Vérifier offsets, rôles, ports et arrêt à perte du signal. Éviter la boucle Piloter/Suivre ou deux meneurs de platine concurrents. La cible DJ doit rester dans sa plage de vitesse ; KEY garde son choix de hauteur indépendant.

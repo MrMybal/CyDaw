@@ -49,6 +49,22 @@ int ticks(const int raw, const int encoding) noexcept
     }
 }
 
+// The same for an encoder whose encoding is found as it turns: a step up is
+// 1 in two of the encodings and 65 in the other, a step down 127, 65 or 63.
+int foundTicks(const int raw, std::uint8_t& seen) noexcept
+{
+    constexpr std::uint8_t low = 1, high = 2, under = 4;
+    if (raw >= 1 && raw < 32)
+        seen = static_cast<std::uint8_t>((seen & ~under) | low);
+    else if (raw >= 96)
+        seen = static_cast<std::uint8_t>((seen & ~under) | high);
+    else if (raw >= 32 && raw < 64)
+        seen = under;
+    if ((seen & (low | high)) == 0)
+        return ticks(raw, 1);
+    return ticks(raw, raw >= 64 && raw < 96 ? 2 : 0);
+}
+
 double curveExponent(const double amount) noexcept
 {
     return std::pow(4.0, -std::clamp(amount, -1.0, 1.0));
@@ -208,6 +224,11 @@ ControlKind kindForAddress(const std::string_view address) noexcept
         return ControlKind::axis;
     if (address.starts_with("button/") || address.starts_with("key/"))
         return ControlKind::button;
+    if (address.starts_with("nrpnstep/") || address.starts_with("rpnstep/"))
+        return ControlKind::encoder;
+    // A maker's own message: with a value it is turned, else pressed.
+    if (address.starts_with("sysex/"))
+        return address.find_first_of("vhln", 6) != std::string_view::npos ? ControlKind::knob : ControlKind::button;
     return ControlKind::knob;
 }
 
@@ -242,7 +263,8 @@ double applyFunctions(std::span<const Modifier> functions, double raw, VirtualCo
         }
         case ModifierKind::relative: {
             if (state != nullptr) {
-                const auto tick = ticks(midi7(x), static_cast<int>(std::lround(m.a)));
+                const auto encoding = static_cast<int>(std::lround(m.a));
+                const auto tick = encoding == 3 ? foundTicks(midi7(x), state->encodingSeen) : ticks(midi7(x), encoding);
                 x = clamp01((state->known ? state->value : half) + tick * m.b);
             }
             break;

@@ -8,7 +8,7 @@ order: 5
 kind: guide
 previous: studio
 next: audio
-sourceRevision: d5d387c1cf3b661a
+sourceRevision: b25b3d986ac310db
 ---
 
 ## Vue d’ensemble {#overview}
@@ -29,8 +29,11 @@ Double-cliquer ajoute/retire ; le clic droit efface. Sélectionner avant de dép
 ## Jeu et expressions {#expression}
 Régler la polyphonie. Poly permet les chevauchements ; Mono et Legato changent notes tenues et glissé. Dessiner hauteur/gain par note pour les courbes individuelles. Maintien et relâchement déterminent la suite après note-off. Ctrl+K active le clavier musical de l'ordinateur ; son octave peut sortir des zones du sampler. Un clavier MIDI est entendu de la même façon quel que soit son canal ; un contrôleur MPE, qui en utilise un par note, garde ses inflexions note par note.
 
+## Automation d'un clip {#clip-automation}
+**Automation** au-dessus du piano roll ouvre des couloirs sous les vélocités : volume, panoramique ou n'importe quel réglage des périphériques de la piste, un couloir chacun. Leurs courbes appartiennent au clip : elles suivent ses temps et sa boucle, partent avec lui quand on le déplace ou le copie, et valent aussi dans le Lanceur. Hors du clip, le réglage reprend sa valeur ou l'automation de la piste. Voir [les courbes](doc:automation#clip-lanes).
+
 ## Transformer et réutiliser {#transform}
-Dans l'arrangement, un clip dont **Boucle** est active et qui est plus long que sa boucle la rejoue jusqu'à sa fin, comme il la dessine : tirer son bord droit pour ajouter des tours. Coupé au milieu d'un tour, il garde les mêmes notes, écrites en clair.
+Dans l'arrangement, un clip dont **Boucle** est active et qui est plus long que sa boucle la rejoue jusqu'à sa fin, comme il la dessine : tirer le bas de son bord droit pour ajouter des tours. Les notes hors de ses bords restent là, grisées dans le piano roll, sans être jouées. Voir [les bords et la boucle d'un clip](doc:studio#window).
 
 Dupliquer les clips pour des variations puis éditer leurs notes. Les traitements humanisent, égrènent, changent les durées ou ajoutent des échos en une application annulable. Arpège, Accords, Gamme et Écho de notes transforment plutôt le MIDI entrant avant l'instrument ; ce n'est pas la réécriture hors ligne des notes enregistrées.
 

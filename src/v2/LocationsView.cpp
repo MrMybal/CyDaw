@@ -31,6 +31,7 @@ const char* nameOf(const Location location)
     case Location::mixes: return L("Mixes DJ", "DJ mixes");
     case Location::foundry: return L("Fonderie", "Foundry");
     case Location::processings: return L("Traitements", "Processings");
+    case Location::controllers: return L("Contrôleurs et synthés externes", "Controllers and external synths");
     }
     return "";
 }
@@ -70,6 +71,9 @@ const char* descriptionOf(const Location location)
     case Location::processings:
         return L("Les traitements audio et MIDI faits dans le mode Traitements.",
                  "The audio and MIDI processings made in the Processings mode.");
+    case Location::controllers:
+        return L("Les profils de contrôleurs et les descriptions de synthés externes enregistrés ou importés.",
+                 "The controller profiles and external synth descriptions saved or imported.");
     }
     return "";
 }

@@ -1052,6 +1052,11 @@ TransportSync::~TransportSync() = default;
 bool TransportSync::active() const { return impl_->config.enabled && impl_->connected; }
 std::uint64_t TransportSync::receivedCount() const { return impl_->receivedMessages(); }
 std::uint64_t TransportSync::sentCount() const { return impl_->sentMessages(); }
+cydaw::base::Text TransportSync::clockPort() const
+{
+    const auto& config = impl_->config;
+    return active() && config.protocol == 0 && config.send ? config.output : cydaw::base::Text();
+}
 cydaw::base::Text TransportSync::statusText() const
 {
     if (!active())

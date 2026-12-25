@@ -26,6 +26,8 @@ Les ports système, virtuels et réseau se sélectionnent dans la même liste. *
 
 MIDI Clock suit le tempo mesuré sur une fenêtre de 24 impulsions. Les horodatages du pilote sont utilisés lorsqu’ils sont disponibles. Les mises à jour du tempo sont limitées à dix par seconde pour éviter de reconstruire les séquences MIDI sur chaque impulsion. Le tempo du moteur est compris entre 20 et 400 BPM.
 
+Un synthé joué par une piste (carte **External Synth**) peut recevoir l’horloge sur son propre port, sans ouvrir cette fenêtre. Si **SYNC** envoie déjà l’horloge à ce port, la carte n’en envoie pas une deuxième. Voir [Contrôleurs](CONTROLEURS.md).
+
 ### Projet avec changements de tempo
 
 Avec Studio pour cible, les positions en temps musicaux (Song Position, MIDI Clock, phase de Link) passent par la carte de tempo du projet, à l’aller comme au retour. Les impulsions envoyées suivent les temps de l’arrangement, et le tempo envoyé (MIDI Clock, Link, BBT de JACK) est celui de la tête de lecture.

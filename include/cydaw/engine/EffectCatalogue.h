@@ -788,6 +788,30 @@ inline constexpr EffectParameter halo[] {
     CYDAW_SLOT("width", "halo.width", "effect.parameter.width", "", 0.0f, 1.0f, 1.0f, 9),
 };
 
+// A hardware synth: the level of its sound coming back, and its knobs, named
+// by its card (ExternalSynth.h).
+#define CYDAW_SYNTH_KNOB(n) CYDAW_SLOT("synth-knob-" #n, "external.knob" #n, "Knob " #n, "", 0.0f, 127.0f, 0.0f, (n) - 1)
+inline constexpr EffectParameter externalSynth[] {
+    { "return", "external.return", "effect.parameter.synthReturn", "dB", -60.0f, 12.0f, 0.0f, &P::effect1 },
+    CYDAW_SYNTH_KNOB(1), CYDAW_SYNTH_KNOB(2), CYDAW_SYNTH_KNOB(3), CYDAW_SYNTH_KNOB(4),
+    CYDAW_SYNTH_KNOB(5), CYDAW_SYNTH_KNOB(6), CYDAW_SYNTH_KNOB(7), CYDAW_SYNTH_KNOB(8),
+    CYDAW_SYNTH_KNOB(9), CYDAW_SYNTH_KNOB(10), CYDAW_SYNTH_KNOB(11), CYDAW_SYNTH_KNOB(12),
+    CYDAW_SYNTH_KNOB(13), CYDAW_SYNTH_KNOB(14), CYDAW_SYNTH_KNOB(15), CYDAW_SYNTH_KNOB(16),
+    CYDAW_SYNTH_KNOB(17), CYDAW_SYNTH_KNOB(18), CYDAW_SYNTH_KNOB(19), CYDAW_SYNTH_KNOB(20),
+    CYDAW_SYNTH_KNOB(21), CYDAW_SYNTH_KNOB(22), CYDAW_SYNTH_KNOB(23), CYDAW_SYNTH_KNOB(24),
+    CYDAW_SYNTH_KNOB(25), CYDAW_SYNTH_KNOB(26), CYDAW_SYNTH_KNOB(27), CYDAW_SYNTH_KNOB(28),
+    CYDAW_SYNTH_KNOB(29), CYDAW_SYNTH_KNOB(30), CYDAW_SYNTH_KNOB(31), CYDAW_SYNTH_KNOB(32),
+    CYDAW_SYNTH_KNOB(33), CYDAW_SYNTH_KNOB(34), CYDAW_SYNTH_KNOB(35), CYDAW_SYNTH_KNOB(36),
+    CYDAW_SYNTH_KNOB(37), CYDAW_SYNTH_KNOB(38), CYDAW_SYNTH_KNOB(39), CYDAW_SYNTH_KNOB(40),
+    CYDAW_SYNTH_KNOB(41), CYDAW_SYNTH_KNOB(42), CYDAW_SYNTH_KNOB(43), CYDAW_SYNTH_KNOB(44),
+    CYDAW_SYNTH_KNOB(45), CYDAW_SYNTH_KNOB(46), CYDAW_SYNTH_KNOB(47), CYDAW_SYNTH_KNOB(48),
+    CYDAW_SYNTH_KNOB(49), CYDAW_SYNTH_KNOB(50), CYDAW_SYNTH_KNOB(51), CYDAW_SYNTH_KNOB(52),
+    CYDAW_SYNTH_KNOB(53), CYDAW_SYNTH_KNOB(54), CYDAW_SYNTH_KNOB(55), CYDAW_SYNTH_KNOB(56),
+    CYDAW_SYNTH_KNOB(57), CYDAW_SYNTH_KNOB(58), CYDAW_SYNTH_KNOB(59), CYDAW_SYNTH_KNOB(60),
+    CYDAW_SYNTH_KNOB(61), CYDAW_SYNTH_KNOB(62), CYDAW_SYNTH_KNOB(63), CYDAW_SYNTH_KNOB(64),
+};
+#undef CYDAW_SYNTH_KNOB
+
 // The spectrometer passes its sound untouched: its values are the display's
 // (the floor of its scale, the tilt per octave, how smooth the curve, how
 // long the peaks stay, how many seconds the waterfall shows).
@@ -1397,7 +1421,7 @@ inline constexpr std::string_view containers = "nodes.category.containers";
 #undef CYDAW_SLOT
 } // namespace effect_detail
 
-inline constexpr std::array<EffectDescriptor, 79> effectCatalogue { {
+inline constexpr std::array<EffectDescriptor, 80> effectCatalogue { {
     { "chorus", "core.chorus", effect_detail::K::chorus, "node.chorus", "node.chorus.description", "Chorus",
       effect_detail::effects, EffectGroup::modulation, 0xff5fd0c4u, effect_detail::chorus },
     { "flanger", "core.flanger", effect_detail::K::flanger, "node.flanger", "node.flanger.description", "Flanger",
@@ -1520,6 +1544,9 @@ inline constexpr std::array<EffectDescriptor, 79> effectCatalogue { {
     { "multiband-3", "core.multiband-3", effect_detail::K::multiband3, "node.multiband3", "node.multiband3.description", "Multiband FX-3", effect_detail::containers, EffectGroup::container, 0xffe0b25au, effect_detail::multiband3Parameters, 2, 2, false, false, false, true },
     { "xy-fx", "core.xy-fx", effect_detail::K::xyFx, "node.xyFx", "node.xyFx.description", "XY FX", effect_detail::containers, EffectGroup::container, 0xffe0b25au, effect_detail::xyFxParameters, 2, 2, false, false, false, true },
     { "replacer", "core.replacer", effect_detail::K::replacer, "node.replacer", "node.replacer.description", "Replacer", effect_detail::containers, EffectGroup::container, 0xffe0b25au, effect_detail::replacerParameters, 2, 2, false, false, false, true },
+    // The hardware.
+    { "external-synth", "core.external-synth", effect_detail::K::externalSynth, "node.externalSynth", "node.externalSynth.description",
+      "External Synth", effect_detail::utilities, EffectGroup::channels, 0xff8fd3a8u, effect_detail::externalSynth },
 } };
 
 [[nodiscard]] constexpr const EffectDescriptor* effectForKind(const NativeDspNodeKind kind) noexcept

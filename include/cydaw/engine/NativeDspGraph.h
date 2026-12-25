@@ -173,10 +173,12 @@ enum class NativeDspNodeKind : std::uint8_t {
     xyFx,
     replacer,
     containerEnd,
-    containerTap
+    containerTap,
+    // A hardware synth played by an instrument track (ExternalSynth.h).
+    externalSynth
 };
 // The last kind: what a stored graph may name (a kind appended moves it).
-inline constexpr NativeDspNodeKind lastNativeDspNodeKind = NativeDspNodeKind::containerTap;
+inline constexpr NativeDspNodeKind lastNativeDspNodeKind = NativeDspNodeKind::externalSynth;
 
 // A modulator's kind.
 [[nodiscard]] constexpr bool isModulatorKind(const NativeDspNodeKind kind) noexcept

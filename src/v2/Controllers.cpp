@@ -181,7 +181,21 @@ bool defaultDeviceName(const std::string& name)
 // A raw address as a person reads it: "CC 74 · ch. 1", "Note C3 · ch. 10".
 cydaw::base::Text readableAddress(const std::string& address)
 {
+    if (address.rfind("sysex/", 0) == 0) {
+        // Its first bytes: a maker's message is long.
+        auto text = cydaw::base::Text("SysEx");
+        for (std::size_t at = 6; at + 1 < address.size() && at < 6 + 24; at += 2)
+            text << " " << cydaw::base::Text(address.substr(at, 2)).toUpperCase();
+        return address.size() > 6 + 24 ? text + cydaw::base::Text::fromUTF8("\xe2\x80\xa6") : text;
+    }
     const auto parts = cydaw::base::TextList::fromTokens(cydaw::base::Text(address), "/", "");
+    if (parts.size() >= 3 && parts[0] == "cc14")
+        return "CC " + parts[2] + " + " + cydaw::base::Text(parts[2].getIntValue() + 32) + middleDot() + "ch. " + parts[1];
+    if (parts.size() >= 3 && (parts[0] == "nrpn" || parts[0] == "rpn"))
+        return parts[0].toUpperCase() + " " + parts[2] + middleDot() + "ch. " + parts[1];
+    if (parts.size() >= 3 && (parts[0] == "nrpnstep" || parts[0] == "rpnstep"))
+        return parts[0].upToFirstOccurrenceOf("step", false, false).toUpperCase() + " " + parts[2] + cydaw::base::Text::fromUTF8(" \xc2\xb1") + middleDot()
+               + "ch. " + parts[1];
     if (parts.size() >= 3 && parts[0] == "cc")
         return "CC " + parts[2] + middleDot() + "ch. " + parts[1];
     if (parts.size() >= 3 && parts[0] == "note")
@@ -317,7 +331,8 @@ std::string pluginDeviceId(const Controllers::Impl& impl, const int index, const
 Controllers::Impl::Impl(Studio& studioIn, UiState& state, ImGuiHost& hostIn, const bool keep, ComputerKeyboard* keyboard)
     : directMidi([&studioIn](std::span<const std::uint8_t> bytes) {
           studioIn.engine().controllerMidiMessage(cydaw::midi::Message(bytes.data(), static_cast<int>(bytes.size())));
-      }), noteKeyboard(keyboard), targets(studioIn, state), studio(studioIn), uiState(state), host(hostIn), keepSettings(keep)
+      }), noteKeyboard(keyboard), targets(studioIn, state), surfaces(studioIn, state, targets), studio(studioIn), uiState(state), host(hostIn),
+      keepSettings(keep)
 {
     restoreGlobal(cydaw::base::JSON::parse(studio.settings().getValue("controllers")));
     // The computer's keyboard: always there.
@@ -355,6 +370,7 @@ Controllers::Impl::Impl(Studio& studioIn, UiState& state, ImGuiHost& hostIn, con
         mouse->kind=RawKind::mouse;
         mouse->present=nativeInput && nativeInput->available();
     }
+    profiles.refresh();
     scanMidi();
     loadPlugins();
     restoreProject(studio.controllerAssignments());
@@ -446,8 +462,11 @@ void Controllers::Impl::scanMidi()
             }
         }
     };
-    list(cydaw::midi::Input::getAvailableDevices(), RawKind::midiIn);
+    const auto inputs = cydaw::midi::Input::getAvailableDevices();
+    list(inputs, RawKind::midiIn);
     list(cydaw::midi::Output::getAvailableDevices(), RawKind::midiOut);
+    // One unplugged and plugged again is heard again.
+    manager.refreshMidiInputs(inputs);
     if (discovered) {
         studio.settings().setValue("knownMidiInputs", known.joinIntoString("\n"));
         studio.saveAudioSetup();
@@ -459,29 +478,10 @@ void Controllers::Impl::scanMidi()
             if (device->kind == RawKind::midiIn && device->present)
                 midiNames[device->identifier] = device->id;
     }
-    for (auto& device : raw) {
-        if (device->kind == RawKind::midiOut && !device->present)
-            device->output.reset();
+    for (auto& device : raw)
         if (device->kind == RawKind::midiIn && !device->present)
             directMidi.releaseSource(device->id);
-    }
     refreshGate();
-}
-
-void Controllers::Impl::handleIncomingMidiMessage(cydaw::midi::Input* source, const cydaw::midi::Message& message)
-{
-    if (source == nullptr)
-        return;
-    std::string id;
-    {
-        const std::scoped_lock hold(gateLock);
-        const auto found = midiNames.find(source->getIdentifier());
-        if (found == midiNames.end())
-            return;
-        id = found->second;
-    }
-    if (const auto read = control::fromMidi(message.getRawData(), static_cast<std::size_t>(message.getRawDataSize())))
-        post({ Incoming::Kind::message, id, *read });
 }
 
 void Controllers::Impl::refreshGate()
@@ -503,6 +503,12 @@ void Controllers::Impl::refreshGate()
         if (const auto* control = router.findControl(assignment.device, assignment.control))
             if (control->sourceDevice.rfind("midi-in:", 0) == 0)
                 taken.insert({ control->sourceDevice, control->sourceAddress });
+    // A surface's buttons are notes and its faders bends: no instrument's.
+    surfaces.configure(router.devices);
+    for (const auto& device : router.devices)
+        if (isSurfaceProtocol(device.protocol) && !device.input.empty())
+            silent.insert(device.input);
+    watchSysex();
     const std::scoped_lock hold(gateLock);
     silentDevices = std::move(silent);
     takenAddresses = std::move(taken);
@@ -569,20 +575,6 @@ cydaw::base::Value Controllers::Impl::mathGraphList() const
         graphs.add(entry);
     }
     return graphs;
-}
-
-bool Controllers::Impl::gatePasses(const cydaw::base::Text& identifier, const cydaw::midi::Message& message)
-{
-    const std::scoped_lock hold(gateLock);
-    const auto found = midiNames.find(identifier);
-    if (found == midiNames.end())
-        return true;
-    if (silentDevices.contains(found->second))
-        return false;
-    if (takenAddresses.empty())
-        return true;
-    const auto read = control::fromMidi(message.getRawData(), static_cast<std::size_t>(message.getRawDataSize()));
-    return !read || !takenAddresses.contains({ found->second, read->address });
 }
 
 // ---- Opening, closing, sending -------------------------------------------------------------------
@@ -708,17 +700,11 @@ void Controllers::Impl::send(const std::string_view id, const control::RawMessag
     if (device == nullptr || !device->enabled)
         return;
     if (device->kind == RawKind::midiOut) {
-        if (!device->present)
+        if (!openOutput(*device))
             return;
-        if (device->output == nullptr && device->error.isEmpty()) {
-            device->output = cydaw::midi::Output::openDevice(device->identifier);
-            if (device->output == nullptr)
-                device->error = ui::Ls("Port occupé par un autre logiciel.", "Port busy in another program.");
-        }
-        const auto bytes = control::toMidi(message);
-        if (device->output == nullptr || bytes.empty())
-            return;
-        device->output->sendMessageNow(cydaw::midi::Message(bytes.data(), static_cast<int>(bytes.size())));
+        // A pair, a parameter: several messages.
+        for (const auto& bytes : control::toMidiMessages(message))
+            sendBytes(*device, bytes);
     } else if (device->kind == RawKind::osc) {
         if (device->osc == nullptr || !device->osc->sending)
             return;
@@ -903,12 +889,19 @@ void Controllers::Impl::process(const Incoming& incoming)
             ordered[key] = { std::clamp(message.value, 0.0, 1.0), secondsNow() };
         return;
     }
-    if (learnDevice(*device, message))
+    if (incoming.port && hearLearnt(*device, message))
+        return;
+    if (!incoming.port && learnDevice(*device, message))
+        return;
+    if (incoming.port && !learnHardware.empty() && learnDevice(*device, message))
         return;
     if (learnSource || (learnMode && !learnTarget.empty())) {
         learnFrom(device->id, message);
         return;
     }
+    // A rule made for a surface's control wins over what the surface does.
+    if (surfaces.hears(device->id) && !router.controlFedBy(device->id, message.address) && surfaces.receive(device->id, message))
+        return;
     const auto moved = router.receive(device->id, message);
     if (moved.empty())
         return;
@@ -947,7 +940,14 @@ void Controllers::Impl::timerCallback()
         scanMidi();
     if (globalDirty && ticks % 30 == 0)
         saveNow();
+    flushReaders();
+    decideLearnt();
+    followOutputs();
     feedback(false);
+    surfaces.show([this](const std::string& output, const std::span<const std::uint8_t> bytes) {
+        if (auto* device = rawDevice(output); device != nullptr && device->enabled && device->kind == RawKind::midiOut)
+            sendBytes(*device, bytes);
+    });
 }
 
 void Controllers::Impl::feedback(const bool force)
@@ -1179,16 +1179,34 @@ void Controllers::Impl::learnFrom(const std::string& rawId, const control::RawMe
     // A key let go teaches nothing (its press did).
     if (control::isPressAddress(message.address) && message.value <= 0.0)
         return;
+    const auto kind = control::kindForAddress(message.address);
+    learnFrom(rawId, Learnt { message.address, kind, control::defaultChain(kind) });
+}
+
+void Controllers::Impl::learnFrom(const std::string& rawId, const Learnt& message)
+{
     const auto* device = rawDevice(rawId);
     if (device == nullptr)
         return;
     if (learnSource) {
         if (auto* control = router.findControl(learnSource->first, learnSource->second)) {
+            const auto answered = control->feedbackAddress == control->sourceAddress;
             control->sourceDevice = rawId;
             control->sourceAddress = message.address;
             if (control->feedbackDevice.empty()) {
                 control->feedbackDevice = feedbackFor(rawId);
                 control->feedbackAddress = control->feedbackDevice.empty() ? std::string() : message.address;
+            } else if (answered) {
+                control->feedbackAddress = message.address;
+            }
+            // An encoder: its ticks are read as it says them.
+            if (message.kind == control::ControlKind::encoder) {
+                const auto ticks = std::find_if(control->chain.begin(), control->chain.end(),
+                                                [](const auto& modifier) { return modifier.kind == control::ModifierKind::relative; });
+                if (ticks != control->chain.end())
+                    ticks->a = message.chain.empty() ? 3.0 : message.chain.front().a;
+                else if (control->chain == control::defaultChain(control->kind))
+                    control->kind = message.kind, control->chain = message.chain;
             }
             learnStatus = cydaw::base::Text::fromUTF8(control->name.c_str()) + cydaw::base::Text::fromUTF8(" \xe2\x86\x90 ") + nameOf(rawId)
                           + middleDot() + readableAddress(message.address);
@@ -1205,7 +1223,9 @@ void Controllers::Impl::learnFrom(const std::string& rawId, const control::RawMe
         controlId = router.devices[fed->first].controls[fed->second].id;
     } else {
         deviceId = virtualDeviceFor(*device);
-        controlId = addControl(deviceId, {}, control::kindForAddress(message.address), rawId, message.address);
+        controlId = addControl(deviceId, {}, message.kind, rawId, message.address);
+        if (auto* made = router.findControl(deviceId, controlId))
+            made->chain = message.chain;
     }
     assign(deviceId, controlId, learnTarget, true);
     if (auto* control = router.findControl(deviceId, controlId))
@@ -1256,10 +1276,8 @@ bool Controllers::Impl::learnDevice(const RawDevice& source, const control::RawM
             return control.sourceDevice == source.id && control.sourceAddress == message.address;
         });
         if (!known) {
-            selectedDevice = device->id;
-            selectedControl = addControl(device->id, {}, control::kindForAddress(message.address), source.id, message.address);
-            learnStatus = cydaw::base::Text::fromUTF8(device->name.c_str()) + ui::Ls(" : nouvelle r\xc3\xa8gle ", ": new rule ")
-                          + readableAddress(message.address);
+            const auto kind = control::kindForAddress(message.address);
+            learnControl(*device, source.id, { message.address, kind, control::defaultChain(kind) });
         }
         // And it moves what it already moves.
         return false;
@@ -1267,8 +1285,19 @@ bool Controllers::Impl::learnDevice(const RawDevice& source, const control::RawM
     return false;
 }
 
+void Controllers::Impl::learnControl(control::VirtualDevice& device, const std::string& rawId, const Learnt& learnt)
+{
+    selectedDevice = device.id;
+    selectedControl = addControl(device.id, {}, learnt.kind, rawId, learnt.address);
+    if (auto* made = router.findControl(device.id, selectedControl))
+        made->chain = learnt.chain;
+    learnStatus = cydaw::base::Text::fromUTF8(device.name.c_str()) + ui::Ls(" : nouvelle r\xc3\xa8gle ", ": new rule ")
+                  + readableAddress(learnt.address);
+}
+
 void Controllers::Impl::stopLearning()
 {
+    learner.reset();
     learnHardware.clear();
     learnControls.clear();
     learnSource.reset();
@@ -1301,31 +1330,15 @@ cydaw::base::Value Controllers::Impl::globalState() const
     set(state, "raw", devices);
     set(state, "mathGraphs", mathGraphList());
     cydaw::base::Array<cydaw::base::Value> virtualDevices;
-    for (const auto& device : router.devices) {
-        auto item = object();
-        set(item, "id", cydaw::base::Text(device.id));
-        set(item, "name", cydaw::base::Text(device.name));
-        set(item, "input", cydaw::base::Text(device.input));
-        set(item, "output", cydaw::base::Text(device.output));
-        cydaw::base::Array<cydaw::base::Value> controls;
-        for (const auto& control : device.controls) {
-            auto entry = object();
-            set(entry, "id", cydaw::base::Text(control.id));
-            set(entry, "name", cydaw::base::Text(control.name));
-            set(entry, "kind", control::controlKindName(control.kind));
-            set(entry, "sourceDevice", cydaw::base::Text(control.sourceDevice));
-            set(entry, "sourceAddress", cydaw::base::Text(control.sourceAddress));
-            set(entry, "feedbackDevice", cydaw::base::Text(control.feedbackDevice));
-            set(entry, "feedbackAddress", cydaw::base::Text(control.feedbackAddress));
-            set(entry, "chain", chainVar(control.chain));
-            if (!control.transfer.graph.empty())
-                set(entry, "graph", cydaw::base::Text(control.transfer.graph));
-            controls.add(entry);
-        }
-        set(item, "controls", controls);
-        virtualDevices.add(item);
-    }
+    for (const auto& device : router.devices)
+        virtualDevices.add(deviceVar(device));
     set(state, "virtual", virtualDevices);
+    if (!dismissedProposals.empty()) {
+        cydaw::base::Array<cydaw::base::Value> dismissed;
+        for (const auto& input : dismissedProposals)
+            dismissed.add(cydaw::base::Text(input));
+        set(state, "dismissedProfiles", dismissed);
+    }
     cydaw::base::Array<cydaw::base::Value> assignments;
     for (const auto& assignment : router.assignments)
         if (!assignment.project)
@@ -1377,41 +1390,88 @@ void Controllers::Impl::restoreGlobal(const cydaw::base::Value& state)
             }
         }
     if (const auto* list = state.getProperty("virtual", {}).getArray())
-        for (const auto& item : *list) {
-            control::VirtualDevice device;
-            device.id = text(item, "id").toStdString();
-            device.name = text(item, "name").toStdString();
-            device.input = text(item, "input").toStdString();
-            device.output = text(item, "output").toStdString();
-            if (device.id.empty() || router.findDevice(device.id) != nullptr)
-                continue;
-            if (const auto* controls = item.getProperty("controls", {}).getArray())
-                for (const auto& entry : *controls) {
-                    control::VirtualControl control;
-                    control.id = text(entry, "id").toStdString();
-                    if (control.id.empty())
-                        continue;
-                    control.name = text(entry, "name", cydaw::base::Text(control.id)).toStdString();
-                    control.kind = control::controlKindNamed(text(entry, "kind").toStdString()).value_or(control::ControlKind::knob);
-                    control.sourceDevice = text(entry, "sourceDevice").toStdString();
-                    control.sourceAddress = text(entry, "sourceAddress").toStdString();
-                    control.feedbackDevice = text(entry, "feedbackDevice").toStdString();
-                    control.feedbackAddress = text(entry, "feedbackAddress").toStdString();
-                    control.chain = chainFrom(entry.getProperty("chain", {}));
-                    control.transfer.graph = text(entry, "graph").toStdString();
-                    device.controls.push_back(control);
-                }
-            // Settings made before a device had its own hardware.
-            if (!item.hasProperty("input")) {
-                device.input = mostUsed(device, false);
-                device.output = mostUsed(device, true);
-            }
-            router.devices.push_back(device);
-        }
+        for (const auto& item : *list)
+            if (auto device = deviceFrom(item); device && router.findDevice(device->id) == nullptr)
+                router.devices.push_back(std::move(*device));
+    if (const auto* list = state.getProperty("dismissedProfiles", {}).getArray())
+        for (const auto& item : *list)
+            dismissedProposals.insert(item.toString().toStdString());
     if (const auto* list = state.getProperty("assignments", {}).getArray())
         for (const auto& item : *list)
             if (const auto assignment = assignmentFrom(item, false))
                 router.assignments.push_back(*assignment);
+}
+
+cydaw::base::Value Controllers::Impl::assignmentValue(const control::Assignment& assignment)
+{
+    return assignmentVar(assignment);
+}
+
+std::optional<control::Assignment> Controllers::Impl::assignmentOf(const cydaw::base::Value& value, const bool project)
+{
+    return assignmentFrom(value, project);
+}
+
+cydaw::base::Value Controllers::Impl::deviceVar(const control::VirtualDevice& device)
+{
+    auto item = object();
+    set(item, "id", cydaw::base::Text(device.id));
+    set(item, "name", cydaw::base::Text(device.name));
+    set(item, "input", cydaw::base::Text(device.input));
+    set(item, "output", cydaw::base::Text(device.output));
+    if (!device.protocol.empty())
+        set(item, "protocol", cydaw::base::Text(device.protocol));
+    cydaw::base::Array<cydaw::base::Value> controls;
+    for (const auto& control : device.controls) {
+        auto entry = object();
+        set(entry, "id", cydaw::base::Text(control.id));
+        set(entry, "name", cydaw::base::Text(control.name));
+        set(entry, "kind", control::controlKindName(control.kind));
+        set(entry, "sourceDevice", cydaw::base::Text(control.sourceDevice));
+        set(entry, "sourceAddress", cydaw::base::Text(control.sourceAddress));
+        set(entry, "feedbackDevice", cydaw::base::Text(control.feedbackDevice));
+        set(entry, "feedbackAddress", cydaw::base::Text(control.feedbackAddress));
+        set(entry, "chain", chainVar(control.chain));
+        if (!control.transfer.graph.empty())
+            set(entry, "graph", cydaw::base::Text(control.transfer.graph));
+        controls.add(entry);
+    }
+    set(item, "controls", controls);
+    return item;
+}
+
+std::optional<control::VirtualDevice> Controllers::Impl::deviceFrom(const cydaw::base::Value& item)
+{
+    control::VirtualDevice device;
+    device.id = text(item, "id").toStdString();
+    if (device.id.empty())
+        return std::nullopt;
+    device.name = text(item, "name").toStdString();
+    device.input = text(item, "input").toStdString();
+    device.output = text(item, "output").toStdString();
+    device.protocol = text(item, "protocol").toStdString();
+    if (const auto* controls = item.getProperty("controls", {}).getArray())
+        for (const auto& entry : *controls) {
+            control::VirtualControl control;
+            control.id = text(entry, "id").toStdString();
+            if (control.id.empty())
+                continue;
+            control.name = text(entry, "name", cydaw::base::Text(control.id)).toStdString();
+            control.kind = control::controlKindNamed(text(entry, "kind").toStdString()).value_or(control::ControlKind::knob);
+            control.sourceDevice = text(entry, "sourceDevice").toStdString();
+            control.sourceAddress = text(entry, "sourceAddress").toStdString();
+            control.feedbackDevice = text(entry, "feedbackDevice").toStdString();
+            control.feedbackAddress = text(entry, "feedbackAddress").toStdString();
+            control.chain = chainFrom(entry.getProperty("chain", {}));
+            control.transfer.graph = text(entry, "graph").toStdString();
+            device.controls.push_back(control);
+        }
+    // Settings made before a device had its own hardware.
+    if (!item.hasProperty("input")) {
+        device.input = mostUsed(device, false);
+        device.output = mostUsed(device, true);
+    }
+    return device;
 }
 
 cydaw::base::Value Controllers::Impl::projectAssignments() const
@@ -1489,6 +1549,8 @@ cydaw::base::Value Controllers::Impl::describe() const
         set(item, "name", cydaw::base::Text(device.name));
         set(item, "input", cydaw::base::Text(device.input));
         set(item, "output", cydaw::base::Text(device.output));
+        if (!device.protocol.empty())
+            set(item, "protocol", cydaw::base::Text(device.protocol));
         cydaw::base::Array<cydaw::base::Value> controls;
         for (const auto& control : device.controls) {
             auto entry = object();
@@ -1539,6 +1601,16 @@ cydaw::base::Value Controllers::Impl::describe() const
     set(result, "tab", tab == 1 ? "hardware" : tab == 2 ? "assignments" : tab == 3 ? "keyboard" : tab == 4 ? "graphs" : "devices");
     set(result, "nativeInputActive", nativeInput && nativeInput->available());
     set(result, "directMidiMessages", static_cast<std::int64_t>(directMidi.sent()));
+    if (!surfaces.empty())
+        set(result, "surface", surfaceState());
+    cydaw::base::Array<cydaw::base::Value> proposed;
+    for (const auto& proposal : proposals()) {
+        auto item = object();
+        set(item, "input", cydaw::base::Text(proposal.input));
+        set(item, "profile", cydaw::base::Text(proposal.profile));
+        proposed.add(item);
+    }
+    set(result, "proposals", proposed);
     return result;
 }
 
@@ -1683,6 +1755,12 @@ cydaw::base::Value Controllers::Impl::command(const cydaw::base::Value& request)
                 return fail("no raw output \"" + cydaw::base::Text(output) + "\"");
             setDeviceOutput(*found, output);
         }
+        if (request.hasProperty("protocol")) {
+            const auto protocol = text(request, "protocol").toStdString();
+            if (!protocol.empty() && !isSurfaceProtocol(protocol))
+                return fail("protocol is mackie, mackie-xt or nothing");
+            setProtocol(*found, protocol);
+        }
         if (request.hasProperty("name") && text(request, "name").isNotEmpty())
             found->name = text(request, "name").toStdString();
         changed(true, false);
@@ -1794,10 +1872,8 @@ cydaw::base::Value Controllers::Impl::command(const cydaw::base::Value& request)
         const auto filter = text(request, "filter");
         cydaw::base::Array<cydaw::base::Value> list;
         for (const auto& key : targets.list()) {
-            if (filter.isNotEmpty() && !cydaw::base::Text(key).containsIgnoreCase(filter))
-                continue;
             const auto info = targets.describe(key);
-            if (!info)
+            if (!info || (filter.isNotEmpty() && !cydaw::base::Text(key).containsIgnoreCase(filter) && !info->label.containsIgnoreCase(filter)))
                 continue;
             auto item = object();
             set(item, "target", cydaw::base::Text(key));
@@ -1846,9 +1922,12 @@ cydaw::base::Value Controllers::Impl::command(const cydaw::base::Value& request)
         set(result, "messages", list);
         return result;
     }
+    if (auto more = commandMore(action, request))
+        return std::move(*more);
     return fail("action is status, scan, set_math_graph, simulate_math_graph, add_osc, set_raw, remove_raw, inject, add_virtual, set_virtual, duplicate_virtual, "
                 "remove_virtual, learn_hardware, learn_controls, add_control, set_control, remove_control, assign, unassign, learn, "
-                "targets, value, apply, feedback or monitor");
+                "targets, value, apply, feedback, monitor, profiles, apply_profile, save_profile, import_profile, remove_profile, "
+                "dismiss_profile, export_virtual, import_virtual or surface");
 }
 
 // ---- The public face ---------------------------------------------------------------------------------

@@ -1,0 +1,173 @@
+{
+  "format": "CyDAW controller",
+  "version": 1,
+  "name": "8 knobs + 8 faders (CC)",
+  "description": "Knobs on CC 16 to 23, faders on CC 24 to 31, channel 1: the pans and volumes of the first eight tracks. Set the hardware to those numbers, or learn each address again.",
+  "ports": [],
+  "device": {
+    "controls": [
+      {
+        "id": "knob-1",
+        "name": "Knob 1",
+        "kind": "knob",
+        "address": "cc/1/16"
+      },
+      {
+        "id": "knob-2",
+        "name": "Knob 2",
+        "kind": "knob",
+        "address": "cc/1/17"
+      },
+      {
+        "id": "knob-3",
+        "name": "Knob 3",
+        "kind": "knob",
+        "address": "cc/1/18"
+      },
+      {
+        "id": "knob-4",
+        "name": "Knob 4",
+        "kind": "knob",
+        "address": "cc/1/19"
+      },
+      {
+        "id": "knob-5",
+        "name": "Knob 5",
+        "kind": "knob",
+        "address": "cc/1/20"
+      },
+      {
+        "id": "knob-6",
+        "name": "Knob 6",
+        "kind": "knob",
+        "address": "cc/1/21"
+      },
+      {
+        "id": "knob-7",
+        "name": "Knob 7",
+        "kind": "knob",
+        "address": "cc/1/22"
+      },
+      {
+        "id": "knob-8",
+        "name": "Knob 8",
+        "kind": "knob",
+        "address": "cc/1/23"
+      },
+      {
+        "id": "fader-1",
+        "name": "Fader 1",
+        "kind": "fader",
+        "address": "cc/1/24"
+      },
+      {
+        "id": "fader-2",
+        "name": "Fader 2",
+        "kind": "fader",
+        "address": "cc/1/25"
+      },
+      {
+        "id": "fader-3",
+        "name": "Fader 3",
+        "kind": "fader",
+        "address": "cc/1/26"
+      },
+      {
+        "id": "fader-4",
+        "name": "Fader 4",
+        "kind": "fader",
+        "address": "cc/1/27"
+      },
+      {
+        "id": "fader-5",
+        "name": "Fader 5",
+        "kind": "fader",
+        "address": "cc/1/28"
+      },
+      {
+        "id": "fader-6",
+        "name": "Fader 6",
+        "kind": "fader",
+        "address": "cc/1/29"
+      },
+      {
+        "id": "fader-7",
+        "name": "Fader 7",
+        "kind": "fader",
+        "address": "cc/1/30"
+      },
+      {
+        "id": "fader-8",
+        "name": "Fader 8",
+        "kind": "fader",
+        "address": "cc/1/31"
+      }
+    ]
+  },
+  "assignments": [
+    {
+      "control": "knob-1",
+      "target": "strip/1/pan"
+    },
+    {
+      "control": "knob-2",
+      "target": "strip/2/pan"
+    },
+    {
+      "control": "knob-3",
+      "target": "strip/3/pan"
+    },
+    {
+      "control": "knob-4",
+      "target": "strip/4/pan"
+    },
+    {
+      "control": "knob-5",
+      "target": "strip/5/pan"
+    },
+    {
+      "control": "knob-6",
+      "target": "strip/6/pan"
+    },
+    {
+      "control": "knob-7",
+      "target": "strip/7/pan"
+    },
+    {
+      "control": "knob-8",
+      "target": "strip/8/pan"
+    },
+    {
+      "control": "fader-1",
+      "target": "strip/1/volume"
+    },
+    {
+      "control": "fader-2",
+      "target": "strip/2/volume"
+    },
+    {
+      "control": "fader-3",
+      "target": "strip/3/volume"
+    },
+    {
+      "control": "fader-4",
+      "target": "strip/4/volume"
+    },
+    {
+      "control": "fader-5",
+      "target": "strip/5/volume"
+    },
+    {
+      "control": "fader-6",
+      "target": "strip/6/volume"
+    },
+    {
+      "control": "fader-7",
+      "target": "strip/7/volume"
+    },
+    {
+      "control": "fader-8",
+      "target": "strip/8/volume"
+    }
+  ]
+}

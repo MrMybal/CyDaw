@@ -388,12 +388,22 @@ def main() -> int:
     port = free_port(arguments.port)
     host = str(Path(arguments.host).resolve()) if arguments.host else None
     plugin = str(Path(arguments.plugin).resolve()) if arguments.plugin else None
-    environment = dict(os.environ, CYDAW_NO_RECOVERY="1")
+    scratch = Path(tempfile.mkdtemp(prefix="cydaw-sampler-"))
+    # The banks where the person keeps them; the devices, a folder of its own.
+    folders = {}
+    try:
+        kept = Path(os.environ.get("CYDAW_LOCATIONS_FILE") or Path(os.environ["APPDATA"]) / "CyDAW" / "Locations.json")
+        folders = json.loads(kept.read_text(encoding="utf-8")).get("folders", {})
+    except (KeyError, OSError, ValueError):
+        pass
+    locations = scratch / "Locations.json"
+    locations.write_text(json.dumps({"format": "CyDAW Locations", "version": 2,
+                                     "folders": {**folders, "devices": str(scratch / "Devices")}}), encoding="utf-8")
+    environment = dict(os.environ, CYDAW_NO_RECOVERY="1", CYDAW_LOCATIONS_FILE=str(locations))
     executable = str(Path(arguments.exe).resolve())
     process = subprocess.Popen([executable, f"--control-port={port}", "--silent", "--window-size=1500x900"],
                                env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL)
-    scratch = Path(tempfile.mkdtemp(prefix="cydaw-sampler-"))
     try:
         for _ in range(200):
             try:

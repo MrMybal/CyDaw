@@ -244,7 +244,7 @@ def run(args, folder):
     port = free_port()
     locations = folder / "locations.json"
     folders = {name: str(folder / name) for name in ("cache", "devices", "presets", "mixes", "foundry",
-               "pluginExports", "companion", "aiModels", "processings", "downloads", "soundModels", "banks")}
+               "pluginExports", "companion", "aiModels", "processings", "downloads", "soundModels", "banks", "controllers")}
     if args.banks:
         folders["banks"] = str(args.banks.resolve())
     locations.write_text(json.dumps({"format": "CyDAW Locations", "version": 1, "folders": folders}), encoding="utf-8")

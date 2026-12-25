@@ -1,0 +1,157 @@
+{
+  "format": "CyDAW controller",
+  "version": 1,
+  "name": "8 encoders (around 64)",
+  "description": "Endless encoders on CC 16 to 23, channel 1, saying their steps as 65, 66, 67 up and 63, 62, 61 down: the pans of the first eight tracks.",
+  "ports": [],
+  "device": {
+    "controls": [
+      {
+        "id": "encoder-1",
+        "name": "Encoder 1",
+        "kind": "encoder",
+        "address": "cc/1/16",
+        "feedback": "",
+        "chain": [
+          {
+            "kind": "relative",
+            "a": 1,
+            "b": 0.01
+          }
+        ]
+      },
+      {
+        "id": "encoder-2",
+        "name": "Encoder 2",
+        "kind": "encoder",
+        "address": "cc/1/17",
+        "feedback": "",
+        "chain": [
+          {
+            "kind": "relative",
+            "a": 1,
+            "b": 0.01
+          }
+        ]
+      },
+      {
+        "id": "encoder-3",
+        "name": "Encoder 3",
+        "kind": "encoder",
+        "address": "cc/1/18",
+        "feedback": "",
+        "chain": [
+          {
+            "kind": "relative",
+            "a": 1,
+            "b": 0.01
+          }
+        ]
+      },
+      {
+        "id": "encoder-4",
+        "name": "Encoder 4",
+        "kind": "encoder",
+        "address": "cc/1/19",
+        "feedback": "",
+        "chain": [
+          {
+            "kind": "relative",
+            "a": 1,
+            "b": 0.01
+          }
+        ]
+      },
+      {
+        "id": "encoder-5",
+        "name": "Encoder 5",
+        "kind": "encoder",
+        "address": "cc/1/20",
+        "feedback": "",
+        "chain": [
+          {
+            "kind": "relative",
+            "a": 1,
+            "b": 0.01
+          }
+        ]
+      },
+      {
+        "id": "encoder-6",
+        "name": "Encoder 6",
+        "kind": "encoder",
+        "address": "cc/1/21",
+        "feedback": "",
+        "chain": [
+          {
+            "kind": "relative",
+            "a": 1,
+            "b": 0.01
+          }
+        ]
+      },
+      {
+        "id": "encoder-7",
+        "name": "Encoder 7",
+        "kind": "encoder",
+        "address": "cc/1/22",
+        "feedback": "",
+        "chain": [
+          {
+            "kind": "relative",
+            "a": 1,
+            "b": 0.01
+          }
+        ]
+      },
+      {
+        "id": "encoder-8",
+        "name": "Encoder 8",
+        "kind": "encoder",
+        "address": "cc/1/23",
+        "feedback": "",
+        "chain": [
+          {
+            "kind": "relative",
+            "a": 1,
+            "b": 0.01
+          }
+        ]
+      }
+    ]
+  },
+  "assignments": [
+    {
+      "control": "encoder-1",
+      "target": "strip/1/pan"
+    },
+    {
+      "control": "encoder-2",
+      "target": "strip/2/pan"
+    },
+    {
+      "control": "encoder-3",
+      "target": "strip/3/pan"
+    },
+    {
+      "control": "encoder-4",
+      "target": "strip/4/pan"
+    },
+    {
+      "control": "encoder-5",
+      "target": "strip/5/pan"
+    },
+    {
+      "control": "encoder-6",
+      "target": "strip/6/pan"
+    },
+    {
+      "control": "encoder-7",
+      "target": "strip/7/pan"
+    },
+    {
+      "control": "encoder-8",
+      "target": "strip/8/pan"
+    }
+  ]
+}

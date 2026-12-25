@@ -37,6 +37,7 @@ Une règle, c'est un contrôle de l'appareil, ses modifications, et ce qu'il pil
 
 Les adresses s'écrivent ainsi, avec des valeurs de 0 à 1 :
 - MIDI : `cc/<canal 1..16>/<numéro>`, `note/<canal>/<note>` (sa vélocité ; 0 au relâchement), `pb/<canal>` (pitch bend, 0,5 au milieu), `at/<canal>` (aftertouch), `pat/<canal>/<note>` (aftertouch d'une note), `pc/<canal>/<programme>` ;
+- MIDI fin : `cc14/<canal>/<0..31>` (une paire de contrôleurs), `nrpn/<canal>/<numéro>`, `rpn/<canal>/<numéro>`, `nrpnstep/…` et `rpnstep/…` (les mêmes, bougés par crans), `sysex/<octets>` ;
 - clavier de l'ordinateur : `key/<touche>` (`key/F2`, `key/Space`, `key/A`) ;
 - manette : `button/a`…, `axis/leftX`…, `trigger/left`… ;
 - OSC : l'adresse reçue ; un deuxième nombre se lit à `<adresse>#1`.
@@ -49,7 +50,7 @@ Les **modifications** s'appliquent dans l'ordre, de l'appareil vers CyDAW, puis 
 | Inverser | le haut devient le bas | |
 | Courbe | négative : lente au début ; positive : rapide | a (-1..1) |
 | Courbe dessinée | réponse interpolée entre 17 points déplaçables ; double-clic : droite | points |
-| Relatif (encodeur) | chaque cran avance ou recule depuis la valeur actuelle | codage : complément à deux, décalé de 64, ou bit de signe ; taille d'un cran |
+| Relatif (encodeur) | chaque cran avance ou recule depuis la valeur actuelle | codage : complément à deux, décalé de 64, bit de signe, ou reconnu quand il tourne ; taille d'un cran |
 | Bascule | un appui allume, le suivant éteint | |
 | Seuil (bouton) | 1 au-dessus du seuil, 0 en dessous | a |
 | Zone morte | le milieu d'un stick reste immobile | a |
@@ -97,6 +98,60 @@ Ce que CyDAW voit tel quel :
 
 À côté de chaque appareil, les périphériques qui l'utilisent, et **Nouveau périphérique avec celui-ci**. Le moniteur de l'onglet montre tout le matériel.
 
+## Valeurs fines
+
+Certains contrôles disent leur valeur sur plus de 7 bits, en plusieurs messages : une paire de contrôleurs (14 bits), un NRPN, un RPN, un message exclusif du constructeur. **Apprendre** les reconnaît de lui-même : bougez le contrôle, et la règle prend l'ensemble, jamais une moitié. Le retour repart de la même façon, en entier.
+
+Un message exclusif s'écrit en hexadécimal, avec une marque à la place de sa valeur : `vv` (7 bits), `hh` et `ll` (les deux moitiés d'une valeur de 14 bits), `nh` et `nl` (celles d'une valeur de 8 bits), `xx` pour un octet quelconque, `k<n>` pour la somme de contrôle calculée à partir du n-ième octet. Exemple : `sysex/f0431007vvf7`.
+
+## Surfaces à faders motorisés
+
+Une surface qui parle le protocole **Mackie Control**, ou réglée pour le parler, se branche avec le profil **Mackie Control surface** (**Mackie Control extender** pour un module d'extension). Elle montre huit pistes à la fois ; plusieurs modules forment une seule rangée, dans l'ordre des périphériques.
+
+- **Faders** : les volumes, et le master. Un fader touché n'est pas repris à la main ; lâché, il rejoint le volume.
+- **V-Pots** : les panoramiques. **PLUG-IN**, **EQ** ou **INSTRUMENT** leur donnent les réglages des cartes de la piste sélectionnée, avec leur nom à l'écran ; les flèches changent de page. **PAN** revient aux panoramiques. Un appui remet la valeur de départ.
+- **FLIP** échange les faders et les V-Pots.
+- **REC, SOLO, MUTE, SELECT** : ceux de la piste, avec leurs lumières.
+- **BANK** et **CHANNEL** : huit pistes plus loin, ou une seule.
+- **Transport**, **CYCLE** et la molette : lecture, arrêt, enregistrement, boucle, position.
+- **Écrans et VU-mètres** suivent les pistes.
+
+Le protocole **HUI** n'est pas pris en charge : la plupart des surfaces qui le proposent parlent aussi Mackie Control.
+
+## Profils et fichiers
+
+Un **profil** est un contrôleur tout prêt : ses règles, et ce qu'elles pilotent. Quand un appareil branché porte un nom connu, CyDAW propose le profil ; il ne s'applique qu'après **Utiliser**. **Profils…** les montre tous et pose celui de votre choix sur l'entrée voulue.
+
+| Profil livré | Contrôles |
+| --- | --- |
+| Mackie Control surface, Mackie Control extender | la surface entière, voir plus haut |
+| 8 knobs + 8 faders | CC 16 à 23 et CC 24 à 31, canal 1 |
+| 16 pads | notes 36 à 51, canal 10 : les seize premières scènes |
+| 8 encoders | CC 16 à 23, canal 1 ; un profil par codage, et un qui le reconnaît |
+| 16n Faderbank | CC 32 à 47, canal 1, d'après le guide de l'utilisateur du projet |
+
+Un profil propre à une marque n'est livré que si son constructeur publie la liste de ses messages ; le fichier cite le document.
+
+Un clic droit sur un périphérique permet de le **garder comme profil**, ou de l'**exporter** : un fichier JSON lisible, avec ses règles et ses assignations, à importer sur un autre ordinateur. Vos profils sont dans l'emplacement **Contrôleurs** (**Options → Emplacements**), dossier `Profiles`. À l'import, les assignations vers des pistes que le projet n'a pas sont laissées de côté, et CyDAW dit combien.
+
+Un port débranché puis rebranché revient de lui-même : il est écouté à nouveau, et l'appareil reçoit l'état actuel de ses lumières, faders et écrans.
+
+## Synthés externes
+
+La carte **External Synth** (bibliothèque, **Instruments → Synths**) fait jouer un synthé matériel par une piste instrument. Elle prend la place de l'instrument, qui reste dessous : retirez ou éteignez la carte, et il joue à nouveau.
+
+À gauche de la carte, le branchement :
+- **Synth** : sa description, qui nomme ses potards. Livrées : *MIDI standard controllers*, *Roland S-1* (d'après le tableau d'implémentation MIDI de Roland) et *16 controllers*, à nommer vous-même. Le menu à côté garde la vôtre, l'importe ou l'exporte (JSON, emplacement **Contrôleurs**, dossier `Synths`).
+- **MIDI to** : la sortie MIDI de la piste, la même que dans **Routage**. Le point est vert quand le port est ouvert.
+- **Channel**, **Bank**, **Program** : envoyés à l'ouverture du projet, à chaque changement et quand le synthé est rebranché. Un tiret n'envoie rien.
+- **Clock** et **Start / Stop** : l'horloge MIDI, le départ, l'arrêt et la position, sur ce port seulement. Si **SYNC** envoie déjà l'horloge sur le même port, la carte n'en envoie pas une deuxième.
+- **Audio in** : l'entrée de la carte son par où le synthé revient. Son son passe alors par les effets, le volume et les envois de la piste.
+- **Latency** : l'aller-retour, à taper ou à **mesurer** (lecture arrêtée, cinq notes courtes ; choisissez un son à l'attaque nette). Le reste du projet attend ce temps : tout reste ensemble.
+
+À droite, ses potards, par pages. Un potard pâle n'a pas encore été envoyé : le programme du synthé garde sa valeur jusqu'à ce que vous le bougiez. Ils s'automatisent, se modulent et s'apprennent comme les autres. Clic droit : automatiser, choisir une valeur, **modifier** le nom et le message. **+** en ajoute un, jusqu'à 64.
+
+Les notes tenues sont relâchées à l'arrêt de la lecture. Un synthé matériel ne joue qu'en temps réel : un rendu hors ligne ou un gel est donc refusé, avec le nom de la piste. Utilisez le **Bounce en WAV** de la piste ou **Exporter le mix**, qui jouent en temps réel.
+
 ## Le clavier de l'ordinateur
 
 C'est un appareil comme les autres. Les touches de ses règles ne font plus leur raccourci ni leur note, sauf pendant une saisie de texte. Ctrl et Alt gardent les raccourcis, et Échap n'est jamais pris (il arrête un apprentissage). Toutes les touches ne sont écoutées que pendant qu'on apprend pour lui.
@@ -130,7 +185,14 @@ Commande `controllers` :
 - `add_control`, `set_control`, `remove_control` ;
 - `assign`, `unassign`, `learn {on, target}` ;
 - `targets {filter}`, `value`, `apply`, `feedback`, `monitor` ;
+- `profiles`, `apply_profile {profile, input, output}`, `dismiss_profile`, `save_profile {device, name, ports}`, `remove_profile`, `import_profile {file}` ;
+- `export_virtual {device, file}`, `import_virtual {file, input, output}` ;
+- `surface` (ce que montrent les surfaces) ;
 - `show {tab devices|hardware|assignments, device, control, center}` (`center` ramène la fenêtre sur la fenêtre principale).
+
+Cibles par rang, pour un profil qui vaut dans tous les projets : `strip/<n>/volume|pan|mute|solo|arm|select` (la n-ième piste) et `scene/<n>`.
+
+Commande `external_synth` : `status`, `insert`, `remove`, `set {port, channel, bankHigh, bankLow, program, clock, transport, return, latencyMs}`, `synth`, `knob {name, value}`, `edit_knob`, `send`, `measure`, `synths`, `save_synth`, `export_synth`, `import_synth`, `remove_synth`.
 
 Test : `tests/v2_controllers_check.py` (ctest `cydaw2_controllers_check`, silencieux). Il passe par de vrais sockets UDP sur 127.0.0.1 et couvre :
 - l'aller et le retour OSC, à travers une plage ;
@@ -143,13 +205,14 @@ Test : `tests/v2_controllers_check.py` (ctest `cydaw2_controllers_check`, silenc
 - le projet enregistré, un nouveau projet, puis le projet rouvert ;
 - le chargement du plug-in manette.
 
+Avec des ports MIDI simulés et la carte son de bouclage, sans matériel : `cydaw_fine_midi_tests` (valeurs fines, encodeurs, surface), `tests/v2_surfaces_check.py` (`cydaw2_surfaces_check`) et `tests/v2_external_synth_check.py` (`cydaw2_external_synth_check`).
+
 ## Limites
 
-- Pas encore de MIDI 14 bits (CC MSB/LSB, NRPN), de SysEx ni de profils prêts pour des surfaces du commerce (protocoles de surfaces de mixage, LED des contrôleurs DJ).
+- Surfaces : le protocole Mackie Control seulement, pas HUI ; pas de profil pour les lumières des contrôleurs DJ.
 - Les notes d'un appareil vont toutes à l'instrument sélectionné : pas encore de routage par appareil ou par canal vers une piste choisie.
-- Pas de sortie MIDI des pistes vers un instrument externe.
+- Un synthé externe joue une piste entière, pas un pad ou une couche d'un conteneur d'instruments.
 - Les manettes passent par XInput (Xbox et compatibles) ; les autres manettes demandent un plug-in d'application.
-- Un périphérique ne s'exporte pas encore en fichier pour être partagé.
 - Les plug-ins des pistes (VST3, CLAP, LV2, JSFX) et les pads d'un rack ne sont pas encore des cibles.
 
 ## MIDI direct et macros

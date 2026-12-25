@@ -41,6 +41,8 @@
 #include "SynthView.h"
 #include "BatterieView.h"
 #include "RackView.h"
+#include "ExternalSynthView.h"
+#include "ExternalSynths.h"
 #include "Icons.h"
 #include "ImGuiHost.h"
 #include "InspectorView.h"
@@ -205,6 +207,23 @@ AppUi::AppUi(Studio& studio, ImGuiHost& host)
                 engine.trackNodePeaks(track.audioIndex, nodes, left, right);
         };
         source.tempo = [session] { return session->engine().tempoNow(); };
+        source.wantNotes = [session](const bool simulation, const TrackRef& track, const std::uint32_t stages) {
+            if (simulation || track.midi)
+                session->engine().setMidiTapStages(simulation ? 0 : track.midiId, stages);
+        };
+        source.readNotes = [session](const bool simulation, const TrackRef& track, const std::uint64_t from,
+                                     std::vector<engine::MidiTap::Event>& into, std::uint32_t& now) {
+            return simulation || track.midi ? session->engine().readMidiTap(simulation ? 0 : track.midiId, from, into, now) : from;
+        };
+        source.controls = [session](const bool simulation, const TrackRef& track) {
+            auto& engine = session->engine();
+            using Values = std::vector<std::pair<std::uint64_t, float>>;
+            return simulation       ? engine.simulationControlValues()
+                   : track.isBus()  ? Values {}
+                   : track.master   ? engine.masterControlValues()
+                   : track.midi     ? engine.midiTrackControlValues(track.midiId)
+                                    : engine.trackControlValues(track.audioIndex);
+        };
         source.stillThere = [session](const TrackRef& track) {
             return track.isMaster() || session->isValid(track) || (track.isBus() && session->hardwareBus(track.bus));
         };
@@ -229,6 +248,8 @@ AppUi::AppUi(Studio& studio, ImGuiHost& host)
     devices_->setBatterieView(batterie_.get());
     rack_ = std::make_unique<RackView>(studio_, state_);
     devices_->setRackView(rack_.get());
+    externalSynth_ = std::make_unique<ExternalSynthView>(studio_, state_);
+    devices_->setExternalSynthView(externalSynth_.get());
     deviceEditor_ = std::make_unique<DeviceEditorView>(studio_, state_, *signals_);
     vst3Build_ = std::make_unique<Vst3Build>();
     contextMenus_ = std::make_unique<ContextMenus>(studio_, state_);
@@ -1493,8 +1514,10 @@ cydaw::base::Text AppUi::editName(const EditOrder::Source& step) const
 void AppUi::editsDone()
 {
     // (A gesture under way is one step with what is done meanwhile.)
-    if (!studio_.openingProject() && !editsFromNow_ && !ImGui::IsAnyMouseDown())
+    if (!studio_.openingProject() && !editsFromNow_ && !ImGui::IsAnyMouseDown()) {
+        studio_.followFunctions();
         edits_.watch(editCounts());
+    }
 }
 
 void AppUi::graphHistoryMoved(const TrackRef& track, const bool redo)
@@ -1516,7 +1539,9 @@ bool AppUi::undoEdit(const bool undo)
     if (studio_.openingProject() || editsFromNow_)
         return false;
     // What the last frame has not seen yet (the control port's edits).
+    studio_.settleEdits();
     edits_.watch(editCounts());
+    const auto open = studio_.workshopContents();
     // The clips of a track that records stay as they are till it stops.
     if (studio_.engine().isMidiRecording() && edits_.nextIs(!undo, EditOrder::Kind::midiClips)) {
         notify(ui::Ls("Arrêtez l'enregistrement pour revenir sur les clips MIDI", "Stop recording to go back on the MIDI clips"));
@@ -1529,6 +1554,7 @@ bool AppUi::undoEdit(const bool undo)
         notify(undo ? ui::Ls("Rien à annuler", "Nothing to undo") : ui::Ls("Rien à rétablir", "Nothing to redo"));
         return false;
     }
+    studio_.readBackWorkshops(open);
     // A graph says itself what it changed (a bus's is the software's, not
     // the project's).
     cydaw::base::TextList names;
@@ -1612,6 +1638,7 @@ void AppUi::frame()
         editsFromNow_ = false;
         edits_.reset(editCounts());
     } else if (!ImGui::IsAnyMouseDown()) {
+        studio_.followFunctions();
         edits_.watch(editCounts());
     }
     if (const auto redo = std::exchange(state_.undoRequest, std::nullopt))
@@ -2689,6 +2716,8 @@ void AppUi::drawDialogs()
 {
     drawAudioSettings();
     transportSync_->draw(showTransportSync_);
+    // A port it already sends the clock to is not sent a second one.
+    studio_.externalSynths().setClockElsewhere(transportSync_->clockPort());
     controllers_->draw(showControllers_);
     drawCompanionWindow();
     locations_->draw();
@@ -3353,7 +3382,7 @@ void AppUi::handleShortcuts()
         sessionView->closeCurrent();
     if (io.WantTextInput)
         return;
-    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_J, false))
+    if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_J, false))
         toggleBottomPanel();
     if (ImGui::IsKeyPressed(ImGuiKey_F10, false))
         state_.mode = state_.mode == AppMode::dj ? AppMode::studio : AppMode::dj;

@@ -1110,7 +1110,8 @@ void MidiEffectChain::reset() noexcept
 }
 
 std::size_t MidiEffectChain::process(const MidiEffectEvent* in, const std::size_t count, MidiEffectEvent* out, const std::size_t room,
-                                     const std::uint32_t frames, const MidiEffectClock& clock, const MidiEffectsPlan* plan) noexcept
+                                     const std::uint32_t frames, const MidiEffectClock& clock, const MidiEffectsPlan* plan,
+                                     MidiTap* const tap) noexcept
 {
     auto& s = *state_;
     std::size_t written = 0;
@@ -1186,6 +1187,9 @@ std::size_t MidiEffectChain::process(const MidiEffectEvent* in, const std::size_
         for (std::size_t item = 0; item < s.b.count; ++item)
             s.b.items[item].offset = std::min(s.b.items[item].offset, frames > 0 ? frames - 1 : 0u);
         std::swap(s.a, s.b);
+        if (tap != nullptr && tap->wanted() != 0)
+            for (std::size_t item = 0; item < s.a.count; ++item)
+                tap->add(index + 1, s.a.items[item]);
     }
     // Overlapping notes of one pitch: the voice is started again each time,
     // let go only by the last end.

@@ -444,12 +444,13 @@ void Controllers::Impl::newDevice()
 void Controllers::Impl::drawDeviceList()
 {
     const auto& p = theme::palette();
+    drawProposals();
     ui::sectionTitle(L("Mes périphériques", "My devices"));
     ImGui::Spacing();
     std::string duplicated;
     std::string removed;
     const auto line = ImGui::GetTextLineHeight();
-    for (const auto& device : router.devices) {
+    for (auto& device : router.devices) {
         ImGui::PushID(device.id.c_str());
         const auto* input = rawDevice(device.input);
         const auto at = ImGui::GetCursorScreenPos();
@@ -462,6 +463,7 @@ void Controllers::Impl::drawDeviceList()
         if (ImGui::BeginPopupContextItem("##deviceMenu")) {
             if (ImGui::MenuItem(L("Dupliquer", "Duplicate")))
                 duplicated = device.id;
+            drawFileItems(device);
             if (ImGui::MenuItem(L("Supprimer", "Delete")))
                 removed = device.id;
             ImGui::EndPopup();
@@ -475,7 +477,10 @@ void Controllers::Impl::drawDeviceList()
         auto detail = device.input.empty() ? ui::Ls("sans matériel", "no hardware") : nameOf(device.input);
         if (input != nullptr && !input->present)
             detail << (input->kind == RawKind::osc ? ui::Ls(" (fermé)", " (closed)") : ui::Ls(" (débranché)", " (unplugged)"));
-        detail << middleDot() << cydaw::base::Text(static_cast<int>(device.controls.size())) << ui::Ls(" règle(s)", " rule(s)");
+        if (isSurfaceProtocol(device.protocol))
+            detail << middleDot() << ui::Ls("surface", "surface");
+        else
+            detail << middleDot() << cydaw::base::Text(static_cast<int>(device.controls.size())) << ui::Ls(" règle(s)", " rule(s)");
         ui::clippedText(list, ImVec2(at.x + dp(18.0f), at.y + dp(5.0f) + line), width - dp(22.0f), p.textDim, detail.toRawUTF8());
         ImGui::PopID();
     }
@@ -492,9 +497,14 @@ void Controllers::Impl::drawDeviceList()
         newDevice();
     ui::tooltip(L("Un clavier MIDI, une manette, une tablette OSC, le clavier de l'ordinateur : bougez-en un contrôle pour le reconnaître",
                   "A MIDI keyboard, a gamepad, an OSC tablet, the computer's keyboard: move one of its controls so CyDAW knows it"));
+    if (ImGui::Button(L("Profils tout prêts…", "Ready-made profiles…"), ImVec2(-1.0f, 0.0f)))
+        ImGui::OpenPopup("##profiles");
+    ui::tooltip(L("Surfaces Mackie Control, potards et faders, pads, encodeurs, et ceux que vous enregistrez ou importez",
+                  "Mackie Control surfaces, knobs and faders, pads, encoders, and those you save or import"));
+    drawProfileMenu(router.findDevice(selectedDevice));
     ImGui::Spacing();
     ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextDisabled("%s", L("Clic droit sur un périphérique : dupliquer, supprimer.", "Right click a device: duplicate, delete."));
+    ImGui::TextDisabled("%s", L("Clic droit sur un périphérique : dupliquer, exporter, supprimer.", "Right click a device: duplicate, export, delete."));
     ImGui::PopTextWrapPos();
 }
 
@@ -508,9 +518,15 @@ void Controllers::Impl::drawDevice(control::VirtualDevice& device)
     ImGui::PopFont();
     ui::tooltip(L("Le nom du périphérique", "The device's name"));
     ImGui::SameLine();
-    const auto buttons = ImGui::CalcTextSize(L("Dupliquer", "Duplicate")).x + ImGui::CalcTextSize(L("Supprimer", "Delete")).x
-                         + ImGui::GetStyle().FramePadding.x * 4.0f + ImGui::GetStyle().ItemSpacing.x + dp(4.0f);
+    const auto buttons = ImGui::CalcTextSize(L("Fichier…", "File…")).x + ImGui::CalcTextSize(L("Dupliquer", "Duplicate")).x
+                         + ImGui::CalcTextSize(L("Supprimer", "Delete")).x + ImGui::GetStyle().FramePadding.x * 6.0f
+                         + ImGui::GetStyle().ItemSpacing.x * 2.0f + dp(4.0f);
     ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - buttons));
+    if (ImGui::Button(L("Fichier…", "File…")))
+        ImGui::OpenPopup("##deviceFile");
+    ui::tooltip(L("Le garder comme profil, ou l'exporter", "Keep it as a profile, or export it"));
+    drawFileMenu(device);
+    ImGui::SameLine();
     if (ImGui::Button(L("Dupliquer", "Duplicate"))) {
         const auto id = device.id;
         ImGui::PopID();
@@ -530,6 +546,10 @@ void Controllers::Impl::drawDevice(control::VirtualDevice& device)
     }
     ImGui::Spacing();
     drawHardware(device);
+    if (isSurfaceProtocol(device.protocol)) {
+        ImGui::Spacing();
+        drawSurface(device);
+    }
     ImGui::Spacing();
     ImGui::Separator();
     ImGui::Spacing();
@@ -753,6 +773,10 @@ void Controllers::Impl::drawHardware(control::VirtualDevice& device)
     ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("%s", L("LED, faders motorisés, écran d'une tablette, vibration d'une manette",
                                 "LEDs, motorised faders, a tablet's screen, a gamepad's rumble"));
+    if (output != nullptr && output->error.isNotEmpty())
+        ImGui::TextColored(theme::vec(p.record), "%s", output->error.toRawUTF8());
+    if (input == nullptr || input->kind == RawKind::midiIn)
+        drawProtocol(device, label);
 }
 
 void Controllers::Impl::drawControls(control::VirtualDevice& device)
@@ -785,7 +809,11 @@ void Controllers::Impl::drawControls(control::VirtualDevice& device)
     if (device.controls.empty()) {
         ImGui::Spacing();
         ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextDisabled("%s", L("Aucune règle. « Apprendre », puis bougez un potard, un bouton, une touche… Une règle, c'est un contrôle de l'appareil, ses modifications et ce qu'il pilote dans CyDAW.",
+        if (isSurfaceProtocol(device.protocol))
+            ImGui::TextDisabled("%s", L("La surface pilote les pistes sans aucune règle : faders, V-Pots, REC, SOLO, MUTE, SELECT, banques et transport. Une règle donne un autre rôle à un de ses boutons : « Apprendre », puis appuyez dessus.",
+                                        "The surface drives the tracks without any rule: faders, V-Pots, REC, SOLO, MUTE, SELECT, banks and transport. A rule gives one of its buttons another role: « Learn », then press it."));
+        else
+            ImGui::TextDisabled("%s", L("Aucune règle. « Apprendre », puis bougez un potard, un bouton, une touche… Une règle, c'est un contrôle de l'appareil, ses modifications et ce qu'il pilote dans CyDAW.",
                                     "No rule yet. « Learn », then move a knob, a button, a key… A rule is a control of the device, its modifiers and what it moves in CyDAW."));
         ImGui::PopTextWrapPos();
         return;
@@ -976,11 +1004,12 @@ void Controllers::Impl::drawControl(control::VirtualDevice& device, control::Vir
             edited |= ImGui::DragFloat("##a", &a, 0.01f, -1.0f, 1.0f, "%+.2f");
             break;
         case Kind::relative: {
-            static const char* encodings[3] { "64 ±", "64 =", "±64" };
-            auto encoding = std::clamp(static_cast<int>(std::lround(a)), 0, 2);
-            if (ImGui::Combo("##a", &encoding, encodings, 3))
+            const char* encodings[4] { "64 ±", "64 =", "±64", L("Auto", "Auto") };
+            auto encoding = std::clamp(static_cast<int>(std::lround(a)), 0, 3);
+            if (ImGui::Combo("##a", &encoding, encodings, 4))
                 a = static_cast<float>(encoding), edited = true;
-            ui::tooltip(L("Codage des crans : complément à deux, décalé de 64, bit de signe", "Tick encoding: two's complement, offset from 64, sign bit"));
+            ui::tooltip(L("Codage des crans : complément à deux, décalé de 64, bit de signe, ou reconnu quand il tourne",
+                          "Tick encoding: two's complement, offset from 64, sign bit, or found as it turns"));
             ImGui::SameLine();
             ImGui::SetNextItemWidth(dp(80.0f));
             edited |= ImGui::DragFloat("##b", &b, 0.0005f, 0.0005f, 0.25f, "%.4f");

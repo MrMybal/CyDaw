@@ -112,9 +112,21 @@ need(cmd="insert_device", track=track, key="comp-pro")
 inserted = need(cmd="insert_device", track=track, key="clean-channel", kind="module")
 types = {n["type"] for n in inserted["nodes"]}
 assert {"comp-pro", "clean-channel"} <= types and not inserted.get("compileError"), inserted
+# Nothing of the track goes: the whole chain comes after them, as one card.
+before = len(inserted["nodes"])
 chain = need(cmd="insert_device", track=track, key="clean-channel")
 types = {n["type"] for n in chain["nodes"]}
-assert {"gain-pan", "spectrum"} <= types and not ({"comp-pro", "clean-channel"} & types), chain
+assert {"comp-pro", "clean-channel"} <= types and len(chain["nodes"]) == before + 1 and not chain.get("compileError"), chain
+# In their place only when it is asked for.
+chain = need(cmd="insert_device", track=track, key="clean-channel", replace=True)
+types = {n["type"] for n in chain["nodes"]}
+assert "comp-pro" not in types and not chain.get("compileError"), chain
+# An instrument in place of the one played: the effects after it stay.
+keys = need(cmd="add_midi_track", name="Keys QA", instrument="opale-instrument")["name"]
+need(cmd="insert_device", track=keys, key="comp-pro")
+swapped = need(cmd="insert_device", track=keys, key="ambre-instrument")
+types = {n["type"] for n in swapped["nodes"]}
+assert "comp-pro" in types and not swapped.get("compileError"), swapped
 report = dict(defaults=True, recall=True, replace=True, rename=True, nested=True,
               persistence=True, internalParameterId=internal["id"], project=export["project"],
               hostParameters=len(runtime["publishedParameters"]), programs=2)

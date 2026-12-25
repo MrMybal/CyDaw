@@ -27,8 +27,10 @@ bool sameContent(const GraphScene::EditorNode& a, const GraphScene::EditorNode& 
 
 // A module's sockets are named after their ids ("input-37001"): the kind of
 // signal says more. A value input takes the name of the knob it drives.
+// (On a card: English, whatever the language.)
 cydaw::base::Text portLabel(const GraphScene::EditorPort& port, const GraphScene::EditorNode& node)
 {
+    const ui::ModuleText english;
     const auto name = port.name.trim();
     const auto lower = name.toLowerCase();
     if ((port.kind == 0 && (lower == "audio-in" || lower == "audio-out" || lower == "audio")) || lower == "input" || lower == "output"
@@ -102,22 +104,28 @@ void GraphScene::read(const GraphSlot& slot, const bool everySocket)
         language_ = ui::languageRevision();
         auto before = std::move(nodes_);
         auto contents = std::move(contents_);
+        const auto versions = std::move(versions_);
         const auto places = std::move(index_);
         nodes_ = graph.editorNodes();
         cables_ = graph.editorConnections();
         comments_ = graph.editorComments();
         contents_.clear();
         contents_.reserve(nodes_.size());
+        versions_.clear();
+        versions_.reserve(nodes_.size());
         index_.clear();
         index_.reserve(nodes_.size());
         for (std::size_t at = 0; at < nodes_.size(); ++at) {
             const auto& node = nodes_[at];
             index_.emplace(node.id, at);
             const auto was = places.find(node.id);
-            if (sameGraph && node.id != stale && was != places.end() && sameContent(before[was->second], node))
+            if (sameGraph && node.id != stale && was != places.end() && sameContent(before[was->second], node)) {
                 contents_.push_back(std::move(contents[was->second]));
-            else
+                versions_.push_back(versions[was->second]);
+            } else {
                 contents_.push_back(graph_layout::content(node));
+                versions_.push_back(reads_);
+            }
         }
         measure(everySocket);
         return;
@@ -146,12 +154,33 @@ void GraphScene::measure(const bool everySocket)
         card.node = &node;
         card.content = &contents_[at];
         for (const auto& port : node.ports) {
-            // Value inputs nothing feeds stay out of the way, except while a
-            // control cable looks for somewhere to land.
             const auto fed = cabled.contains({ node.id, port.id, port.input });
-            if (!fed && port.exposure != 1 && (port.exposure == 0 || (port.input && port.kind == 2 && !everySocket)))
+            if (!graph_layout::shows(port, card.content->shape, fed, everySocket))
                 continue;
-            (port.input ? card.inputs : card.outputs).push_back({ &port, {}, portLabel(port, node).toStdString(), fed });
+            Socket socket { &port, {}, portLabel(port, node).toStdString(), fed };
+            if (port.input && port.kind == 2 && !node.boundary && !(node.collapsed && card.content->shape == graph_layout::Shape::card)
+                && (port.exposure == 1 || card.content->shape != graph_layout::Shape::card)) {
+                // The number it takes: hidden while a cable gives it, not
+                // while one only moves it around.
+                const auto set = std::ranges::any_of(cables_, [&](const auto& cable) {
+                    return cable.destination == node.id && cable.destinationPort == port.id && !(cable.drivesParameter && cable.mode == 1);
+                });
+                socket.setting = graph_layout::settingOf(node, port);
+                if (socket.setting >= 0) {
+                    const auto& setting = node.parameters[static_cast<std::size_t>(socket.setting)];
+                    socket.value = setting.value;
+                    socket.minimum = setting.minimum;
+                    socket.maximum = setting.maximum;
+                } else {
+                    socket.value = port.defaultValue;
+                    socket.minimum = -1.0e6;
+                    socket.maximum = 1.0e6;
+                }
+                socket.field = !set
+                               && (socket.setting >= 0 || node.composite || node.typeKey.startsWith("value-")
+                                   || node.typeKey.startsWith("logic-") || node.typeKey == "map-range" || node.typeKey == "control-math");
+            }
+            (port.input ? card.inputs : card.outputs).push_back(std::move(socket));
         }
         card.rows = static_cast<int>(std::max(card.inputs.size(), card.outputs.size()));
         card.size = { graph_layout::width(node, *card.content), graph_layout::height(node, *card.content, card.rows) };
@@ -175,7 +204,70 @@ void GraphScene::measure(const bool everySocket)
         wire.to = to->second;
         wire.output = static_cast<std::size_t>(output - outputs.begin());
         wire.input = static_cast<std::size_t>(input - inputs.begin());
+        wire.firstNamed = wire.named() && std::ranges::none_of(wires_, [&cable](const Wire& other) {
+            return other.cable->source == cable.source && other.cable->sourcePort == cable.sourcePort && other.cable->link == cable.link;
+        });
         wires_.push_back(std::move(wire));
+    }
+    follow();
+}
+
+void GraphScene::follow()
+{
+    std::vector<std::vector<std::size_t>> after(cards_.size());
+    std::vector<std::vector<std::size_t>> before(cards_.size());
+    for (const auto& cable : cables_) {
+        const auto from = index_.find(cable.source);
+        const auto to = index_.find(cable.destination);
+        if (from == index_.end() || to == index_.end())
+            continue;
+        // The sound and the notes forward, whatever leads on back.
+        if (cable.kind < 2)
+            after[from->second].push_back(to->second);
+        before[to->second].push_back(from->second);
+    }
+    const auto reach = [](std::vector<std::size_t> pending, const std::vector<std::vector<std::size_t>>& ways) {
+        std::vector<bool> seen(ways.size());
+        for (const auto one : pending)
+            seen[one] = true;
+        while (!pending.empty()) {
+            const auto here = pending.back();
+            pending.pop_back();
+            for (const auto next : ways[here])
+                if (!seen[next]) {
+                    seen[next] = true;
+                    pending.push_back(next);
+                }
+        }
+        return seen;
+    };
+    const auto has = [](const EditorNode& node, const bool input) {
+        return std::ranges::any_of(node.ports, [input](const auto& port) { return port.input == input && port.kind < 2; });
+    };
+    std::vector<std::size_t> sources;
+    std::vector<std::size_t> ends;
+    for (std::size_t at = 0; at < nodes_.size(); ++at) {
+        const auto& node = nodes_[at];
+        if (has(node, false) && !has(node, true))
+            sources.push_back(at);
+        if (node.boundary && std::ranges::none_of(node.ports, [](const auto& port) { return !port.input; }))
+            ends.push_back(at);
+    }
+    // In a chain, said once: on the card it starts or stops at.
+    std::vector<bool> given(nodes_.size());
+    for (const auto& ways : after)
+        for (const auto to : ways)
+            given[to] = true;
+    const auto reached = reach(sources, after);
+    const auto leading = reach(ends, before);
+    for (std::size_t at = 0; at < nodes_.size(); ++at) {
+        const auto& node = nodes_[at];
+        // A container's parts and what only shows a signal are as they are.
+        if (node.boundary || node.categoryKey == "nodes.category.containers" || node.categoryKey == "nodes.category.analyzers"
+            || node.typeKey.startsWith("container-"))
+            continue;
+        cards_[at].nothingComes = has(node, true) && has(node, false) && !reached[at] && !given[at];
+        cards_[at].leadsNowhere = reached[at] && has(node, false) && !ends.empty() && !leading[at] && after[at].empty();
     }
 }
 
@@ -199,14 +291,22 @@ void GraphScene::place(const View& view)
         const auto& position = card.node->position;
         card.min = view.screen({ position.x * worldX, position.y * worldY });
         card.max = { card.min.x + card.size.x * s, card.min.y + card.size.y * s };
-        card.headerHeight = header * s;
-        card.bodyTop = card.min.y + (header + (card.rows > 0 ? static_cast<float>(card.rows) * portRow + 8.0f : 0.0f)) * s;
+        const auto& content = *card.content;
+        const auto sign = content.shape == Shape::sign;
+        card.headerHeight = headerOf(*card.node, content, card.rows) * s;
+        card.bodyTop = card.min.y
+                       + (content.shape == Shape::small ? smallHeader + 4.0f + static_cast<float>(card.rows) * portRow
+                                                        : header + (card.rows > 0 ? static_cast<float>(card.rows) * portRow + 8.0f : 0.0f))
+                             * s;
+        const auto first = socketsTop(*card.node, content);
         card.visible = shown(card.min, card.max);
         const auto line = [&](std::vector<Socket>& sockets, const float x) {
+            // A sign's are in the middle of its side.
+            const auto aside = sign ? (card.size.y - static_cast<float>(sockets.size()) * portRow) * 0.5f : first;
             for (std::size_t row = 0; row < sockets.size(); ++row)
-                sockets[row].centre = { x, card.node->collapsed
+                sockets[row].centre = { x, card.node->collapsed && !sign
                                                ? card.min.y + card.headerHeight * 0.5f + static_cast<float>(row) * 3.0f * s
-                                               : card.min.y + (header + 4.0f + (static_cast<float>(row) + 0.5f) * portRow) * s };
+                                               : card.min.y + (aside + (static_cast<float>(row) + 0.5f) * portRow) * s };
         };
         line(card.inputs, card.min.x);
         line(card.outputs, card.max.x);
@@ -218,6 +318,12 @@ void GraphScene::place(const View& view)
             wire.path.push_back(view.screen({ point.x * worldX, point.y * worldY }));
         wire.path.push_back(cards_[wire.to].inputs[wire.input].centre);
         wire.curves.clear();
+        if (wire.named()) {
+            // Told at its ends: no line, nothing to catch in between.
+            wire.boxMin = wire.boxMax = wire.path.front();
+            wire.visible = cards_[wire.from].visible || cards_[wire.to].visible;
+            continue;
+        }
         const auto last = wire.path.size() - 1;
         if (last == 1) {
             wire.curves.push_back(curve(wire.path[0], wire.path[1], s));
@@ -262,6 +368,12 @@ ImVec2 GraphScene::Wire::at(const float t) const
     return ImBezierCubicCalc(on.a, on.c1, on.c2, on.b, whole - static_cast<float>(part));
 }
 
+std::uint64_t GraphScene::versionOf(const std::uint64_t card) const
+{
+    const auto found = index_.find(card);
+    return found != index_.end() && found->second < versions_.size() ? versions_[found->second] : 0;
+}
+
 const GraphScene::Card* GraphScene::card(const std::uint64_t id) const
 {
     const auto found = index_.find(id);
@@ -286,7 +398,7 @@ const GraphScene::Wire* GraphScene::wireAt(const ImVec2 point, const float reach
     const Wire* found = nullptr;
     auto best = reach;
     for (const auto& wire : wires_) {
-        if (!wire.visible)
+        if (!wire.visible || wire.named())
             continue;
         if (const auto away = distance(wire, point, best); away < best) {
             best = away;

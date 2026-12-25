@@ -64,7 +64,7 @@ void save(const std::map<Location, cydaw::base::File>& folders)
     }
     auto* root = new cydaw::base::Object();
     root->setProperty("format", "CyDAW Locations");
-    root->setProperty("version", 1);
+    root->setProperty("version", 2);
     root->setProperty("folders", cydaw::base::Value(list));
     const auto file = settingsFile();
     (void) file.getParentDirectory().createDirectory();
@@ -88,6 +88,7 @@ const char* key(const Location location)
     case Location::mixes: return "mixes";
     case Location::foundry: return "foundry";
     case Location::processings: return "processings";
+    case Location::controllers: return "controllers";
     }
     return "";
 }
@@ -123,6 +124,7 @@ cydaw::base::File defaultFolder(const Location location)
     case Location::mixes: return documents().getChildFile("Mixes");
     case Location::foundry: return documents().getChildFile("Foundry");
     case Location::processings: return documents().getChildFile("Processings");
+    case Location::controllers: return documents().getChildFile("Controllers");
     }
     return localData();
 }
@@ -167,6 +169,21 @@ void load()
                         chosen()[*location] = cydaw::base::File(portable.path() / relative);
                 } else if (cydaw::base::File::isAbsolutePath(path))
                     chosen()[*location] = cydaw::base::File(path);
+    // Settings from before the controllers had a folder: beside the user's
+    // others, when all of them were put in one place.
+    if (static_cast<int>(json.getProperty("version", 1)) < 2) {
+        cydaw::base::File root;
+        auto together = true;
+        for (const auto location : { Location::soundModels, Location::devices, Location::presets, Location::mixes, Location::foundry,
+                                     Location::processings }) {
+            const auto found = chosen().find(location);
+            const auto parent = found != chosen().end() ? found->second.getParentDirectory() : cydaw::base::File {};
+            together = together && parent != cydaw::base::File {} && (root == cydaw::base::File {} || parent == root);
+            root = parent;
+        }
+        if (together)
+            chosen().try_emplace(Location::controllers, inside(Location::controllers, root));
+    }
 }
 
 void setSaving(const bool on)
@@ -248,6 +265,12 @@ cydaw::base::Array<cydaw::base::File> contentOf(const Location location, const c
         break;
     case Location::processings:
         items.addArray(where.findChildFiles(cydaw::base::File::findFiles, false, "*.cyprocess"));
+        break;
+    case Location::controllers:
+        // The controllers' profiles and the external synths' descriptions.
+        for (const auto* kind : { "Profiles", "Synths" })
+            if (const auto folder = where.getChildFile(kind); folder.isDirectory())
+                items.add(folder);
         break;
     case Location::mixes:
     case Location::foundry:

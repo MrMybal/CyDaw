@@ -1,0 +1,15 @@
+{
+  "format": "CyDAW controller",
+  "version": 1,
+  "name": "Mackie Control extender",
+  "description": "Eight more strips beside a Mackie Control surface. Put it after or before the main unit in the list of devices, as it stands on the desk.",
+  "ports": [
+    "Mackie Control XT",
+    "MCU XT"
+  ],
+  "device": {
+    "protocol": "mackie-xt",
+    "controls": []
+  },
+  "assignments": []
+}

@@ -18,6 +18,10 @@ public:
 private:
     void drawModulation(const TrackRef& track);
     void drawBus(const TrackRef& busRef);
+    // The clip's field just drawn, dragged: one step of the history from the
+    // press to the release.
+    void holdClipEdit(const ClipRef& clip);
+    void endClipEdit();
 
     cyui::InspectorState masterInspector_;
     std::optional<TrackRef> masterOwner_;
@@ -25,6 +29,7 @@ private:
     bool masterObserved_ {};
     std::uint64_t masterSerial_ {}, masterRevision_ {};
     int masterFrame_ {-1};
+    std::optional<ClipRef> clipEdit_;
     Studio& studio_;
     UiState& state_;
 };

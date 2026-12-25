@@ -7,7 +7,7 @@ order: 3
 kind: guide
 previous: workspace
 next: midi
-revision: 6c1459e18735f554
+revision: 21904a6bacbc419f
 ---
 
 ## Overview {#overview}
@@ -25,7 +25,22 @@ Arrangement builds a song on a shared musical timeline. Audio tracks play record
 ## Add tracks and clips {#clips}
 Use the plus/Track menu or drag files from Browser or the file manager. An audio file dropped on an audio lane becomes a clip at that time. A sound used on a MIDI track becomes a sampler source instead. Double-click an empty MIDI lane to create a note clip; double-click a clip to open Editor.
 
-Drag a clip to move it in time or to a compatible track. Its edges trim it. Split at the playhead with S (audio and MIDI clips), copy, cut and paste with Ctrl+C, X and V, duplicate with Ctrl+D and delete a selection with Delete. Ctrl+Z takes Studio actions back in the order they were done, a removed track included. Use short fades at audio joins. Reverse reverses time; polarity inversion changes waveform sign and is a separate operation.
+Drag a clip to move it in time or to a compatible track. Its edges trim it, and nothing is lost. Split at the playhead with S (audio and MIDI clips), copy, cut and paste with Ctrl+C, X and V, duplicate with Ctrl+D and delete a selection with Delete. Ctrl+Z takes Studio actions back in the order they were done, a removed track included. Use short fades at audio joins. Reverse reverses time; polarity inversion changes waveform sign and is a separate operation.
+
+## Edges, loop and content of a clip {#window}
+A clip, audio or MIDI, is a window on its content. Move an edge in and the music past it is hidden; move it out and it is back. The left edge keeps the music in its place in the song.
+
+| Gesture | Effect |
+| --- | --- |
+| Drag an edge | Trim or extend. Past the content: silence, or the loop when it is on. |
+| Lower part of the right edge | Repeat the clip: its loop turns on and plays up to the edge. |
+| End of the first turn, lower half | Length of the loop. |
+| Alt + drag an edge | Stretch the clip to that point. |
+| Ctrl + drag the clip | Slide the content under the edges, which do not move. |
+| Top corners | Fade in and fade out of an audio clip. |
+| Ctrl+Shift+J | Consolidate: one clip without a loop that sounds the same. |
+
+The loop can be anywhere in the clip: what comes before it plays once, then it turns until the end. The Inspector has the same settings as numbers: start, length, offset, loop start and loop length. The Editor shows what the edges hide dimmed. An audio clip with several takes has to be flattened before it can be repeated. Projects made before this version keep their sound.
 
 ## Record {#recording}
 

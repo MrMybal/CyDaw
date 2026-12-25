@@ -6,6 +6,8 @@
 #include <cydaw/base/Text.h>
 #include <cydaw/integration/CyAudioCoreAudioFormats.h>
 #include "AudioEditorView.h"
+#include "../app/ClipWindow.h"
+#include "ClipLanes.h"
 #include "ClipReference.h"
 
 #include "Icons.h"
@@ -140,28 +142,30 @@ const ProcessKind& processAt(const int index)
 
 using Bounds = AudioClipBounds;
 
-Bounds boundsOf(const AudioClip& clip)
+// Whether a moment of the content is heard: between the clip's start and its
+// stop, or its loop's end; in its loop from the second turn on.
+bool isHeard(const Bounds& b, const double at)
 {
-    Bounds b;
-    b.duration = std::max(0.001, clip.durationSeconds);
-    b.playStart = std::clamp(clip.playStartSeconds, 0.0, b.duration - 0.001);
-    b.playEnd = clip.playEndSeconds > b.playStart + 1.0e-6 ? std::min(clip.playEndSeconds, b.duration) : b.duration;
-    b.loopStart = std::clamp(clip.loopStartSeconds, b.playStart, std::max(b.playStart, b.playEnd - 0.001));
-    b.loopEnd = clip.loopEndSeconds > b.loopStart + 1.0e-6 ? std::min(clip.loopEndSeconds, b.playEnd) : b.playEnd;
-    b.looping = clip.looping;
-    return b;
+    if (at >= b.playStart && at <= (b.looping ? std::min(b.playEnd, b.loopEnd) : b.playEnd))
+        return true;
+    return b.looping && b.loopEnd < b.playEnd - 1.0e-6 && at >= b.loopStart && at <= b.loopEnd;
 }
 
-// "-1.3", "1.1", "2": bars and beats counted from the loop's start (the bar
-// before it is -1, as Bitwig counts).
-cydaw::base::Text barsBeats(const double beats, const int numerator, const bool withBeat)
+// The content's first and last moments, its sounds'.
+std::pair<double, double> contentOf(const std::vector<app::AudioTrackController::AudioEvent>& events, const double duration)
 {
-    const auto whole = static_cast<long long>(std::floor(beats + 1.0e-6));
-    const auto bar = static_cast<long long>(std::floor(static_cast<double>(whole) / numerator));
-    const auto beat = whole - bar * numerator + 1;
-    const auto shown = bar >= 0 ? bar + 1 : bar;
-    return withBeat ? cydaw::base::Text(shown) + "." + cydaw::base::Text(beat) : cydaw::base::Text(shown);
+    if (events.empty())
+        return { 0.0, duration };
+    auto from = events.front().startSeconds;
+    auto to = from;
+    for (const auto& event : events) {
+        from = std::min(from, event.startSeconds);
+        to = std::max(to, event.startSeconds + event.durationSeconds);
+    }
+    return { from, to };
 }
+
+using clip_lanes::barsBeats;
 
 } // namespace
 
@@ -189,12 +193,43 @@ double AudioEditorView::secondsAt(const float x) const
     return scroll_ + static_cast<double>(x - laneLeft_) / std::max(1.0e-9, pixelsPerSecond_);
 }
 
+AudioClipBounds AudioEditorView::boundsOf(const AudioClip& clip) const
+{
+    Bounds b;
+    b.duration = std::max(0.001, clip.durationSeconds);
+    b.looping = clip.looping;
+    if (!launcher()) {
+        // The arrangement plays a clip from its left edge to its right one;
+        // its loop is anywhere in its content.
+        b.playEnd = b.duration;
+        const auto held = clip.loopEndSeconds > clip.loopStartSeconds + 1.0e-6;
+        b.loopStart = held ? clip.loopStartSeconds : 0.0;
+        b.loopEnd = held ? clip.loopEndSeconds : b.duration;
+        return b;
+    }
+    b.playStart = std::clamp(clip.playStartSeconds, 0.0, b.duration - 0.001);
+    b.playEnd = clip.playEndSeconds > b.playStart + 1.0e-6 ? std::min(clip.playEndSeconds, b.duration) : b.duration;
+    b.loopStart = std::clamp(clip.loopStartSeconds, b.playStart, std::max(b.playStart, b.playEnd - 0.001));
+    b.loopEnd = clip.loopEndSeconds > b.loopStart + 1.0e-6 ? std::min(clip.loopEndSeconds, b.playEnd) : b.playEnd;
+    return b;
+}
+
 double AudioEditorView::viewLength(const AudioClip& clip, const std::vector<AudioEvent>& events) const
 {
+    // In the arrangement, what the clip shows: the hour its edges may hide
+    // is a zoom away.
+    if (!launcher())
+        return std::max(0.05, clip.durationSeconds * 1.06);
     auto end = std::max(clip.durationSeconds, clip.playEndSeconds);
     for (const auto& event : events)
         end = std::max(end, event.startSeconds + event.durationSeconds);
     return std::max(0.05, end * 1.06);
+}
+
+double AudioEditorView::closestZoomOut(const AudioClip& clip, const std::vector<AudioEvent>& events) const
+{
+    const auto [from, to] = contentOf(events, clip.durationSeconds);
+    return static_cast<double>(laneWidth_) / std::max(viewLength(clip, events), to - from);
 }
 
 // The view goes before the clip as far as one likes.
@@ -215,7 +250,8 @@ AudioClipBounds AudioEditorView::shownBounds(const AudioClip& clip) const
 void AudioEditorView::fit(const AudioClip& clip, const std::vector<AudioEvent>& events)
 {
     pixelsPerSecond_ = static_cast<double>(std::max(dp(80.0f), laneWidth_)) / viewLength(clip, events);
-    scroll_ = 0.0;
+    // A little of what is before the left edge too.
+    scroll_ = launcher() ? 0.0 : -clip.durationSeconds * 0.02;
 }
 
 double AudioEditorView::beatSeconds() const
@@ -302,6 +338,14 @@ std::vector<AudioEditorView::AudioEvent> AudioEditorView::eventsOf(const AudioCl
     if (clip.sourceFile == cydaw::base::File())
         return {};
     return { soleEvent(clip) };
+}
+
+std::vector<AudioEditorView::AudioEvent> AudioEditorView::hiddenContent(const AudioClip& clip, const std::vector<AudioEvent>& events)
+{
+    if (clip.usesEventTimeline)
+        return events;
+    auto whole = clip;
+    return app::clip_window::holdSounds(whole) ? whole.events : events;
 }
 
 void AudioEditorView::remember(const TrackRef& track, const cydaw::base::Text& label)
@@ -465,9 +509,42 @@ bool AudioEditorView::setBounds(const TrackRef& track, const AudioClip& clip, co
     auto& engine = studio_.engine();
     const auto length = std::max({ 0.02, duration, playEnd });
     if (!launcher())
-        return engine.setAudioClipTimelineBounds(track.audioIndex, clip.id, length, playStart, playEnd, loopStart, loopEnd, looping);
+        return setWindow(track, clip, { playEnd, playStart, playEnd, loopStart, loopEnd, looping });
     remember(track, ui::Ls("Plage du clip", "Clip range"));
     return engine.setLauncherClipTimelineBounds(track.audioIndex, scene_, length, playStart, playEnd, loopStart, loopEnd, looping);
+}
+
+bool AudioEditorView::setWindow(const TrackRef& track, const AudioClip& clip, const AudioClipBounds& next)
+{
+    namespace window = app::clip_window;
+    const auto now = boundsOf(clip);
+    auto edited = clip;
+    const auto loops = next.looping != now.looping || std::abs(next.loopStart - now.loopStart) > 1.0e-9
+                       || std::abs(next.loopEnd - now.loopEnd) > 1.0e-9;
+    if (loops && !window::setLoop(edited, next.looping, next.loopStart, next.loopEnd)) {
+        report(ui::Ls("Ce clip a plusieurs prises : aplatissez-les pour le répéter", "This clip has several takes: flatten them to repeat it"), true);
+        return false;
+    }
+    const auto longer = std::abs(next.playEnd - now.playEnd) > 1.0e-9 && window::moveRightEdge(edited, next.playEnd);
+    const auto before = edited;
+    const auto moved = std::abs(next.playStart) > 1.0e-9 && window::moveLeftEdge(edited, next.playStart);
+    if (!loops && !longer && !moved)
+        return false;
+    if (!studio_.engine().replaceAudioClip(track.audioIndex, edited))
+        return false;
+    if (moved)
+        // The content's times count from the left edge: the view stays on
+        // the music.
+        followContent(window::shiftFor(before, edited.startSeconds - before.startSeconds));
+    return true;
+}
+
+void AudioEditorView::followContent(const double by)
+{
+    scroll_ += by;
+    cursor_ += by;
+    selectionStart_ += by;
+    selectionEnd_ += by;
 }
 
 bool AudioEditorView::commitTimeline(const TrackRef& track, const AudioClip& clip, std::vector<AudioEvent> events, AudioClipBounds next,
@@ -475,53 +552,42 @@ bool AudioEditorView::commitTimeline(const TrackRef& track, const AudioClip& cli
 {
     auto& engine = studio_.engine();
     const auto index = track.audioIndex;
+    if (!launcher()) {
+        if (eventsChanged) {
+            const auto done = engine.replaceAudioClipEvents(index, clip.id, std::move(events));
+            if (done.failed())
+                report(done.getErrorMessage(), true);
+            return done.wasOk();
+        }
+        return setWindow(track, clip, next);
+    }
     // Anything before the content's start: everything moves later by as much.
     auto earliest = std::min(next.playStart, next.loopStart);
     for (const auto& event : events)
         earliest = std::min(earliest, event.startSeconds);
     const auto by = earliest < 0.0 ? -earliest : 0.0;
-    if (by > 0.0 && !launcher()) {
-        report(ui::Ls("Dans l'arrangement, le clip commence à sa place : déplacez le clip lui-même.",
-                      "In the arrangement the clip starts at its place: move the clip itself."),
-               true);
-        return false;
-    }
     next.playStart += by;
     next.playEnd += by;
     next.loopStart += by;
     next.loopEnd += by;
     next.duration = std::max({ 0.02, next.duration + by, next.playEnd });
-    if (launcher()) {
-        remember(track, label);
-        if (by > 0.0 || eventsChanged) {
-            for (auto& event : events) {
-                event.startSeconds += by;
-                if (event.id == clip.id)
-                    event.id = 0;
-            }
-            if (const auto done = engine.replaceLauncherClipEvents(index, scene_, std::move(events)); done.failed()) {
-                report(done.getErrorMessage(), true);
-                return false;
-            }
+    remember(track, label);
+    if (by > 0.0 || eventsChanged) {
+        for (auto& event : events) {
+            event.startSeconds += by;
+            if (event.id == clip.id)
+                event.id = 0;
         }
-        const auto done = engine.setLauncherClipTimelineBounds(index, scene_, next.duration, next.playStart, next.playEnd, next.loopStart,
-                                                               next.loopEnd, next.looping);
-        if (done && by > 0.0) {
-            // The view stays on the music.
-            scroll_ += by;
-            cursor_ += by;
-            selectionStart_ += by;
-            selectionEnd_ += by;
-        }
-        return done;
-    }
-    if (eventsChanged)
-        if (const auto done = engine.replaceAudioClipEvents(index, clip.id, std::move(events)); done.failed()) {
+        if (const auto done = engine.replaceLauncherClipEvents(index, scene_, std::move(events)); done.failed()) {
             report(done.getErrorMessage(), true);
             return false;
         }
-    return engine.setAudioClipTimelineBounds(index, clip.id, next.duration, next.playStart, next.playEnd, next.loopStart, next.loopEnd,
-                                             next.looping);
+    }
+    const auto done = engine.setLauncherClipTimelineBounds(index, scene_, next.duration, next.playStart, next.playEnd, next.loopStart,
+                                                           next.loopEnd, next.looping);
+    if (done && by > 0.0)
+        followContent(by);
+    return done;
 }
 
 void AudioEditorView::addEvent(const TrackRef& track, const AudioClip& clip, const cydaw::base::File& file, const double at)
@@ -657,8 +723,16 @@ void AudioEditorView::drawClip(const TrackRef& track, const AudioClip& clip)
     }
     if (std::none_of(events.begin(), events.end(), [this](const auto& e) { return e.id == selectedEvent_; }))
         selectedEvent_ = 0;
-    gridOrigin_ = boundsOf(clip).loopStart;
     auto& engine = studio_.engine();
+    // The grid: a launcher clip's from its loop's start; the arrangement's is
+    // the song's, from the bar the clip starts in.
+    gridOrigin_ = boundsOf(clip).loopStart;
+    if (!launcher()) {
+        const auto bar = std::max(1.0, static_cast<double>(engine.beatsPerBar()));
+        const auto beat = engine.beatAtTime(clip.startSeconds);
+        const auto origin = engine.timeAtBeat(std::floor(beat / bar + 1.0e-6) * bar) - clip.startSeconds;
+        gridOrigin_ = std::abs(origin) < 1.0e-6 ? 0.0 : origin;
+    }
     tempo_ = launcher() ? engine.tempo() : engine.tempoMap().atBeat(engine.beatAtTime(clip.startSeconds)).bpm;
     // Hearing a sound or a part stops at its end.
     if (previewEnd_ && (!engine.isSamplePreviewing() || engine.samplePreviewPositionSeconds() >= *previewEnd_)) {
@@ -902,7 +976,7 @@ void AudioEditorView::drawToolbar(const TrackRef& track, const AudioClip& clip, 
     ImGui::SameLine(0.0f, dp(2.0f));
     if (ui::iconButton(icon::zoomOut, L("Dézoomer", "Zoom out")) && pixelsPerSecond_ > 0.0) {
         const auto centre = scroll_ + laneWidth_ * 0.5 / pixelsPerSecond_;
-        pixelsPerSecond_ = std::max(static_cast<double>(laneWidth_) / viewLength(clip, events) * 0.5, pixelsPerSecond_ / 1.6);
+        pixelsPerSecond_ = std::max(closestZoomOut(clip, events) * 0.5, pixelsPerSecond_ / 1.6);
         scroll_ = std::max(kScrollFloor, centre - laneWidth_ * 0.5 / pixelsPerSecond_);
     }
     ImGui::SameLine(0.0f, dp(2.0f));
@@ -946,7 +1020,8 @@ void AudioEditorView::drawOverview(const AudioClip& clip, const std::vector<Audi
     ImGui::InvisibleButton("##audioOverview", size);
     list->AddRectFilled(origin, end, p.bg0, dp(2.0f));
     const auto from = std::min(0.0, scroll_);
-    const auto total = viewLength(clip, events) - from;
+    // (All of what is seen, out to what the clip's edges hide.)
+    const auto total = std::max(viewLength(clip, events), launcher() ? 0.0 : scroll_ + laneWidth_ / std::max(1.0e-9, pixelsPerSecond_)) - from;
     const auto xAt = [&](const double t) { return origin.x + static_cast<float>((t - from) / total) * size.x; };
     const auto bounds = shownBounds(clip);
     list->AddRectFilled(ImVec2(xAt(bounds.playStart), origin.y), ImVec2(xAt(bounds.playEnd), end.y), theme::alpha(p.bg3, 0.5f));
@@ -1012,7 +1087,7 @@ void AudioEditorView::drawRuler(const TrackRef& track, const AudioClip& clip, co
     list->PushClipRect(barMin, end, true);
     list->AddRectFilled(barMin, barMax, p.bg1);
     // Before the clip's content: nothing yet.
-    if (xOf(0.0) > barMin.x)
+    if (launcher() && xOf(0.0) > barMin.x)
         list->AddRectFilled(barMin, ImVec2(xOf(0.0), barMax.y), theme::alpha(p.bg0, 0.8f));
     // The loop, on top: a bracket over its part (dim when off).
     const auto loopA = xOf(shown.loopStart);
@@ -1022,7 +1097,9 @@ void AudioEditorView::drawRuler(const TrackRef& track, const AudioClip& clip, co
     list->AddRectFilled(ImVec2(loopA, barMin.y + dp(1.0f)), ImVec2(loopA + dp(3.0f), loopMax.y), loopColour);
     list->AddRectFilled(ImVec2(loopB - dp(3.0f), barMin.y + dp(1.0f)), ImVec2(loopB, loopMax.y), loopColour);
     // Below: its content, where it plays, its flags (start pointing in, stop).
-    list->AddRectFilled(ImVec2(xOf(0.0), loopMax.y + dp(4.0f)), ImVec2(xOf(std::max(shown.duration, shown.playEnd)), barMax.y - dp(4.0f)), p.bg3);
+    const auto [contentFrom, contentTo] = launcher() ? std::pair { 0.0, std::max(shown.duration, shown.playEnd) }
+                                                     : contentOf(events, shown.duration);
+    list->AddRectFilled(ImVec2(xOf(contentFrom), loopMax.y + dp(4.0f)), ImVec2(xOf(contentTo), barMax.y - dp(4.0f)), p.bg3);
     const auto playColour = theme::fromArgb(clip.colour != 0 ? clip.colour : 0xffff9b2fu);
     const auto startX = xOf(shown.playStart);
     const auto stopX = xOf(shown.playEnd);
@@ -1071,6 +1148,13 @@ void AudioEditorView::drawRuler(const TrackRef& track, const AudioClip& clip, co
                   : at > shown.loopStart && at < shown.loopEnd ? L("La boucle : glissez pour la déplacer ; clic droit : son menu",
                                                                    "The loop: drag to move it; right click: its menu")
                                                                : L("La boucle", "The loop");
+        else if (!launcher())
+            tip = near(startX) ? L("Bord gauche du clip : glissez-le, la musique reste à sa place",
+                                   "The clip's left edge: drag it, the music stays in its place")
+                  : near(stopX) ? L("Bord droit du clip : glissez-le ; plus loin que la boucle, elle se répète",
+                                    "The clip's right edge: drag it; further than the loop, it repeats")
+                                : L("Ce que le clip fait entendre, entre ses deux bords. Le reste est caché, pas effacé ; la boucle est au-dessus.",
+                                    "What the clip plays, between its two edges. The rest is hidden, not erased; the loop is above.");
         else
             tip = near(startX) ? L("Début : où le clip commence à jouer. Glissez-le, même avant le son.",
                                    "Start: where the clip starts playing. Drag it, even before the sound.")
@@ -1102,14 +1186,17 @@ void AudioEditorView::drawRuler(const TrackRef& track, const AudioClip& clip, co
             cursor_ = snap(at);
     }
     if (ImGui::IsItemActive() && rulerDrag) {
-        // Before the clip's content only for a launcher clip (its content then
-        // moves later); an arrangement clip's starts at its place.
-        const auto floor = launcher() ? minScroll(clip, events) : 0.0;
+        const auto floor = minScroll(clip, events);
         auto d = boundsOf(clip);
         const auto value = std::max(floor, snap(at));
         switch (drag_) {
         case Drag::playStart:
             d.playStart = std::min(value, d.playEnd - 0.001);
+            if (!launcher()) {
+                // (Not before the song's start.)
+                d.playStart = std::max(d.playStart, -clip.startSeconds);
+                break;
+            }
             if (d.loopStart < d.playStart)
                 d.loopStart = d.playStart;
             if (d.loopEnd <= d.loopStart + 0.001)
@@ -1117,6 +1204,10 @@ void AudioEditorView::drawRuler(const TrackRef& track, const AudioClip& clip, co
             break;
         case Drag::playEnd:
             d.playEnd = std::max(value, d.playStart + 0.001);
+            if (!launcher()) {
+                d.duration = d.playEnd;
+                break;
+            }
             d.duration = std::max(d.duration, d.playEnd);
             if (d.loopEnd > d.playEnd)
                 d.loopEnd = d.playEnd;
@@ -1124,13 +1215,13 @@ void AudioEditorView::drawRuler(const TrackRef& track, const AudioClip& clip, co
                 d.loopStart = d.playStart;
             break;
         case Drag::loopStart:
-            d.loopStart = std::min(value, d.loopEnd - 0.001);
-            if (d.playStart > d.loopStart)
+            d.loopStart = std::min(value, d.loopEnd - app::clip_window::shortestTurn);
+            if (launcher() && d.playStart > d.loopStart)
                 d.playStart = d.loopStart;
             break;
         case Drag::loopEnd:
-            d.loopEnd = std::max(value, d.loopStart + 0.001);
-            if (d.playEnd < d.loopEnd) {
+            d.loopEnd = std::max(value, d.loopStart + app::clip_window::shortestTurn);
+            if (launcher() && d.playEnd < d.loopEnd) {
                 d.playEnd = d.loopEnd;
                 d.duration = std::max(d.duration, d.playEnd);
             }
@@ -1139,6 +1230,8 @@ void AudioEditorView::drawRuler(const TrackRef& track, const AudioClip& clip, co
             const auto start = std::max(floor, snap(originStart_ + (at - grab_)));
             d.loopStart = start;
             d.loopEnd = start + originDuration_;
+            if (!launcher())
+                break;
             d.playStart = std::min(d.playStart, d.loopStart);
             d.playEnd = std::max(d.playEnd, d.loopEnd);
             d.duration = std::max(d.duration, d.playEnd);
@@ -1167,22 +1260,29 @@ void AudioEditorView::drawRuler(const TrackRef& track, const AudioClip& clip, co
             now.loopStart = selectionStart_;
             now.loopEnd = selectionEnd_;
             now.looping = true;
-            now.playStart = std::min(now.playStart, now.loopStart);
-            now.playEnd = std::max(now.playEnd, now.loopEnd);
-            now.duration = std::max(now.duration, now.playEnd);
+            if (launcher()) {
+                now.playStart = std::min(now.playStart, now.loopStart);
+                now.playEnd = std::max(now.playEnd, now.loopEnd);
+                now.duration = std::max(now.duration, now.playEnd);
+            }
             if (commitTimeline(track, clip, events, now, ui::Ls("Boucle sur la sélection", "Loop the selection")))
                 studio_.markDirty();
         }
         if (ImGui::MenuItem(L("Jouer la sélection seule", "Play the selection alone"), nullptr, false, selected)) {
-            now.playStart = now.loopStart = selectionStart_;
-            now.playEnd = now.loopEnd = selectionEnd_;
+            now.playStart = selectionStart_;
+            now.playEnd = selectionEnd_;
+            if (launcher()) {
+                now.loopStart = selectionStart_;
+                now.loopEnd = selectionEnd_;
+            }
             now.duration = std::max(now.duration, now.playEnd);
             if (commitTimeline(track, clip, events, now, ui::Ls("Plage du clip", "Clip range")))
                 studio_.markDirty();
         }
         if (ImGui::MenuItem(L("Début au curseur", "Start at the cursor"))) {
             now.playStart = std::min(cursor_, now.playEnd - 0.001);
-            now.loopStart = std::max(now.loopStart, now.playStart);
+            if (launcher())
+                now.loopStart = std::max(now.loopStart, now.playStart);
             if (commitTimeline(track, clip, events, now, ui::Ls("Début du clip", "Clip start")))
                 studio_.markDirty();
         }
@@ -1190,14 +1290,21 @@ void AudioEditorView::drawRuler(const TrackRef& track, const AudioClip& clip, co
             auto first = now.duration;
             for (const auto& event : events)
                 first = std::min(first, event.startSeconds);
-            now.playStart = now.loopStart = std::clamp(first, 0.0, now.playEnd - 0.001);
+            now.playStart = std::clamp(first, launcher() ? 0.0 : -clip.startSeconds, now.playEnd - 0.001);
+            if (launcher() || (first < now.loopEnd - app::clip_window::shortestTurn && now.looping))
+                now.loopStart = now.playStart;
             if (commitTimeline(track, clip, events, now, ui::Ls("Début du clip", "Clip start")))
                 studio_.markDirty();
         }
         if (ImGui::MenuItem(L("Tout le clip joue", "The whole clip plays"))) {
             now.playStart = 0.0;
             now.playEnd = now.duration;
-            if (!now.looping) {
+            if (!launcher()) {
+                // Out to all that its edges hide.
+                const auto [from, to] = contentOf(hiddenContent(clip, events), now.duration);
+                now.playStart = std::max(from, -clip.startSeconds);
+                now.playEnd = to;
+            } else if (!now.looping) {
                 now.loopStart = 0.0;
                 now.loopEnd = now.duration;
             }
@@ -1226,8 +1333,10 @@ void AudioEditorView::drawRuler(const TrackRef& track, const AudioClip& clip, co
             selectionStart_ = selectionEnd_ = 0.0;
         }
     }
-    ui::tooltip(L("Mesures et temps depuis le début de la boucle (1.1). Glisser : sélectionner un passage ; clic : le curseur.",
-                  "Bars and beats from the loop's start (1.1). Drag: select a passage; click: the cursor."));
+    ui::tooltip(!launcher() ? L("Mesures et temps du morceau. Glisser : sélectionner un passage ; clic : le curseur.",
+                             "Bars and beats of the song. Drag: select a passage; click: the cursor.")
+                         : L("Mesures et temps depuis le début de la boucle (1.1). Glisser : sélectionner un passage ; clic : le curseur.",
+                             "Bars and beats from the loop's start (1.1). Drag: select a passage; click: the cursor."));
     ImGui::SetCursorScreenPos(ImVec2(top.x, end.y));
 }
 
@@ -1244,12 +1353,12 @@ void AudioEditorView::drawEvents(const TrackRef& track, const AudioClip& clip, c
     const auto bounds = shownBounds(clip);
     const auto mouse = ImGui::GetIO().MousePos;
     const auto at = secondsAt(mouse.x);
-    const auto floor = launcher() ? minScroll(clip, events) : 0.0;
+    const auto floor = minScroll(clip, events);
 
     list->PushClipRect(origin, end, true);
     list->AddRectFilled(origin, end, p.bg0);
     // Before the content's start: room to move the start or a sound there.
-    if (xOf(0.0) > origin.x)
+    if (launcher() && xOf(0.0) > origin.x)
         list->AddRectFilled(origin, ImVec2(xOf(0.0), end.y), theme::alpha(p.bg1, 0.9f));
     // What plays brighter; before the start and after the stop, dimmed.
     list->AddRectFilled(ImVec2(xOf(bounds.playStart), origin.y), ImVec2(xOf(bounds.playEnd), end.y), theme::alpha(p.bg2, 0.55f));
@@ -1367,7 +1476,7 @@ void AudioEditorView::drawEvents(const TrackRef& track, const AudioClip& clip, c
                     float low = 0.0f;
                     float high = 0.0f;
                     thumbnail->getApproximateMinMax(std::min(s0, s1), std::max(s0, s1) + 1.0e-4, channel, low, high);
-                    const auto inside = bounds.playStart <= shown.start + t0 && shown.start + t0 <= bounds.playEnd;
+                    const auto inside = isHeard(bounds, shown.start + t0);
                     list->AddRectFilled(ImVec2(x, centre - std::min(1.0f, high * gain) * half), ImVec2(x + 1.0f, centre - std::max(-1.0f, low * gain) * half + 1.0f),
                                         inside ? theme::alpha(theme::brighter(colour, 0.15f), 0.85f) : theme::alpha(colour, 0.38f));
                 }
@@ -1457,6 +1566,29 @@ void AudioEditorView::drawEvents(const TrackRef& track, const AudioClip& clip, c
                 hoveredPart = Drag::move;
         }
     }
+    // The clip's own sound goes on past its edges: there, faint.
+    if (!launcher() && !clip.usesEventTimeline && !events.empty() && drag_ != Drag::move && drag_ != Drag::trimStart && drag_ != Drag::trimEnd)
+        for (const auto& whole : hiddenContent(clip, events))
+            if (auto* thumbnail = waveforms_.get(whole.sourceFile)) {
+                const auto colour = theme::fromArgb(whole.colour != 0 ? whole.colour : 0xff53d0c2u);
+                const auto waveTop = origin.y - soundsScroll_ + dp(1.0f) + header;
+                const auto waveBottom = origin.y - soundsScroll_ + rowHeight - dp(1.0f) - footer;
+                const auto centre = (waveTop + waveBottom) * 0.5f;
+                const auto half = (waveBottom - waveTop) * 0.46f;
+                const auto draw = [&](const double from, const double to) {
+                    for (auto x = std::max(origin.x, xOf(from)); x < std::min(end.x, xOf(to)); x += 1.0f) {
+                        const auto s0 = app::AudioTrackController::eventSourceTime(whole, secondsAt(x) - whole.startSeconds);
+                        const auto s1 = app::AudioTrackController::eventSourceTime(whole, secondsAt(x + 1.0f) - whole.startSeconds);
+                        float low = 0.0f;
+                        float high = 0.0f;
+                        thumbnail->getApproximateMinMax(std::min(s0, s1), std::max(s0, s1) + 1.0e-4, 0, low, high);
+                        list->AddRectFilled(ImVec2(x, centre - std::min(1.0f, high) * half), ImVec2(x + 1.0f, centre - std::max(-1.0f, low) * half + 1.0f),
+                                            theme::alpha(colour, 0.22f));
+                    }
+                };
+                draw(whole.startSeconds, 0.0);
+                draw(clip.durationSeconds, whole.startSeconds + whole.durationSeconds);
+            }
     // The selection, the cursor, where it plays.
     if (selectionEnd_ - selectionStart_ > 1.0e-4)
         list->AddRectFilled(ImVec2(xOf(selectionStart_), origin.y), ImVec2(xOf(selectionEnd_), end.y), theme::alpha(p.accent, 0.18f));
@@ -1467,7 +1599,7 @@ void AudioEditorView::drawEvents(const TrackRef& track, const AudioClip& clip, c
     } else if (!launcher() && engine.isPlaying()) {
         const auto t = engine.position() - clip.startSeconds;
         if (t >= 0.0 && t <= clip.durationSeconds)
-            playhead = bounds.playStart + t;
+            playhead = app::clip_window::loopOf(clip).contentAt(t);
     }
     if (playhead)
         list->AddLine(ImVec2(xOf(*playhead), origin.y), ImVec2(xOf(*playhead), end.y), p.play, dp(1.5f));
@@ -1653,7 +1785,7 @@ void AudioEditorView::drawEvents(const TrackRef& track, const AudioClip& clip, c
             }
             break;
         case Drag::select: {
-            const auto value = std::max(0.0, snap(at));
+            const auto value = launcher() ? std::max(0.0, snap(at)) : snap(at);
             selectionStart_ = std::min(grab_, value);
             selectionEnd_ = std::max(grab_, value);
             break;
@@ -1669,7 +1801,7 @@ void AudioEditorView::drawEvents(const TrackRef& track, const AudioClip& clip, c
         case Drag::trimStart:
         case Drag::trimEnd: {
             const auto moved = std::abs(shownStart_ - originStart_) > 1.0e-6 || std::abs(shownDuration_ - originDuration_) > 1.0e-6;
-            if (moved && found != events.end() && shownStart_ < 0.0) {
+            if (moved && found != events.end() && launcher() && shownStart_ < 0.0) {
                 // Before the content's start: the content starts earlier.
                 auto all = events;
                 for (auto& one : all)
@@ -1687,7 +1819,7 @@ void AudioEditorView::drawEvents(const TrackRef& track, const AudioClip& clip, c
                                       std::min(found->fadeInSeconds, shownDuration_ * 0.5), std::min(found->fadeOutSeconds, shownDuration_ * 0.5));
             }
             else if (!moved)
-                cursor_ = std::max(0.0, snap(grab_));
+                cursor_ = launcher() ? std::max(0.0, snap(grab_)) : snap(grab_);
             break;
         }
         case Drag::fadeIn:
@@ -1718,7 +1850,7 @@ void AudioEditorView::drawEvents(const TrackRef& track, const AudioClip& clip, c
     if (laneHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
         menuEvent_ = hovered ? events[*hovered].id : 0;
         menuMarker_ = hovered && hoveredPart == Drag::marker ? hoveredMarker : 0;
-        menuAt_ = std::max(0.0, at);
+        menuAt_ = launcher() ? std::max(0.0, at) : at;
         if (hovered)
             selectedEvent_ = menuEvent_;
         ImGui::OpenPopup("##audioEventMenu");
@@ -1970,10 +2102,7 @@ cydaw::base::Text AudioEditorView::laneLabel(const std::vector<Studio::MasterLan
                : key == app::AudioTrackController::soundPitchLane ? ui::Ls("Son : hauteur", "Sound: pitch")
                                                                    : ui::Ls("Son : volume", "Sound: volume");
     }
-    for (const auto& choice : choices)
-        if (choice.binding == name)
-            return choice.label;
-    return name;
+    return clip_lanes::labelOf(choices, name);
 }
 
 std::pair<double, double> AudioEditorView::gridLevels() const
@@ -2028,7 +2157,7 @@ void AudioEditorView::wheel(const AudioClip& clip, const std::vector<AudioEvent>
     } else {
         // The wheel zooms around the pointer.
         pixelsPerSecond_ = std::clamp(pixelsPerSecond_ * (io.MouseWheel > 0.0f ? 1.2 : 1.0 / 1.2),
-                                      static_cast<double>(laneWidth_) / viewLength(clip, events) * 0.25, 96'000.0);
+                                      closestZoomOut(clip, events) * 0.25, 96'000.0);
         scroll_ = std::max(kScrollFloor, at - static_cast<double>(io.MousePos.x - laneLeft_) / pixelsPerSecond_);
     }
     ui::takeWheel();
@@ -2037,11 +2166,7 @@ void AudioEditorView::wheel(const AudioClip& clip, const std::vector<AudioEvent>
 curves::Lane AudioEditorView::laneDescription(const std::vector<Studio::MasterLaneChoice>& choices, const cydaw::base::Text& name) const
 {
     curves::Lane lane;
-    const auto panText = [](const double value) {
-        char text[48];
-        std::snprintf(text, sizeof(text), std::abs(value) < 0.005 ? "C" : value < 0.0 ? "G %.0f %%" : "D %.0f %%", std::abs(value) * 100.0);
-        return cydaw::base::Text::fromUTF8(text);
-    };
+    const auto panText = clip_lanes::panText;
     if (isSoundLane(name)) {
         // A sound's own: its volume over its gain, its pan, its pitch over
         // its transposition.
@@ -2070,27 +2195,7 @@ curves::Lane AudioEditorView::laneDescription(const std::vector<Studio::MasterLa
             };
         }
     } else {
-        const Studio::MasterLaneChoice* choice = nullptr;
-        for (const auto& option : choices)
-            if (option.binding == name)
-                choice = &option;
-        lane.minimum = choice != nullptr ? choice->minimum : 0.0;
-        lane.maximum = choice != nullptr ? std::max(choice->minimum + 1.0e-6, choice->maximum) : 1.0;
-        lane.logarithmic = choice != nullptr && choice->logarithmic && lane.minimum > 0.0;
-        lane.fallback = choice != nullptr ? choice->value : lane.minimum;
-        lane.colour = theme::palette().modulation;
-        const auto unit = choice != nullptr ? choice->unit : cydaw::base::Text();
-        if (name == Studio::clipPanLane)
-            lane.formatValue = panText;
-        else
-            lane.formatValue = [unit](const double value) {
-                char text[48];
-                if (unit.isNotEmpty())
-                    std::snprintf(text, sizeof(text), "%.3g %s", value, unit.toRawUTF8());
-                else
-                    std::snprintf(text, sizeof(text), "%.3g", value);
-                return cydaw::base::Text::fromUTF8(text);
-            };
+        lane = clip_lanes::describe(choices, name);
     }
     const auto origin = gridOrigin_;
     const auto beat = beatSeconds();
@@ -2248,7 +2353,8 @@ void AudioEditorView::drawLanes(const TrackRef& track, const AudioClip& clip, co
             list->AddRectFilled(ImVec2(headerLeft, rowTop), ImVec2(headerLeft + dp(3.0f), rowTop + rowHeight - dp(2.0f)), p.accent);
         ImGui::SetCursorScreenPos(ImVec2(headerLeft + dp(4.0f), rowTop + dp(3.0f)));
         ImGui::SetNextItemWidth(headerWidth - dp(10.0f));
-        const auto preview = label + (points.empty() ? cydaw::base::Text() : cydaw::base::Text::fromUTF8("  \xe2\x97\x8f"));
+        const auto preview = clip_lanes::fitted(label, headerWidth - ImGui::GetFrameHeight() - dp(points.empty() ? 18.0f : 32.0f))
+                             + (points.empty() ? cydaw::base::Text() : cydaw::base::Text::fromUTF8("  \xe2\x97\x8f"));
         if (ImGui::BeginCombo("##laneParameter", preview.toRawUTF8(), ImGuiComboFlags_HeightLarge)) {
             ImGui::TextDisabled("%s", L("La piste, dans ce clip", "The track, in this clip"));
             for (const auto& option : choices) {
@@ -2315,7 +2421,7 @@ void AudioEditorView::drawLanes(const TrackRef& track, const AudioClip& clip, co
         // The lane: its background, then the curve editor over it.
         list->PushClipRect(min, max, true);
         list->AddRectFilled(min, max, p.bg0);
-        if (xOf(0.0) > min.x)
+        if (launcher() && xOf(0.0) > min.x)
             list->AddRectFilled(min, ImVec2(xOf(0.0), max.y), theme::alpha(p.bg1, 0.9f));
         list->AddRectFilled(ImVec2(xOf(bounds.playStart), min.y), ImVec2(xOf(bounds.playEnd), max.y), theme::alpha(p.bg2, 0.45f));
         if (bounds.looping)
@@ -2496,49 +2602,93 @@ void AudioEditorView::drawDetails(const TrackRef& track, const AudioClip& clip, 
     ui::sectionTitle(L("CLIP", "CLIP"));
     const auto b = boundsOf(clip);
     auto duration = static_cast<float>(b.duration);
-    auto playStart = static_cast<float>(b.playStart);
-    auto playEnd = static_cast<float>(b.playEnd);
-    auto loopStart = static_cast<float>(b.loopStart);
-    auto loopEnd = static_cast<float>(b.loopEnd);
     auto looping = b.looping;
-    auto bounds = false;
     if (!launcher()) {
+        // As the arrangement holds it: a window on its content.
         auto start = static_cast<float>(clip.startSeconds);
         auto fadeIn = static_cast<float>(clip.fadeInSeconds);
         auto fadeOut = static_cast<float>(clip.fadeOutSeconds);
-        auto placed = field(L("Position", "Position"), "##clipStart", &start, 0.005f, 0.0f, 36'000.0f, "%.3f s");
-        placed |= field(L("Fondu entrée", "Fade in"), "##clipFadeIn", &fadeIn, 0.002f, 0.0f, duration * 0.5f, "%.3f s");
-        placed |= field(L("Fondu sortie", "Fade out"), "##clipFadeOut", &fadeOut, 0.002f, 0.0f, duration * 0.5f, "%.3f s");
-        if (placed)
-            (void) engine.updateAudioClip(track.audioIndex, clip.id, start, clip.sourceOffsetSeconds, clip.durationSeconds, fadeIn, fadeOut,
-                                          clip.durationSeconds * speedOf(clip));
-    }
-    bounds |= field(L("Longueur", "Length"), "##clipLength", &duration, 0.005f, 0.02f, 36'000.0f, "%.3f s");
-    ImGui::TextColored(theme::vec(p.textFaint), "%s", bars(duration).toRawUTF8());
-    bounds |= field(L("Joue de", "Plays from"), "##playStart", &playStart, 0.005f, 0.0f, duration, "%.3f s");
-    bounds |= field(L("à", "to"), "##playEnd", &playEnd, 0.005f, 0.0f, 36'000.0f, "%.3f s");
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextColored(theme::vec(p.textDim), "%s", L("Boucle", "Loop"));
-    ImGui::SameLine(labelWidth);
-    bounds |= ImGui::Checkbox("##looping", &looping);
-    if (looping) {
-        bounds |= field(L("de", "from"), "##loopStart", &loopStart, 0.005f, 0.0f, playEnd, "%.3f s");
-        bounds |= field(L("à", "to"), "##loopEnd", &loopEnd, 0.005f, 0.0f, playEnd, "%.3f s");
-        ImGui::TextColored(theme::vec(p.textFaint), "%s %s", L("Boucle de", "Loop of"), bars(loopEnd - loopStart).toRawUTF8());
-    }
-    if (bounds) {
-        const auto length = std::max(static_cast<double>(duration), static_cast<double>(playEnd));
-        const auto start = std::clamp(static_cast<double>(playStart), 0.0, length - 0.001);
-        const auto stop = std::clamp(static_cast<double>(playEnd), start + 0.001, length);
-        const auto from = std::clamp(static_cast<double>(loopStart), start, stop - 0.001);
-        const auto to = std::clamp(static_cast<double>(loopEnd), from + 0.001, stop);
-        (void) setBounds(track, clip, length, start, stop, from, to, looping);
-        if (!ImGui::IsAnyItemActive())
+        const auto fades = [&](app::AudioTrackController::AudioClip& edited) {
+            edited.fadeInSeconds = std::clamp(static_cast<double>(fadeIn), 0.0, edited.durationSeconds * 0.5);
+            edited.fadeOutSeconds = std::clamp(static_cast<double>(fadeOut), 0.0, edited.durationSeconds * 0.5);
+        };
+        auto edited = clip;
+        auto changed = false;
+        if (field(L("Position", "Position"), "##clipStart", &start, 0.005f, 0.0f, 36'000.0f, "%.3f s")) {
+            edited.startSeconds = std::max(0.0, static_cast<double>(start));
+            changed = true;
+        }
+        if (field(L("Longueur", "Length"), "##clipLength", &duration, 0.005f, 0.005f, 36'000.0f, "%.3f s"))
+            changed |= app::clip_window::moveRightEdge(edited, duration);
+        ImGui::TextColored(theme::vec(p.textFaint), "%s", bars(duration).toRawUTF8());
+        // What its left edge hides: how far its content starts before it.
+        const auto hidden = 0.0 - contentOf(hiddenContent(clip, events), 0.0).first;
+        auto offset = static_cast<float>(hidden);
+        if (field(L("Décalage", "Offset"), "##clipOffset", &offset, 0.005f, -36'000.0f, 36'000.0f, "%.3f s"))
+            changed |= app::clip_window::slideContent(edited, hidden - static_cast<double>(offset));
+        ui::tooltip(L("Le contenu glisse sous le clip, dont les bords ne bougent pas : ce que son bord gauche cache (Ctrl+glisser le clip dans l'arrangement)",
+                      "The content slides under the clip, whose edges do not move: what its left edge hides (Ctrl+drag the clip in the arrangement)"));
+        if (field(L("Fondu entrée", "Fade in"), "##clipFadeIn", &fadeIn, 0.002f, 0.0f, duration * 0.5f, "%.3f s")) {
+            fades(edited);
+            changed = true;
+        }
+        if (field(L("Fondu sortie", "Fade out"), "##clipFadeOut", &fadeOut, 0.002f, 0.0f, duration * 0.5f, "%.3f s")) {
+            fades(edited);
+            changed = true;
+        }
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(theme::vec(p.textDim), "%s", L("Boucle", "Loop"));
+        ImGui::SameLine(labelWidth);
+        auto loop = ImGui::Checkbox("##looping", &looping);
+        ui::tooltip(L("Le clip répète sa boucle tant qu'il est plus long qu'elle", "The clip repeats its loop as long as it is longer than it"));
+        auto loopStart = static_cast<float>(b.loopStart);
+        auto loopLength = static_cast<float>(b.loopEnd - b.loopStart);
+        if (looping) {
+            loop |= field(L("Début", "Start"), "##loopStart", &loopStart, 0.005f, -36'000.0f, 36'000.0f, "%.3f s");
+            loop |= field(L("Durée", "Length"), "##loopEnd", &loopLength, 0.005f, 0.01f, 36'000.0f, "%.3f s");
+            ImGui::TextColored(theme::vec(p.textFaint), "%s %s", L("Boucle de", "Loop of"), bars(loopLength).toRawUTF8());
+        }
+        if (loop) {
+            // (What was not touched keeps its full precision.)
+            const auto from = std::abs(loopStart - static_cast<float>(b.loopStart)) > 1.0e-7f ? static_cast<double>(loopStart) : b.loopStart;
+            const auto turn = std::abs(loopLength - static_cast<float>(b.loopEnd - b.loopStart)) > 1.0e-7f ? static_cast<double>(loopLength)
+                                                                                                            : b.loopEnd - b.loopStart;
+            if (app::clip_window::setLoop(edited, looping, from, from + std::max(app::clip_window::shortestTurn, turn)))
+                changed = true;
+            else
+                report(ui::Ls("Ce clip a plusieurs prises : aplatissez-les pour le répéter", "This clip has several takes: flatten them to repeat it"), true);
+        }
+        if (changed && engine.replaceAudioClip(track.audioIndex, std::move(edited)))
             studio_.markDirty();
+    } else {
+        auto playStart = static_cast<float>(b.playStart);
+        auto playEnd = static_cast<float>(b.playEnd);
+        auto loopStart = static_cast<float>(b.loopStart);
+        auto loopEnd = static_cast<float>(b.loopEnd);
+        auto bounds = field(L("Longueur", "Length"), "##clipLength", &duration, 0.005f, 0.02f, 36'000.0f, "%.3f s");
+        ImGui::TextColored(theme::vec(p.textFaint), "%s", bars(duration).toRawUTF8());
+        bounds |= field(L("Joue de", "Plays from"), "##playStart", &playStart, 0.005f, 0.0f, duration, "%.3f s");
+        bounds |= field(L("à", "to"), "##playEnd", &playEnd, 0.005f, 0.0f, 36'000.0f, "%.3f s");
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(theme::vec(p.textDim), "%s", L("Boucle", "Loop"));
+        ImGui::SameLine(labelWidth);
+        bounds |= ImGui::Checkbox("##looping", &looping);
+        if (looping) {
+            bounds |= field(L("de", "from"), "##loopStart", &loopStart, 0.005f, 0.0f, playEnd, "%.3f s");
+            bounds |= field(L("à", "to"), "##loopEnd", &loopEnd, 0.005f, 0.0f, playEnd, "%.3f s");
+            ImGui::TextColored(theme::vec(p.textFaint), "%s %s", L("Boucle de", "Loop of"), bars(loopEnd - loopStart).toRawUTF8());
+        }
+        if (bounds) {
+            const auto length = std::max(static_cast<double>(duration), static_cast<double>(playEnd));
+            const auto start = std::clamp(static_cast<double>(playStart), 0.0, length - 0.001);
+            const auto stop = std::clamp(static_cast<double>(playEnd), start + 0.001, length);
+            const auto from = std::clamp(static_cast<double>(loopStart), start, stop - 0.001);
+            const auto to = std::clamp(static_cast<double>(loopEnd), from + 0.001, stop);
+            (void) setBounds(track, clip, length, start, stop, from, to, looping);
+            if (!ImGui::IsAnyItemActive())
+                studio_.markDirty();
+        }
     }
-    if (!launcher())
-        ImGui::TextColored(theme::vec(p.textFaint), "%s", L("Dans l'arrangement, la boucle se règle ici ; elle joue avec la piste.",
-                                                            "In the arrangement, the loop is set here; it plays with the track."));
     ImGui::Spacing();
     ImGui::Separator();
 

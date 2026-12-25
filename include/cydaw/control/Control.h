@@ -30,7 +30,8 @@ namespace cydaw::control {
 // values are 0..1: "cc/<channel 1..16>/<number>", "note/<ch>/<n>" (its
 // velocity; 0 when let go), "pb/<ch>" (the bend, 0.5 in the middle),
 // "at/<ch>" (pressure), "pat/<ch>/<n>" (a key's pressure), "pc/<ch>/<n>"
-// (a program, 1). OSC: the address as sent, its first number as it is (a
+// (a program, 1); what takes several messages, or one of a maker's own, is
+// in MidiReader.h. OSC: the address as sent, its first number as it is (a
 // second number at "<address>#1"…).
 struct RawMessage {
     std::string address;
@@ -57,7 +58,7 @@ enum class ModifierKind : std::uint8_t {
     range,     // the raw part [a, b] spread over 0..1
     invert,    // 1 - x
     curve,     // a in -1..1: below 0 slow at first, above fast at first
-    relative,  // an encoder's ticks: a = 0 two's complement, 1 offset from 64, 2 sign bit; b = the step a tick moves
+    relative,  // an encoder's ticks: a = 0 two's complement, 1 offset from 64, 2 sign bit, 3 found as it turns; b = the step a tick moves
     toggle,    // a press (over half) turns it on, the next one off; letting go does nothing
     threshold, // a button from anything: 1 at or over a, else 0
     deadzone,  // a centred axis (a stick): within a of the middle, the middle
@@ -127,6 +128,9 @@ struct VirtualControl {
     double value {};
     bool known {};
     double lastRaw {};
+    // The encodings its ticks were seen to speak (an encoding found as it
+    // turns).
+    std::uint8_t encodingSeen {};
     Transfer transfer;
 
     // A momentary control: a press, then a let go.
@@ -141,6 +145,9 @@ struct VirtualDevice {
     // one their values go back to (empty: not chosen yet).
     std::string input;
     std::string output;
+    // The language it speaks, for a surface the application drives by itself
+    // ("mackie", "mackie-xt"); empty: its controls only.
+    std::string protocol;
     std::vector<VirtualControl> controls;
 };
 

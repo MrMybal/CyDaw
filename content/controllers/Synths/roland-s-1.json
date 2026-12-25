@@ -1,0 +1,297 @@
+{
+  "format": "CyDAW external synth",
+  "version": 1,
+  "name": "Roland S-1",
+  "description": "The controllers of the S-1, as its manual (version 1.02) lists them. Synth on channel 3, programs on channel 16, as it leaves the factory.",
+  "ports": [
+    "S-1"
+  ],
+  "channel": 3,
+  "programs": {
+    "channel": 16,
+    "count": 64
+  },
+  "clock": true,
+  "document": {
+    "title": "S-1 (Version 1.02) Owner's Manual, MIDI Implementation Chart, Roland",
+    "url": "https://static.roland.com/manuals/s-1_manual_v102/eng/87294690.html"
+  },
+  "parameters": [
+    {
+      "name": "Cutoff",
+      "group": "Filter",
+      "address": "cc/74",
+      "default": 127
+    },
+    {
+      "name": "Resonance",
+      "group": "Filter",
+      "address": "cc/71",
+      "default": 0
+    },
+    {
+      "name": "Envelope",
+      "group": "Filter",
+      "address": "cc/24",
+      "default": 0
+    },
+    {
+      "name": "LFO",
+      "group": "Filter",
+      "address": "cc/25",
+      "default": 0
+    },
+    {
+      "name": "Key Follow",
+      "group": "Filter",
+      "address": "cc/26",
+      "default": 0
+    },
+    {
+      "name": "Bend",
+      "group": "Filter",
+      "address": "cc/27",
+      "default": 0
+    },
+    {
+      "name": "Attack",
+      "group": "Envelope",
+      "address": "cc/73",
+      "default": 0
+    },
+    {
+      "name": "Decay",
+      "group": "Envelope",
+      "address": "cc/75",
+      "default": 64
+    },
+    {
+      "name": "Sustain",
+      "group": "Envelope",
+      "address": "cc/30",
+      "default": 127
+    },
+    {
+      "name": "Release",
+      "group": "Envelope",
+      "address": "cc/72",
+      "default": 0
+    },
+    {
+      "name": "Amp Mode",
+      "group": "Envelope",
+      "address": "cc/28",
+      "default": 0
+    },
+    {
+      "name": "Trigger Mode",
+      "group": "Envelope",
+      "address": "cc/29",
+      "default": 0
+    },
+    {
+      "name": "Rate",
+      "group": "LFO",
+      "address": "cc/3",
+      "default": 64
+    },
+    {
+      "name": "Waveform",
+      "group": "LFO",
+      "address": "cc/12",
+      "default": 0
+    },
+    {
+      "name": "Modulation Depth",
+      "group": "LFO",
+      "address": "cc/17",
+      "default": 0
+    },
+    {
+      "name": "Mode",
+      "group": "LFO",
+      "address": "cc/79",
+      "default": 0
+    },
+    {
+      "name": "Key Trigger",
+      "group": "LFO",
+      "address": "cc/105",
+      "default": 0
+    },
+    {
+      "name": "Sync",
+      "group": "LFO",
+      "address": "cc/106",
+      "default": 0
+    },
+    {
+      "name": "Range",
+      "group": "Oscillator",
+      "address": "cc/14",
+      "default": 0
+    },
+    {
+      "name": "LFO",
+      "group": "Oscillator",
+      "address": "cc/13",
+      "default": 0
+    },
+    {
+      "name": "Pulse Width",
+      "group": "Oscillator",
+      "address": "cc/15",
+      "default": 0
+    },
+    {
+      "name": "PWM Source",
+      "group": "Oscillator",
+      "address": "cc/16",
+      "default": 0
+    },
+    {
+      "name": "Bend",
+      "group": "Oscillator",
+      "address": "cc/18",
+      "default": 0
+    },
+    {
+      "name": "Level 1",
+      "group": "Oscillator",
+      "address": "cc/19",
+      "default": 127
+    },
+    {
+      "name": "Level 2",
+      "group": "Oscillator",
+      "address": "cc/20",
+      "default": 0
+    },
+    {
+      "name": "Sub Level",
+      "group": "Oscillator",
+      "address": "cc/21",
+      "default": 0
+    },
+    {
+      "name": "Sub Octave",
+      "group": "Oscillator",
+      "address": "cc/22",
+      "default": 0
+    },
+    {
+      "name": "Noise Level",
+      "group": "Oscillator",
+      "address": "cc/23",
+      "default": 0
+    },
+    {
+      "name": "Noise Mode",
+      "group": "Oscillator",
+      "address": "cc/78",
+      "default": 0
+    },
+    {
+      "name": "Draw Multiply",
+      "group": "Oscillator",
+      "address": "cc/102",
+      "default": 0
+    },
+    {
+      "name": "Draw Switch",
+      "group": "Oscillator",
+      "address": "cc/107",
+      "default": 0
+    },
+    {
+      "name": "Chop Overtone",
+      "group": "Oscillator",
+      "address": "cc/103",
+      "default": 0
+    },
+    {
+      "name": "Chop Comb",
+      "group": "Oscillator",
+      "address": "cc/104",
+      "default": 0
+    },
+    {
+      "name": "Reverb Level",
+      "group": "Effects",
+      "address": "cc/91",
+      "default": 0
+    },
+    {
+      "name": "Reverb Time",
+      "group": "Effects",
+      "address": "cc/89",
+      "default": 64
+    },
+    {
+      "name": "Delay Level",
+      "group": "Effects",
+      "address": "cc/92",
+      "default": 0
+    },
+    {
+      "name": "Delay Time",
+      "group": "Effects",
+      "address": "cc/90",
+      "default": 64
+    },
+    {
+      "name": "Chorus",
+      "group": "Effects",
+      "address": "cc/93",
+      "default": 0
+    },
+    {
+      "name": "Poly Mode",
+      "group": "Play",
+      "address": "cc/80",
+      "default": 0
+    },
+    {
+      "name": "Portamento Time",
+      "group": "Play",
+      "address": "cc/5",
+      "default": 0
+    },
+    {
+      "name": "Portamento Mode",
+      "group": "Play",
+      "address": "cc/31",
+      "default": 0
+    },
+    {
+      "name": "Portamento",
+      "group": "Play",
+      "address": "cc/65",
+      "default": 0
+    },
+    {
+      "name": "Fine Tune",
+      "group": "Play",
+      "address": "cc/76",
+      "default": 64
+    },
+    {
+      "name": "Modulation",
+      "group": "Play",
+      "address": "cc/1",
+      "default": 0
+    },
+    {
+      "name": "Pan",
+      "group": "Play",
+      "address": "cc/10",
+      "default": 64
+    },
+    {
+      "name": "Expression",
+      "group": "Play",
+      "address": "cc/11",
+      "default": 127
+    }
+  ]
+}

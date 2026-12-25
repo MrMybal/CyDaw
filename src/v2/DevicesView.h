@@ -37,6 +37,7 @@ class KickView;
 class SynthView;
 class BatterieView;
 class RackView;
+class ExternalSynthView;
 class InterfaceEditor;
 class ModulatorsView;
 
@@ -52,6 +53,7 @@ public:
     void setSynthView(SynthView* synth) noexcept { synth_ = synth; }
     void setBatterieView(BatterieView* batterie) noexcept { batterie_ = batterie; }
     void setRackView(RackView* rack) noexcept { rack_ = rack; }
+    void setExternalSynthView(ExternalSynthView* synth) noexcept { externalSynth_ = synth; }
 
 private:
     // The strip being drawn: what every card's drawing shares.
@@ -183,6 +185,7 @@ private:
     SynthView* synth_ {};
     BatterieView* batterie_ {};
     RackView* rack_ {};
+    ExternalSynthView* externalSynth_ {};
     // A device's designed interface (the workshop's), played in its card.
     std::unique_ptr<InterfaceEditor> designed_;
     void drawSoundModelPane(const TrackRef& track, app::GraphDocument& graph, std::uint64_t nodeId, ImVec2 at,

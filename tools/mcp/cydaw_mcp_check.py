@@ -225,9 +225,10 @@ def main():
         if not banks.get("banks"):
             failures.append("banks lists no bank")
         # Banks, downloads, cache, companion, AI models, sound models, devices,
-        # presets, plug-in exports, DJ mixes, the Foundry, the processings.
-        if len(places) != 12:
-            failures.append("locations gives %d folders, expected 12" % len(places))
+        # presets, plug-in exports, DJ mixes, the Foundry, the processings,
+        # the controllers.
+        if len(places) != 13:
+            failures.append("locations gives %d folders, expected 13" % len(places))
         status = client.tool("load_template", name="basse-et-nappes")
         print("loaded:", os.path.basename(status["project"]), "tempo", status["tempo"],
               "midi tracks", [t["name"] for t in status["midiTracks"]])
@@ -391,9 +392,11 @@ def main():
 
         buses = client.tool("list_buses")["buses"]
         print("buses:", [(b["name"], b["direction"]) for b in buses])
+        # A whole chain comes after what the master has, as one card.
+        master_before = client.tool("get_track_graph", track="master")["devices"]
         master_graph = client.tool("insert_device", track="master", key="stereo-widener")
         print("master devices:", master_graph["devices"])
-        if "stereo-width" not in master_graph["devices"]:
+        if master_graph["devices"] != master_before + ["Stereo Widener"]:
             failures.append("insert_device on master: %s" % master_graph["devices"])
         master_params = client.tool("list_parameters", track="master")["parameters"]
         width = next((p for p in master_params if p["key"].endswith("stereo.width")), None)

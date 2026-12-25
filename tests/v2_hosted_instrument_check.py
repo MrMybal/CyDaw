@@ -18,8 +18,23 @@ def command(cmd, **fields):
     return session.need({"cmd": cmd, **fields}, cmd)
 
 
+# What the last levels were made of, said when one is not as expected: when
+# each was asked, whether the song played and where, the tracks' levels.
+trace = []
+
+
 def levels(seconds):
-    return session.peaks(seconds)
+    loudest, start = {}, time.monotonic()
+    trace.clear()
+    while time.monotonic() - start < seconds:
+        asked = time.monotonic() - start
+        status = command("status")
+        found = {meter["name"]: round(meter["peakDb"], 1) for meter in status["meters"]}
+        trace.append((round(asked, 2), round(time.monotonic() - start, 2), status.get("playing"), status.get("position"), found))
+        for name, peak in found.items():
+            loudest[name] = max(loudest.get(name, -120.0), peak)
+        time.sleep(0.04)
+    return loudest
 
 
 def arrangement(folder):
@@ -141,7 +156,7 @@ def scenario(plugin, project, multiple):
     command("transport", action="play", position=0)
     before = levels(0.4)
     command("transport", action="stop")
-    assert before[name] > -40, before
+    assert before[name] > -40, (before, trace)
     command("save_project", path=str(project))
     command("new_project")
     opened = command("open_project", path=str(project))
@@ -162,7 +177,7 @@ def scenario(plugin, project, multiple):
         command("transport", action="play", position=0)
         lower = levels(0.6)
         command("transport", action="stop")
-        assert 22 < lower[name] - lower[returned] < 26, lower
+        assert 22 < lower[name] - lower[returned] < 26, (lower, trace)
         print(f"{plugin.suffix} auxiliary fader -12 dB {lower}", flush=True)
         stems = project.parent / "plugin-stems"
         stems.mkdir()

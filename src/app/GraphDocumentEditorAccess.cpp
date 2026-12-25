@@ -97,6 +97,7 @@ std::vector<GraphDocument::EditorNode> GraphDocument::editorNodes() const {
           entry.typeTitle = now;
         }
       entry.category = translated(type->categoryKey);
+      entry.categoryKey = type->categoryKey;
       if (entry.description.isEmpty())
         entry.description = translated(type->descriptionKey);
       // Track inputs and outputs carry no title of their own in a
@@ -398,6 +399,7 @@ GraphDocument::editorConnections() const {
     entry.drivesParameter = connection.kind == PortKind::control &&
                             controlCableTarget(connection).has_value();
     entry.points = connection.routingPoints;
+    entry.link = connection.link;
     out.push_back(std::move(entry));
   }
   return out;
@@ -847,7 +849,8 @@ GraphDocument::editorMakeModuleOwn(const std::uint64_t nodeId) {
   const auto *module = node != nullptr ? findModule(node->typeKey) : nullptr;
   if (module == nullptr)
     return {};
-  if (module->inlineModule && !module->factoryModule)
+  if ((module->inlineModule && !module->factoryModule) ||
+      isFunctionKey(module->key))
     return module->key;
   const auto sourceKey = module->key;
   const auto name = module->name;
@@ -896,13 +899,9 @@ std::uint64_t GraphDocument::editorCreateModuleFromSelection(
       (toInside ? midiInto : midiOut).push_back(connection);
       continue;
     }
-    if (connection.kind != PortKind::audio) {
-      error = localText(
-          "Un câble de modulation traverse la sélection : prenez aussi sa "
-          "source",
-          "A modulation cable crosses the selection: take its source too");
-      return 0;
-    }
+    // A value goes through a socket of the device's own.
+    if (connection.kind != PortKind::audio)
+      return moduleFromCards(ids, name, false, error);
     (toInside ? into : out).push_back(connection);
   }
   if ((into.empty() && midiInto.empty()) || (out.empty() && midiOut.empty())) {
@@ -930,32 +929,7 @@ std::uint64_t GraphDocument::editorCreateModuleFromSelection(
   std::uint8_t channels{};
   for (const auto id : chosen) {
     const auto *node = findNode(id);
-    ModuleNode child{node->id,
-                     node->typeKey,
-                     node->title,
-                     node->position,
-                     node->parameters,
-                     node->inputChannels,
-                     node->outputChannels,
-                     node->alias,
-                     node->description};
-    child.interfaceState = node->interfaceState;
-    child.ports = node->ports;
-    child.collapsed = node->collapsed;
-    child.wavetableShape = node->wavetableShape;
-    child.wavetableBank = node->wavetableBank;
-    child.soundModel = node->soundModel;
-    child.soundModelJson = node->soundModelJson;
-    child.samplerMap = node->samplerMap;
-    child.samplerJson = node->samplerJson;
-    child.prismTables = node->prismTables;
-    child.prismTablesJson = node->prismTablesJson;
-    child.impulse = node->impulse;
-    child.impulseJson = node->impulseJson;
-    child.bypassed = node->bypassed;
-    child.instrumentJson = node->instrumentJson;
-    child.branchNames = node->branchNames;
-    module.nodes.push_back(std::move(child));
+    module.nodes.push_back(moduleNodeOf(*node));
     least = {std::min(least.x, node->position.x),
              std::min(least.y, node->position.y)};
     most = {std::max(most.x, node->position.x),

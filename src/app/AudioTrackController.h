@@ -21,8 +21,10 @@
 
 #include <cydaw/audio/Transport.h>
 #include <cydaw/engine/AutomationCurve.h>
+#include <cydaw/engine/ClipLoop.h>
 #include <cydaw/engine/AudioBuffer.h>
 #include <cydaw/engine/AudioAnalysis.h>
+#include <cydaw/engine/MidiEffects.h>
 #include <cydaw/engine/NativeDspGraph.h>
 #include <cydaw/engine/PolySynthGraph.h>
 #include <cydaw/engine/TempoMap.h>
@@ -159,6 +161,10 @@ private:
     std::array<std::atomic<float>, maximumBuses> inputLevels_ {};
 };
 
+struct ExternalSynthSetup;
+struct ExternalSynthState;
+class MidiOuts;
+class SongMidiClock;
 class MasterOutputAudioSource;
 class GainPanAudioSource final : public cydaw::audio::AudioSource, public RoutedInputReceiver {
 public:
@@ -672,6 +678,8 @@ public:
     [[nodiscard]] int droppedBlockCount() const noexcept;
     void captureBlock(const cydaw::audio::AudioSourceChannelInfo& info) noexcept;
     void setExternalCapture(bool external) noexcept { externalCapture_ = external; }
+    // Told each block, before anything renders (set once, before it plays).
+    void setMidiClock(SongMidiClock* clock) noexcept { midiClock_ = clock; }
     [[nodiscard]] bool tryPopAnalysisFrame(
         cydaw::engine::AudioAnalysisFrame& frame) noexcept;
     void setGain(float linearGain) noexcept;
@@ -764,6 +772,7 @@ private:
     std::atomic<bool> captureComplete_ {};
     std::atomic<int> droppedBlocks_ {};
     bool externalCapture_ {}; // changed under the device callback lock
+    SongMidiClock* midiClock_ {};
     std::unique_ptr<cydaw::realtime::SpscRing<
         cydaw::engine::AudioAnalysisFrame, 8>> analysisFrames_;
     std::uint64_t analysisSequence_ {};
@@ -920,41 +929,47 @@ public:
         double playEndBeats {};
         double loopStartBeats {};
         double loopEndBeats {};
-        // Clip-local automation. Time is relative to the beginning of this
-        // MIDI clip, never to the global arrangement.
+        // Clip-local gain automation (seconds from the beginning of this MIDI
+        // clip), heard when it is launched.
         std::vector<AutomationPoint> automation;
         // The launcher's slot that holds it (its scene), or -1: a clip of
         // the arrangement. A launcher clip is played only when launched; the
         // arrangement neither plays nor shows it.
         int launcherScene { -1 };
+        // Its automation of the track's values, played with it, as an audio
+        // clip's (AudioClip::lanes): "volume" in dB over the fader, "pan"
+        // -1..1, a device's knob by its binding in its own units. Its points'
+        // times, and their handles', are in the clip's beats.
+        std::map<cydaw::base::Text, std::vector<AutomationPoint>> lanes;
 
-        // How long its loop is in the arrangement (beats), where the clip
-        // goes on past the loop's end; 0: it plays through once.
-        [[nodiscard]] double turnBeats() const noexcept
+        // How the arrangement goes through its content, in beats: its notes
+        // may lie before its left edge or past its right one, kept there and
+        // not heard.
+        [[nodiscard]] cydaw::engine::ClipLoop loop() const noexcept
         {
-            const auto from = std::clamp(loopStartBeats, 0.0, lengthBeats);
-            return looping && loopEndBeats - from > 0.03125 - 1.0e-9 && loopEndBeats < lengthBeats - 1.0e-6 ? loopEndBeats - from : 0.0;
+            return cydaw::engine::ClipLoop::of(lengthBeats, looping, loopStartBeats, loopEndBeats, 0.03125);
         }
-        // What the arrangement plays of it: visit(note, start, end), in the
-        // clip's beats. Its notes, cut at its end; looping, those before its
-        // loop's end, then the loop again and again until the clip's.
+        // How long its loop's turns are there, where the clip goes on past
+        // the loop's end; 0: it plays through once.
+        [[nodiscard]] double turnBeats() const noexcept { return loop().turn; }
+        // What the arrangement plays of it: visit(note, start, end, from),
+        // in the clip's beats, `from` where in the content the note is taken
+        // up (its start, or later when the left edge cuts it). Its notes, cut
+        // at its end; looping, those before its loop's end, then the loop's
+        // own again and again until the clip's.
         template <class Visit>
         void eachHeard(Visit&& visit) const
         {
-            const auto turn = turnBeats();
-            const auto once = turn > 0.0 ? loopEndBeats : lengthBeats;
-            const auto from = std::clamp(loopStartBeats, 0.0, lengthBeats);
-            for (const auto& note : notes) {
-                const auto start = std::max(0.0, note.startBeats);
-                const auto end = std::min(once, note.startBeats + note.durationBeats);
-                if (end <= start + 1.0e-6)
-                    continue;
-                visit(note, start, end);
-                if (turn <= 0.0 || start < from)
-                    continue;
-                for (auto pass = 1; start + turn * pass < lengthBeats - 1.0e-6; ++pass)
-                    visit(note, start + turn * pass, std::min(lengthBeats, end + turn * pass));
-            }
+            const auto turns = loop();
+            for (const auto& note : notes)
+                turns.each([&](const double from, const double to, const double at) {
+                    if (at > 0.0 && note.startBeats < from - 1.0e-9)
+                        return;
+                    const auto start = std::max(from, note.startBeats);
+                    const auto end = std::min(to, note.startBeats + note.durationBeats);
+                    if (end > start + 1.0e-6)
+                        visit(note, at + (start - from), at + (end - from), start);
+                });
         }
     };
 
@@ -1054,9 +1069,11 @@ public:
         double timelineSeconds {};
     };
 
-    // An arrangement AudioClip is a reusable container. Its content timeline
-    // is relative to the beginning of that clip and may contain several
-    // independent audio events.
+    // An arrangement AudioClip is a window on its content: 0 of the content's
+    // time is its left edge, and what lies before it or past its right edge
+    // (sounds, automation) is kept and not heard. Its content may hold several
+    // independent audio events; looping, it goes round its loop until its
+    // right edge (engine/ClipLoop.h, app/ClipWindow.h).
     struct AudioEvent {
         std::uint64_t id {};
         cydaw::base::Text name;
@@ -1106,8 +1123,10 @@ public:
         StretchMode stretchMode { StretchMode::repitch };
         std::vector<StretchMarker> stretchMarkers;
         std::vector<AudioEvent> events;
-        // Local single-lane timeline bounds. They are relative to this clip,
-        // while startSeconds remains the position in the arrangement.
+        // Local timeline bounds, relative to this clip, while startSeconds
+        // remains the position in the arrangement. It plays from edge to edge
+        // (playStart 0, playEnd its length); its loop may start before its
+        // left edge and end past its right one.
         double playStartSeconds {};
         double playEndSeconds {};
         double loopStartSeconds {};
@@ -1556,11 +1575,18 @@ public:
         std::size_t index, std::uint64_t clipId, std::uint64_t id);
     [[nodiscard]] std::vector<AutomationPoint> audioClipAutomationPoints(
         std::size_t index, std::uint64_t clipId) const;
+    // Its edges (playStart, playEnd, in its content; a clip that does not
+    // play on past its loop's end is `duration` long without them) and its
+    // loop. False when it cannot loop: several takes, not laid flat yet.
     [[nodiscard]] bool setAudioClipTimelineBounds(
         std::size_t index, std::uint64_t clipId,
         double durationSeconds, double playStartSeconds,
         double playEndSeconds, double loopStartSeconds,
         double loopEndSeconds, bool looping);
+    // A clip as it is given, in place of the one of its number (what was
+    // done to a copy, app/ClipWindow.h): one undo step. New sounds and
+    // points (number 0) get theirs.
+    [[nodiscard]] bool replaceAudioClip(std::size_t index, AudioClip clip);
     // A clip's automation lanes (AudioClip::lanes), one undo step.
     [[nodiscard]] bool setAudioClipLanes(
         std::size_t index, std::uint64_t clipId,
@@ -1831,6 +1857,26 @@ public:
                                             int launcherScene = -1);
     // A MIDI clip moved into a launcher slot (-1: into the arrangement).
     [[nodiscard]] bool setMidiClipLauncherScene(std::uint64_t trackId, std::uint64_t clipId, int launcherScene);
+    // A clip as it is given, in place of the one of its number, one undo
+    // step. False when it is the same, or gone.
+    [[nodiscard]] bool replaceMidiClip(std::uint64_t trackId, MidiClip clip);
+    // A clip's automation lanes (MidiClip::lanes, in beats), one undo step.
+    [[nodiscard]] bool setMidiClipLanes(std::uint64_t trackId, std::uint64_t clipId,
+                                        std::map<cydaw::base::Text, std::vector<AutomationPoint>> lanes);
+    // What a MIDI track's clips drive of it, as setTrackClipAutomation, in
+    // seconds. (The volume of a clip played alone or launched is its own
+    // lane's: the engine takes it with the clip.)
+    void setMidiTrackClipAutomation(std::uint64_t trackId, std::optional<std::vector<AutomationPoint>> volume,
+                                    std::vector<AutomationPoint> pan);
+    // The clip a MIDI track plays in the arrangement's place, launched or
+    // alone from its editor, and the tempo its beats go at.
+    struct MidiClipPlayed {
+        std::uint64_t clipId {};
+        double bpm {};
+    };
+    [[nodiscard]] std::optional<MidiClipPlayed> playedMidiClip(std::uint64_t trackId) const noexcept;
+    // Points in beats, at this length of a beat.
+    [[nodiscard]] static std::vector<AutomationPoint> inSeconds(std::vector<AutomationPoint> points, double beatSeconds);
     [[nodiscard]] bool removeMidiClip(std::uint64_t trackId,
                                       std::uint64_t clipId);
     // Where a MIDI clip of the arrangement sits, in beats.
@@ -2046,6 +2092,11 @@ public:
     [[nodiscard]] int midiTrackSelectedLayer(std::uint64_t trackId) const;
     [[nodiscard]] bool readMidiTrackNodeTap(std::uint64_t trackId, std::uint64_t nodeId, bool input,
                                             cydaw::engine::AudioAnalysisFrame& frame) const;
+    // The notes that go through its MIDI effects, or the simulator's (0): the
+    // stages looked at (MidiTap), and those since `from`.
+    void setMidiTapStages(std::uint64_t trackId, std::uint32_t stages);
+    std::uint64_t readMidiTap(std::uint64_t trackId, std::uint64_t from, std::vector<cydaw::engine::MidiTap::Event>& into,
+                              std::uint32_t& now) const;
     [[nodiscard]] bool setLiveMidiTrack(std::uint64_t trackId) noexcept;
     [[nodiscard]] std::uint64_t liveMidiTrackId() const noexcept;
     // ---- An instrument track's MIDI inputs and output ----
@@ -2061,6 +2112,17 @@ public:
     // device's identifier, empty for none.
     void setMidiTrackOutput(std::uint64_t trackId, const cydaw::base::Text& identifier);
     [[nodiscard]] cydaw::base::Text midiTrackOutput(std::uint64_t trackId) const;
+    // ---- A hardware synth in the instrument's place (ExternalSynthReturn.h) ----
+    // Its graph holds an External Synth card: the notes go to the track's MIDI
+    // output, and what comes back is the instrument's sound.
+    [[nodiscard]] bool midiTrackHasExternalSynth(std::uint64_t trackId) const noexcept;
+    void setMidiTrackExternalSynth(std::uint64_t trackId, const std::optional<ExternalSynthSetup>& setup);
+    [[nodiscard]] ExternalSynthState externalSynthState(std::uint64_t trackId) const;
+    // Plays a few notes and times their sound's return (the state says when
+    // it is done).
+    [[nodiscard]] cydaw::base::Result measureExternalSynth(std::uint64_t trackId);
+    // Its bank, program and knobs sent again.
+    void recallExternalSynth(std::uint64_t trackId);
     // The computer's keys: on the live track when it hears them.
     void controllerMidiMessage(const cydaw::midi::Message& message);
     void computerKeyboardNote(int note, float velocity, bool on);
@@ -2545,10 +2607,6 @@ private:
     };
     struct MidiSynthEngine;
     struct MidiPlaybackTrack;
-    // A track's notes on their way to a MIDI output: the audio thread
-    // queues them, the outputs' thread sends them.
-    struct MidiOutQueue;
-    class MidiOutputHub;
     // What the live track hears, read by the inputs' callback.
     struct LiveMidiRoute {
         std::uint64_t trackId {};
@@ -2573,6 +2631,12 @@ private:
         double loopStartBeats {};
         double loopEndBeats {};
         bool looping {};
+        double startBeats {};
+        std::vector<AutomationPoint> automation;
+        std::map<cydaw::base::Text, std::vector<AutomationPoint>> lanes;
+        // The clip was given whole (replaceMidiClip): its place and its gain
+        // curve go back too.
+        bool whole {};
     };
     struct MidiRecordingEvent {
         double timelineSeconds {};
@@ -2662,6 +2726,8 @@ private:
     void refreshTransportRanges() noexcept;
     [[nodiscard]] double contentLength() const noexcept;
     [[nodiscard]] double transportLength() const noexcept;
+    void giveNumbers(AudioClip& clip);
+    void giveNumbers(MidiClip& clip);
     void recordArrangementEdit(
         PlaybackTrack& track, std::vector<AudioClip> previous);
     [[nodiscard]] bool restoreArrangementSessionState(
@@ -2786,7 +2852,9 @@ private:
     std::atomic<std::uint32_t> midiInCount_ {};
     std::atomic<std::uint32_t> midiOutCount_ {};
     std::atomic<std::uint32_t> keyboardCount_ {};
-    std::unique_ptr<MidiOutputHub> midiOutputs_;
+    // What leaves for the hardware (MidiOuts.h).
+    std::unique_ptr<SongMidiClock> midiClock_;
+    std::unique_ptr<MidiOuts> midiOutputs_;
     cydaw::midi::KeyboardState midiKeyboardState_;
     cydaw::integration::SourcePlayer sourcePlayer_;
     InputRecorder recorder_;

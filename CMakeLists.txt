@@ -183,6 +183,7 @@ add_library(cydaw_core STATIC
     src/engine/RhythmEffects.cpp
     src/engine/MotionEffects.cpp
     src/engine/ResonanceEffects.cpp
+    src/engine/ExternalSynthCard.cpp
     src/engine/UtilityEffects.cpp
     src/engine/Convolver.cpp
     src/engine/TimeStretch.cpp
@@ -218,6 +219,8 @@ add_library(cydaw_core STATIC
     src/engine/Sampler.cpp
     src/engine/VoiceAssetsFile.cpp
     src/control/Control.cpp
+    src/control/MidiReader.cpp
+    src/control/Mackie.cpp
     src/control/DirectMidiBridge.cpp
     src/engine/AudioAnalysis.cpp
     src/engine/GraphDefinitionCompiler.cpp
@@ -281,7 +284,7 @@ target_compile_features(cydaw_plugin_client PUBLIC cxx_std_20)
 if(MSVC)
     target_compile_options(cydaw_plugin_client PRIVATE /utf-8 /EHsc)
 endif()
-add_library(cydaw_native_device_ports STATIC src/integration/NativeCoreDevices.cpp src/integration/DeviceManager.cpp src/integration/LoopbackDevice.cpp src/integration/MidiDevices.cpp)
+add_library(cydaw_native_device_ports STATIC src/integration/NativeCoreDevices.cpp src/integration/DeviceManager.cpp src/integration/LoopbackDevice.cpp src/integration/MidiDevices.cpp src/integration/SimulatedMidi.cpp)
 target_link_libraries(cydaw_native_device_ports PUBLIC CyDAW::Core CyAudioCore::Devices)
 target_compile_features(cydaw_native_device_ports PUBLIC cxx_std_20)
 target_compile_definitions(cydaw_native_device_ports PUBLIC CYDAW_WITH_ASIO=$<BOOL:${CYDAW_ASIO_AVAILABLE}>)
@@ -342,7 +345,7 @@ if(MSVC)
     target_compile_options(cydaw_instrument_renderer PRIVATE /utf-8)
 endif()
 
-add_library(cydaw_graph_document STATIC src/app/GraphDocument.cpp src/app/GraphDocumentEditorAccess.cpp src/app/GraphDocumentGestures.cpp src/app/GraphDocumentFactoryData.cpp)
+add_library(cydaw_graph_document STATIC src/app/GraphDocument.cpp src/app/GraphDocumentEditorAccess.cpp src/app/GraphDocumentGestures.cpp src/app/GraphDocumentFunctions.cpp src/app/GraphDocumentFactoryData.cpp)
 target_link_libraries(cydaw_graph_document PUBLIC cydaw_assets cydaw_localization)
 target_compile_features(cydaw_graph_document PUBLIC cxx_std_20)
 if(MSVC)
@@ -512,6 +515,10 @@ if(CYDAW_BUILD_TESTS)
     target_link_libraries(cydaw_native_device_ports_tests PRIVATE cydaw_native_device_ports)
     add_test(NAME cydaw_native_device_ports_tests COMMAND cydaw_native_device_ports_tests)
     cydaw_configure_test(cydaw_native_device_ports_tests 30)
+    add_executable(cydaw_fine_midi_tests tests/FineMidiTests.cpp)
+    target_link_libraries(cydaw_fine_midi_tests PRIVATE cydaw_native_device_ports)
+    add_test(NAME cydaw_fine_midi_tests COMMAND cydaw_fine_midi_tests)
+    cydaw_configure_test(cydaw_fine_midi_tests 60)
     add_executable(cydaw_live_midi_tests tests/LiveMidiInputTests.cpp)
     target_link_libraries(cydaw_live_midi_tests PRIVATE CyDAW::Core)
     add_test(NAME cydaw_live_midi_tests COMMAND cydaw_live_midi_tests)
@@ -554,6 +561,11 @@ if(CYDAW_BUILD_TESTS)
     target_link_libraries(cydaw_graph_live_edit_tests PRIVATE cydaw_graph_document)
     add_test(NAME cydaw_graph_live_edit_tests COMMAND cydaw_graph_live_edit_tests)
     cydaw_configure_test(cydaw_graph_live_edit_tests 120)
+    # Cards kept as functions, every use following, sounding the same.
+    add_executable(cydaw_graph_function_tests tests/GraphFunctionTests.cpp)
+    target_link_libraries(cydaw_graph_function_tests PRIVATE cydaw_graph_document)
+    add_test(NAME cydaw_graph_function_tests COMMAND cydaw_graph_function_tests)
+    cydaw_configure_test(cydaw_graph_function_tests 120)
     add_executable(cydaw_asset_services_tests tests/AssetServicesTests.cpp)
     target_link_libraries(cydaw_asset_services_tests PRIVATE cydaw_assets)
     add_test(NAME cydaw_asset_services_tests COMMAND cydaw_asset_services_tests)
@@ -848,6 +860,19 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                 src/v2/SoundCardView.h
                 src/v2/GraphEditor.cpp
                 src/v2/GraphGestures.cpp
+                src/v2/GraphPalette.cpp
+                src/v2/GraphFind.cpp
+                src/v2/GraphReading.cpp
+                src/v2/GraphFunctionsView.cpp
+                src/v2/GraphProbes.cpp
+                src/v2/GraphProbes.h
+                src/v2/GraphRemote.cpp
+                src/v2/GraphRemote.h
+                src/v2/GraphTidy.cpp
+                src/v2/GraphTidy.h
+                src/v2/PaneCache.cpp
+                src/v2/PaneCache.h
+                src/v2/StudioFunctions.cpp
                 src/v2/GraphScene.cpp
                 src/v2/GraphEditor.h
                 src/v2/GraphLayout.cpp
@@ -874,6 +899,15 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                 src/v2/AudioEditorView.cpp
                 src/v2/CurveEditor.cpp
                 src/v2/MidiDevices.cpp
+                src/v2/ControllersMidi.cpp
+                src/v2/ControllersFilesView.cpp
+                src/v2/ControlSurface.cpp
+                src/v2/ControlSurface.h
+                src/v2/ControlProfiles.cpp
+                src/v2/ExternalSynths.cpp
+                src/v2/ExternalSynthView.cpp
+                src/v2/SynthFiles.cpp
+                src/v2/ControlProfiles.h
                 src/v2/SystemLoad.cpp
                 src/v2/AudioEditorView.h
                 src/v2/MasterClipEditor.cpp
@@ -914,6 +948,8 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                 src/v2/Vst3Build.cpp
                 src/v2/Vst3Build.h
                 src/v2/ClipEditorView.cpp
+                src/v2/ClipLanes.cpp
+                src/v2/ClipLanes.h
                 src/v2/ClipEditorView.h
                 src/v2/BrowserView.cpp
                 src/v2/BrowserView.h
@@ -958,10 +994,14 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                 src/v2/PresetMenu.h
                 # The engine and the services the interface drives.
                 src/app/AudioTrackController.cpp
+                src/app/ClipWindow.cpp
+                src/app/ClipWindow.h
                 src/app/DjEngine.cpp
                 src/app/FoundryPlayer.cpp
                 src/app/AudioTrackController.h
                 src/app/VirtualAudioBus.cpp
+                src/app/ExternalSynthReturn.cpp
+                src/app/MidiOuts.cpp
                 src/app/IsolatedPluginHost.cpp
                 src/plugin_worker/WorkerWake.cpp
                 src/app/WindowsPluginBridge.cpp
@@ -1131,6 +1171,7 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
             endif()
             add_custom_command(TARGET CyDAW2 POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/Examples/JSFX" "$<TARGET_FILE_DIR:CyDAW2>/JSFX"
+                COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/content/controllers" "$<TARGET_FILE_DIR:CyDAW2>/Controllers"
                 COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:CyDAW2>/Licenses/PluginFormats"
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ysfx/LICENSE" "$<TARGET_FILE_DIR:CyDAW2>/Licenses/PluginFormats/ysfx-Apache-2.txt"
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ysfx/thirdparty/WDL/LICENSE.txt" "$<TARGET_FILE_DIR:CyDAW2>/Licenses/PluginFormats/WDL.txt"
@@ -1343,6 +1384,11 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_graph_live_check.py"
                                      --port 47959 --exe "$<TARGET_FILE:CyDAW2>")
                     set_tests_properties(cydaw2_graph_live_check PROPERTIES TIMEOUT 300)
+                    # Probes, functions, finding, names of cables, tidying.
+                    add_test(NAME cydaw2_graph_reading_check
+                             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_graph_reading_check.py"
+                                     --port 48110 --exe "$<TARGET_FILE:CyDAW2>")
+                    set_tests_properties(cydaw2_graph_reading_check PROPERTIES TIMEOUT 300)
                     # Nothing unsaved dropped without a question; clips cut, copied
                     # and pasted across tracks.
                     add_test(NAME cydaw2_unsaved_work_check
@@ -1353,6 +1399,12 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_arrangement_clipboard_check.py"
                                      --port 47864 --exe "$<TARGET_FILE:CyDAW2>")
                     set_tests_properties(cydaw2_arrangement_clipboard_check PROPERTIES TIMEOUT 300)
+                    # Clips as windows on their content: loops in the arrangement, a MIDI
+                    # clip's own curves, nothing taken away by an insertion.
+                    add_test(NAME cydaw2_clip_window_check
+                             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_clip_window_check.py"
+                                     --port 47990 --exe "$<TARGET_FILE:CyDAW2>")
+                    set_tests_properties(cydaw2_clip_window_check PROPERTIES TIMEOUT 300)
                     # Pression, Fournaise, Écho Bande: presets, sound, a project.
                     add_test(NAME cydaw2_mix_effects_check
                              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_mix_effects_check.py"
@@ -1399,6 +1451,19 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_controllers_check.py"
                                      --port 47856 --exe "$<TARGET_FILE:CyDAW2>")
                     set_tests_properties(cydaw2_controllers_check PROPERTIES TIMEOUT 300)
+                    # Hardware controllers on MIDI ports made for the test: fine
+                    # controls learnt whole, a motor fader surface, profiles, a
+                    # port plugged again. Silent.
+                    add_test(NAME cydaw2_surfaces_check
+                             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_surfaces_check.py"
+                                     --port 47872 --exe "$<TARGET_FILE:CyDAW2>")
+                    set_tests_properties(cydaw2_surfaces_check PROPERTIES TIMEOUT 300)
+                    # A hardware synth (a made up one) played by a track: its
+                    # program, knobs, notes, clock, latency, exports. Silent.
+                    add_test(NAME cydaw2_external_synth_check
+                             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_external_synth_check.py"
+                                     --port 47873 --exe "$<TARGET_FILE:CyDAW2>")
+                    set_tests_properties(cydaw2_external_synth_check PROPERTIES TIMEOUT 300)
                     # A card's list of values: every value, the last touched
                     # first, its search. Silent.
                     add_test(NAME cydaw2_value_list_check
@@ -1517,6 +1582,7 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
         install(TARGETS CyDAWPluginWorker CyDAWAudioProbe
                 RUNTIME DESTINATION . COMPONENT CyDAWRuntime)
         install(DIRECTORY Examples/JSFX/ DESTINATION JSFX COMPONENT CyDAWRuntime)
+        install(DIRECTORY content/controllers/ DESTINATION Controllers COMPONENT CyDAWRuntime)
         install(FILES third_party/clap/LICENSE DESTINATION Licenses/PluginFormats RENAME CLAP.txt COMPONENT CyDAWRuntime)
         install(FILES third_party/lv2/COPYING DESTINATION Licenses/PluginFormats RENAME LV2.txt COMPONENT CyDAWRuntime)
         install(FILES third_party/ysfx/LICENSE DESTINATION Licenses/PluginFormats RENAME ysfx-Apache-2.txt COMPONENT CyDAWRuntime)

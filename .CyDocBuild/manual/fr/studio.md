@@ -7,7 +7,7 @@ order: 3
 kind: guide
 previous: workspace
 next: midi
-sourceRevision: 6c1459e18735f554
+sourceRevision: 21904a6bacbc419f
 ---
 
 ## Vue d’ensemble {#overview}
@@ -25,7 +25,22 @@ Arrangement construit un morceau sur une timeline musicale commune. Les pistes a
 ## Ajouter pistes et clips {#clips}
 Utiliser le plus/menu Piste ou glisser les fichiers du Navigateur/explorateur. Un son déposé sur une piste audio devient un clip à cet instant. Utilisé sur une piste MIDI, il devient plutôt une source de sampler. Double-cliquer une piste MIDI vide crée un clip ; double-cliquer un clip ouvre l'Éditeur.
 
-Glisser un clip le déplace dans le temps ou sur une piste compatible. Ses bords le rognent. Scinder au curseur avec S (clips audio et MIDI), copier, couper et coller avec Ctrl+C, X et V, dupliquer avec Ctrl+D et retirer avec Suppr. Ctrl+Z reprend les gestes du Studio dans l'ordre où ils ont été faits, y compris une piste supprimée. Ajouter des fondus aux raccords audio. Reverse inverse le temps ; la polarité change le signe de l'onde, une autre opération.
+Glisser un clip le déplace dans le temps ou sur une piste compatible. Ses bords le rognent sans rien perdre. Scinder au curseur avec S (clips audio et MIDI), copier, couper et coller avec Ctrl+C, X et V, dupliquer avec Ctrl+D et retirer avec Suppr. Ctrl+Z reprend les gestes du Studio dans l'ordre où ils ont été faits, y compris une piste supprimée. Ajouter des fondus aux raccords audio. Reverse inverse le temps ; la polarité change le signe de l'onde, une autre opération.
+
+## Bords, boucle et contenu d'un clip {#window}
+Un clip, audio ou MIDI, est une fenêtre sur son contenu. Rentrer un bord cache la musique qui dépasse ; le ressortir la retrouve. Le bord gauche garde la musique à sa place dans le morceau.
+
+| Geste | Effet |
+| --- | --- |
+| Glisser un bord | Rogner ou rallonger. Au-delà du contenu : du silence, ou la boucle si elle est active. |
+| Bas du bord droit | Répéter le clip : sa boucle s'active et tourne jusqu'au bord. |
+| Fin du premier tour, moitié basse | Longueur de la boucle. |
+| Alt + glisser un bord | Étirer le clip jusque-là. |
+| Ctrl + glisser le clip | Décaler le contenu sous les bords, qui ne bougent pas. |
+| Coins du haut | Fondus d'entrée et de sortie d'un clip audio. |
+| Ctrl+Maj+J | Consolider : un clip sans boucle qui sonne pareil. |
+
+La boucle se place n'importe où dans le clip : ce qui la précède est joué une fois, puis elle tourne jusqu'à la fin. L'Inspecteur donne les mêmes réglages en nombres : début, durée, décalage, début et longueur de boucle. L'Éditeur montre en grisé ce que les bords cachent. Un clip audio à plusieurs prises doit être aplati avant d'être répété. Les projets faits avant cette version gardent leur son.
 
 ## Enregistrer {#recording}
 

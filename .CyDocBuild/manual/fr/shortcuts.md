@@ -7,7 +7,7 @@ order: 34
 kind: guide
 previous: workspace
 next:
-sourceRevision: 6d369b72d8b4ae6a
+sourceRevision: c3c46906ed29fe75
 ---
 
 ## Vue d’ensemble {#overview}
@@ -31,6 +31,7 @@ Les commandes suivent l'éditeur au focus et le mode actif. Texte/code gardent l
 | Ctrl+Maj+S | Enregistrer sous. |
 | Ctrl+Z / Ctrl+Y / Ctrl+Maj+Z | Annuler / rétablir ; dans le Studio, dans l'ordre où les choses ont été faites. |
 | Ctrl+J | Masquer/restaurer le panneau inférieur. |
+| Ctrl+Maj+J | Consolider les clips choisis de l'arrangement. |
 | F1 / F2 | Arrangement / Lanceur Studio. |
 | F3 / F4 / F5 / F6 | Périphériques / Graphe / Mixeur / Éditeur. |
 | F7 / F8 / F9 | Atelier / Routage / Bibliothèque. |

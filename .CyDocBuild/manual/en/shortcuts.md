@@ -7,7 +7,7 @@ order: 34
 kind: guide
 previous: workspace
 next:
-revision: 6d369b72d8b4ae6a
+revision: c3c46906ed29fe75
 ---
 
 ## Overview {#overview}
@@ -31,6 +31,7 @@ Commands act on the focused editor and active mode. Text/source fields keep typi
 | Ctrl+Shift+S | Save as. |
 | Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z | Undo / redo; in the Studio, in the order things were done. |
 | Ctrl+J | Hide/restore bottom panel. |
+| Ctrl+Shift+J | Consolidate the selected arrangement clips. |
 | F1 / F2 | Studio Arrangement / Launcher. |
 | F3 / F4 / F5 / F6 | Devices / Graph / Mixer / Editor. |
 | F7 / F8 / F9 | Plugin workshop / Routing / Library. |

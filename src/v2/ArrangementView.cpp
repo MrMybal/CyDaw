@@ -3,9 +3,10 @@
 #include <cydaw/base/Text.h>
 #include "ArrangementView.h"
 #include "ControlTargets.h"
+#include "ExternalSynths.h"
 #include "AddTrackMenu.h"
 #include "Locations.h"
-#include "MidiClipEdits.h"
+#include "ClipWindow.h"
 
 #include "Icons.h"
 #include "LibraryView.h"
@@ -26,6 +27,7 @@ using ui::dp;
 using ui::L;
 using AudioClip = app::AudioTrackController::AudioClip;
 using MidiClip = app::AudioTrackController::MidiClip;
+namespace window = app::clip_window;
 
 namespace {
 
@@ -78,6 +80,17 @@ bool readableOnColour(const ImU32 colour)
     const auto g = static_cast<float>((colour >> 8) & 0xffu);
     const auto b = static_cast<float>((colour >> 16) & 0xffu);
     return 0.299f * r + 0.587f * g + 0.114f * b > 150.0f;
+}
+
+// Where a clip's loop comes back, across its body: dashes the first time (to
+// drag: the loop's length), dots after.
+void loopLine(ImDrawList* list, const float x, const float top, const float bottom, const bool first, const ImU32 colour)
+{
+    const auto dash = first ? dp(4.0f) : dp(1.5f);
+    const auto gap = dp(3.0f);
+    const auto width = first ? dp(1.5f) : dp(1.0f);
+    for (auto y = top; y < bottom; y += dash + gap)
+        list->AddRectFilled(ImVec2(x - width * 0.5f, y), ImVec2(x + width * 0.5f, std::min(bottom, y + dash)), colour);
 }
 
 } // namespace
@@ -893,12 +906,13 @@ void ArrangementView::drawAudioClip(ImDrawList* list, const ClipHit& hit, const 
     list->PushClipRect(ImVec2(std::max(hit.min.x, lanesMin_.x), hit.min.y), ImVec2(std::min(hit.max.x, lanesMax_.x), hit.max.y), true);
     // `sourceAt`: where a moment of the segment (from its start) plays in
     // the file.
+    // `shownFrom`, `shownTo`: the part of the song it is heard in.
     const auto drawSegment = [&](const cydaw::base::File& file, const double timelineStart, const double timelineDuration,
-                                 const auto& sourceAt) {
+                                 const double shownFrom, const double shownTo, const ImU32 tint, const auto& sourceAt) {
         // A sound the project names and that is not there: silent, and said.
         if (std::ranges::find(missingAudio_, file) != missingAudio_.end()) {
-            const auto left = std::max(lanesMin_.x, timeToX(timelineStart)) + dp(5.0f);
-            const auto right = std::min(lanesMax_.x, timeToX(timelineStart + timelineDuration)) - dp(3.0f);
+            const auto left = std::max(lanesMin_.x, timeToX(shownFrom)) + dp(5.0f);
+            const auto right = std::min(lanesMax_.x, timeToX(shownTo)) - dp(3.0f);
             if (right > left)
                 ui::clippedText(list, ImVec2(left, centre - ImGui::GetFontSize() * 0.5f), right - left, p.record,
                                 L("Son introuvable", "Sound not found"));
@@ -909,8 +923,8 @@ void ArrangementView::drawAudioClip(ImDrawList* list, const ClipHit& hit, const 
             return;
         if (!thumbnail->isFullyLoaded())
             host_.wake(2);
-        const auto x0 = std::max(lanesMin_.x, timeToX(timelineStart));
-        const auto x1 = std::min(lanesMax_.x, timeToX(timelineStart + timelineDuration));
+        const auto x0 = std::max(lanesMin_.x, timeToX(shownFrom));
+        const auto x1 = std::min(lanesMax_.x, timeToX(shownTo));
         const auto channels = std::max(1, thumbnail->getNumChannels());
         const auto pixelSeconds = 1.0 / state_.pixelsPerSecond;
         for (auto x = std::floor(x0); x < x1; x += 1.0f) {
@@ -930,7 +944,7 @@ void ArrangementView::drawAudioClip(ImDrawList* list, const ClipHit& hit, const 
             }
             if (high - low < 0.002f)
                 continue;
-            list->AddRectFilled(ImVec2(x, centre - high * half), ImVec2(x + 1.0f, centre - low * half + 1.0f), waveColour);
+            list->AddRectFilled(ImVec2(x, centre - high * half), ImVec2(x + 1.0f, centre - low * half + 1.0f), tint);
         }
     };
     const auto sourceDuration = clip.sourceDurationSeconds > 0.0 ? clip.sourceDurationSeconds : clip.durationSeconds;
@@ -941,25 +955,42 @@ void ArrangementView::drawAudioClip(ImDrawList* list, const ClipHit& hit, const 
         return clip.stretchMarkers.empty() ? clip.sourceOffsetSeconds + std::clamp(t, 0.0, clip.durationSeconds) * speed
                                            : app::AudioTrackController::clipSourceTime(clip, t);
     };
+    const auto loop = window::loopOf(clip);
     if (clip.usesEventTimeline && !clip.events.empty()) {
-        for (const auto& event : clip.events) {
-            const auto eventSpeed = event.sourceDurationSeconds / std::max(1.0e-6, event.durationSeconds);
-            drawSegment(event.sourceFile, clip.startSeconds + event.startSeconds, event.durationSeconds, [&event, eventSpeed](const double t) {
-                return event.stretchMarkers.empty() ? event.sourceOffsetSeconds + std::clamp(t, 0.0, event.durationSeconds) * eventSpeed
-                                                    : app::AudioTrackController::eventSourceTime(event, t);
-            });
-            // Where one starts, a faint line.
-            if (event.startSeconds > 1.0e-6) {
-                const auto x = timeToX(clip.startSeconds + event.startSeconds);
-                list->AddLine(ImVec2(x, bodyTop), ImVec2(x, bodyBottom), theme::alpha(p.text, 0.3f), 1.0f);
+        // As it is heard: up to its loop's end, then its loop again and again,
+        // lighter.
+        loop.each([&](const double from, const double to, const double at) {
+            const auto x0 = timeToX(clip.startSeconds + at);
+            const auto x1 = timeToX(clip.startSeconds + at + (to - from));
+            if (x1 < lanesMin_.x || x0 > lanesMax_.x || x1 - x0 < 1.0f)
+                return;
+            for (const auto& event : clip.events) {
+                const auto a = std::max(from, event.startSeconds);
+                const auto b = std::min(to, event.startSeconds + event.durationSeconds);
+                if (b <= a)
+                    continue;
+                const auto offset = clip.startSeconds + at - from;
+                const auto eventSpeed = event.sourceDurationSeconds / std::max(1.0e-6, event.durationSeconds);
+                drawSegment(event.sourceFile, offset + event.startSeconds, event.durationSeconds, offset + a, offset + b,
+                            at > 0.0 ? theme::alpha(waveColour, 0.55f) : waveColour, [&event, eventSpeed](const double t) {
+                                return event.stretchMarkers.empty()
+                                           ? event.sourceOffsetSeconds + std::clamp(t, 0.0, event.durationSeconds) * eventSpeed
+                                           : app::AudioTrackController::eventSourceTime(event, t);
+                            });
+                // Where one starts, a faint line.
+                if (event.startSeconds > from + 1.0e-6) {
+                    const auto x = timeToX(offset + event.startSeconds);
+                    list->AddLine(ImVec2(x, bodyTop), ImVec2(x, bodyBottom), theme::alpha(p.text, at > 0.0 ? 0.15f : 0.3f), 1.0f);
+                }
             }
-        }
+        });
     } else if (!clip.comp.empty() && clip.takes.size() > 1) {
         // Each passage from the take that plays it.
         for (const auto& passage : clip.comp) {
             const auto& take = clip.takes[std::min(passage.take, clip.takes.size() - 1)];
             const auto length = passage.endSeconds - passage.startSeconds;
-            drawSegment(take.sourceFile, clip.startSeconds + passage.startSeconds, length, [&](const double t) {
+            const auto start = clip.startSeconds + passage.startSeconds;
+            drawSegment(take.sourceFile, start, length, start, start + length, waveColour, [&](const double t) {
                 return clipSource(passage.startSeconds + t) + take.shiftSeconds;
             });
             if (passage.startSeconds > 1.0e-6) {
@@ -968,7 +999,8 @@ void ArrangementView::drawAudioClip(ImDrawList* list, const ClipHit& hit, const 
             }
         }
     } else {
-        drawSegment(clip.sourceFile, clip.startSeconds, clip.durationSeconds, clipSource);
+        drawSegment(clip.sourceFile, clip.startSeconds, clip.durationSeconds, clip.startSeconds, clip.startSeconds + clip.durationSeconds,
+                    waveColour, clipSource);
         // Its warp markers, small, on the header's edge.
         for (const auto& marker : clip.stretchMarkers)
             if (marker.timelineSeconds > 0.0 && marker.timelineSeconds < clip.durationSeconds) {
@@ -977,6 +1009,7 @@ void ArrangementView::drawAudioClip(ImDrawList* list, const ClipHit& hit, const 
                                         theme::alpha(p.text, 0.7f));
             }
     }
+    drawLoop(list, hit, loop, [&](const double at) { return timeToX(clip.startSeconds + at); }, bodyTop, bodyBottom, p.text, hovered);
     // Fades.
     if (clip.fadeInSeconds > 0.0)
         list->AddLine(ImVec2(hit.min.x, bodyBottom), ImVec2(timeToX(clip.startSeconds + clip.fadeInSeconds), bodyTop),
@@ -1004,9 +1037,13 @@ void ArrangementView::drawAudioClip(ImDrawList* list, const ClipHit& hit, const 
         badges << (clip.pitchSemitones > 0 ? "+" : "") << cydaw::base::Text(clip.pitchSemitones, std::abs(clip.pitchSemitones - std::round(clip.pitchSemitones)) > 1.0e-6 ? 2 : 0)
                << " st  ";
     // A clip of events has no speed of its own (each event has its own).
-    if (clip.usesEventTimeline)
-        badges << static_cast<int>(clip.events.size()) << cydaw::base::Text::fromUTF8(L(" sons", " sounds"));
-    else if (std::abs(sourceDuration - clip.durationSeconds) > 1.0e-4)
+    if (clip.usesEventTimeline) {
+        const auto heard = std::ranges::count_if(clip.events, [&clip](const auto& event) {
+            return event.startSeconds < clip.durationSeconds && event.startSeconds + event.durationSeconds > std::min(0.0, clip.loopStartSeconds);
+        });
+        if (heard > 1)
+            badges << static_cast<int>(heard) << cydaw::base::Text::fromUTF8(L(" sons", " sounds"));
+    } else if (std::abs(sourceDuration - clip.durationSeconds) > 1.0e-4)
         badges << cydaw::base::Text(clip.durationSeconds / std::max(1.0e-6, sourceDuration) * 100.0, 0) << " %";
     if (badges.isNotEmpty() && hit.max.x - hit.min.x > dp(90.0f)) {
         const auto width = ImGui::CalcTextSize(badges.toRawUTF8()).x;
@@ -1025,6 +1062,31 @@ void ArrangementView::drawAudioClip(ImDrawList* list, const ClipHit& hit, const 
         list->AddRect(hit.min, hit.max, theme::alpha(p.text, 0.35f), rounding);
 }
 
+template <class ToX>
+void ArrangementView::drawLoop(ImDrawList* list, const ClipHit& hit, const engine::ClipLoop& loop, const ToX& toX, const float top,
+                               const float bottom, const ImU32 colour, const bool hovered)
+{
+    if (loop.turn > 0.0) {
+        auto last = -1.0e9f;
+        for (auto at = loop.end; at < loop.length - 1.0e-6; at += loop.turn) {
+            const auto x = toX(at);
+            if (x > lanesMax_.x)
+                break;
+            const auto first = at == loop.end;
+            // (Turns too short to tell apart: none.)
+            if (x >= lanesMin_.x && (first || x - last > dp(6.0f)))
+                loopLine(list, x, top, bottom, first, theme::alpha(colour, first ? 0.75f : 0.35f));
+            last = x;
+        }
+    }
+    // Its loop is pulled out of the lower right corner: said there.
+    if (hovered && hit.max.x - hit.min.x > dp(44.0f) && bottom - top > dp(20.0f)) {
+        const auto side = dp(13.0f);
+        const ImVec2 corner(hit.max.x - side - dp(3.0f), bottom - side);
+        ui::picture::loop(list, corner, ImVec2(corner.x + side, corner.y + side), theme::alpha(colour, handleUnder_ == Drag::loopRight ? 1.0f : 0.6f));
+    }
+}
+
 void ArrangementView::drawMidiClip(ImDrawList* list, const ClipHit& hit, const MidiClip& clip, const bool selected,
                                    const bool hovered)
 {
@@ -1036,6 +1098,7 @@ void ArrangementView::drawMidiClip(ImDrawList* list, const ClipHit& hit, const M
     list->AddRectFilled(hit.min, ImVec2(hit.max.x, hit.min.y + headerHeight), darker(colour, 0.15f), rounding,
                         ImDrawFlags_RoundCornersTop);
     list->PushClipRect(ImVec2(std::max(hit.min.x, lanesMin_.x), hit.min.y), ImVec2(std::min(hit.max.x, lanesMax_.x), hit.max.y), true);
+    const auto loop = clip.loop();
     if (!clip.notes.empty()) {
         auto low = 127;
         auto high = 0;
@@ -1052,7 +1115,7 @@ void ArrangementView::drawMidiClip(ImDrawList* list, const ClipHit& hit, const M
         const auto& engine = studio_.engine();
         const auto noteColour = theme::brighter(colour, 0.3f);
         // As it is heard, its loop's turns included.
-        clip.eachHeard([&](const auto& note, const double start, const double end) {
+        clip.eachHeard([&](const auto& note, const double start, const double end, double) {
             const auto x0 = timeToX(engine.timeAtBeat(clip.startBeats + start));
             if (x0 > lanesMax_.x)
                 return;
@@ -1060,17 +1123,13 @@ void ArrangementView::drawMidiClip(ImDrawList* list, const ClipHit& hit, const M
             if (x1 < lanesMin_.x)
                 return;
             const auto yy = bodyTop + static_cast<float>(high - note.noteNumber) / static_cast<float>(range) * bodyHeight;
-            list->AddRectFilled(ImVec2(x0, yy), ImVec2(x1, yy + noteHeight), noteColour, 1.0f);
+            // (Its loop's turns lighter.)
+            list->AddRectFilled(ImVec2(x0, yy), ImVec2(x1, yy + noteHeight),
+                                loop.turn > 0.0 && start >= loop.end - 1.0e-9 ? theme::alpha(noteColour, 0.55f) : noteColour, 1.0f);
         });
-        if (const auto turn = clip.turnBeats(); turn > 0.0)
-            for (auto beat = clip.loopEndBeats; beat < clip.lengthBeats - 1.0e-6; beat += turn) {
-                const auto x = timeToX(engine.timeAtBeat(clip.startBeats + beat));
-                if (x > lanesMax_.x)
-                    break;
-                if (x >= lanesMin_.x)
-                    list->AddLine(ImVec2(x, bodyTop), ImVec2(x, hit.max.y - dp(2.0f)), theme::alpha(noteColour, 0.35f), dp(1.0f));
-            }
     }
+    drawLoop(list, hit, loop, [&](const double at) { return timeToX(studio_.engine().timeAtBeat(clip.startBeats + at)); },
+             hit.min.y + headerHeight + dp(2.0f), hit.max.y - dp(2.0f), p.text, hovered);
     ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.8f);
     ui::clippedText(list, ImVec2(std::max(hit.min.x, lanesMin_.x) + dp(4.0f), hit.min.y + (headerHeight - ImGui::GetFontSize()) * 0.5f),
                     hit.max.x - std::max(hit.min.x, lanesMin_.x) - dp(8.0f),
@@ -1293,6 +1352,24 @@ void ArrangementView::handleLaneInput(const std::vector<ClipHit>& clips, const s
 
     // An audio clip's fade handle under the pointer: at the top, where its
     // fade in ends or its fade out starts.
+    // Anything else of a clip to take: its loop's first turn, where it ends;
+    // its edges, over their lower half for its loop on the right; with Alt,
+    // to stretch it.
+    const auto handleOf = [&](const Drag fade) -> Drag {
+        if (under == nullptr || fade != Drag::none)
+            return fade;
+        const auto height = under->max.y - under->min.y;
+        const auto low = mouse.y > under->min.y + height * 0.5f;
+        // (A clip two edges wide: its middle still moves it.)
+        const auto reach = std::min(edge, (under->max.x - under->min.x) * 0.3f);
+        if (mouse.x - under->min.x < reach)
+            return io.KeyAlt ? Drag::stretchLeft : Drag::trimLeft;
+        if (under->max.x - mouse.x < reach)
+            return io.KeyAlt ? Drag::stretchRight : low && height > dp(26.0f) ? Drag::loopRight : Drag::trimRight;
+        if (low && std::abs(mouse.x - loopEndX(under->ref)) < dp(4.0f))
+            return Drag::loopLength;
+        return io.KeyCtrl ? Drag::slide : Drag::move;
+    };
     const auto fadeUnder = [&]() -> Drag {
         if (under == nullptr || under->ref.track.midi)
             return Drag::none;
@@ -1308,16 +1385,38 @@ void ArrangementView::handleLaneInput(const std::vector<ClipHit>& clips, const s
             return Drag::fadeOut;
         return Drag::none;
     }();
+    const auto handle = handleOf(fadeUnder);
     // Cursor feedback.
-    if (drag_ == Drag::none && clickable && under != nullptr) {
-        if (fadeUnder != Drag::none)
-            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        else if (mouse.x - under->min.x < edge || under->max.x - mouse.x < edge)
-            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-    } else if (drag_ == Drag::trimLeft || drag_ == Drag::trimRight) {
-        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-    } else if (drag_ == Drag::fadeIn || drag_ == Drag::fadeOut) {
+    handleUnder_ = drag_ != Drag::none ? drag_ : clickable && under != nullptr ? handle : Drag::none;
+    switch (handleUnder_) {
+    case Drag::fadeIn:
+    case Drag::fadeOut:
+    case Drag::slide:
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        break;
+    case Drag::trimLeft:
+    case Drag::trimRight:
+    case Drag::loopRight:
+    case Drag::loopLength:
+    case Drag::stretchLeft:
+    case Drag::stretchRight:
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+        break;
+    default:
+        break;
+    }
+    // What its handle does, after a moment on it.
+    if (drag_ == Drag::none && handleUnder_ != Drag::none && handleUnder_ != Drag::move && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+        const auto* text = handleUnder_ == Drag::trimLeft       ? L("Début du clip\nAlt : étirer", "Start of the clip\nAlt: stretch")
+                           : handleUnder_ == Drag::trimRight    ? L("Fin du clip\nAlt : étirer", "End of the clip\nAlt: stretch")
+                           : handleUnder_ == Drag::loopRight    ? L("Répéter le clip", "Repeat the clip")
+                           : handleUnder_ == Drag::loopLength   ? L("Longueur de la boucle", "Length of the loop")
+                           : handleUnder_ == Drag::slide        ? L("Glisser : décaler le contenu\nClic : ajouter à la sélection",
+                                                                    "Drag: slide the content\nClick: add to the selection")
+                           : handleUnder_ == Drag::fadeIn       ? L("Fondu d'entrée", "Fade in")
+                           : handleUnder_ == Drag::fadeOut      ? L("Fondu de sortie", "Fade out")
+                                                                : L("Étirer", "Stretch");
+        ImGui::SetTooltip("%s", text);
     }
 
     if (clickable && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
@@ -1326,28 +1425,22 @@ void ArrangementView::handleLaneInput(const std::vector<ClipHit>& clips, const s
         if (lane != nullptr)
             state_.selectTrack(lane->track);
         if (under != nullptr) {
-            if (io.KeyCtrl) {
-                const auto found = std::find(state_.selectedClips.begin(), state_.selectedClips.end(), under->ref);
-                if (found != state_.selectedClips.end())
-                    state_.selectedClips.erase(found);
-                else
-                    state_.selectedClips.push_back(under->ref);
-            } else if (!state_.isSelected(under->ref)) {
-                state_.selectedClips = { under->ref };
-            }
             if (under->midi)
                 state_.editedClip = under->ref;
-            const auto mode = fadeUnder != Drag::none        ? fadeUnder
-                              : mouse.x - under->min.x < edge ? Drag::trimLeft
-                              : under->max.x - mouse.x < edge ? Drag::trimRight
-                                                              : Drag::move;
-            if (mode != Drag::move)
+            // Ctrl: one more or one less picked, or its content slid when
+            // it is dragged. (One less: when it is let go where it was.)
+            dropOnRelease_ = handle == Drag::slide && state_.isSelected(under->ref);
+            if (handle == Drag::slide) {
+                if (!state_.isSelected(under->ref))
+                    state_.selectedClips.push_back(under->ref);
+            } else if (handle != Drag::move || !state_.isSelected(under->ref)) {
                 state_.selectedClips = { under->ref };
-            beginDrag(mode, clips);
+            }
+            beginDrag(handle, under->ref);
         } else {
             if (!io.KeyCtrl)
                 state_.selectedClips.clear();
-            beginDrag(Drag::box, clips);
+            beginDrag(Drag::box);
         }
     }
     if (clickable && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
@@ -1397,7 +1490,18 @@ void ArrangementView::handleLaneInput(const std::vector<ClipHit>& clips, const s
     }
 }
 
-void ArrangementView::beginDrag(const Drag drag, const std::vector<ClipHit>&)
+float ArrangementView::loopEndX(const ClipRef& ref) const
+{
+    const auto& engine = studio_.engine();
+    if (ref.track.midi) {
+        const auto* clip = findMidiClip(engine, ref.track.midiId, ref.clipId);
+        return clip != nullptr && clip->turnBeats() > 0.0 ? timeToX(engine.timeAtBeat(clip->startBeats + clip->loopEndBeats)) : -1.0e9f;
+    }
+    const auto* clip = findAudioClip(engine, ref.track.audioIndex, ref.clipId);
+    return clip != nullptr && window::loopOf(*clip).turn > 0.0 ? timeToX(clip->startSeconds + clip->loopEndSeconds) : -1.0e9f;
+}
+
+void ArrangementView::beginDrag(const Drag drag, const std::optional<ClipRef>& grabbed)
 {
     drag_ = drag;
     dragStartMouse_ = ImGui::GetIO().MousePos;
@@ -1407,7 +1511,16 @@ void ArrangementView::beginDrag(const Drag drag, const std::vector<ClipHit>&)
     if (drag == Drag::box)
         return;
     auto& engine = studio_.engine();
-    for (const auto& ref : state_.selectedClips) {
+    // The one grabbed first: the grid is its own. Only moving takes the
+    // others along.
+    auto refs = state_.selectedClips;
+    if (grabbed) {
+        std::erase(refs, *grabbed);
+        if (drag != Drag::move)
+            refs.clear();
+        refs.insert(refs.begin(), *grabbed);
+    }
+    for (const auto& ref : refs) {
         Origin origin;
         origin.ref = ref;
         if (!ref.track.midi) {
@@ -1416,18 +1529,16 @@ void ArrangementView::beginDrag(const Drag drag, const std::vector<ClipHit>&)
                 continue;
             origin.start = clip->startSeconds;
             origin.duration = clip->durationSeconds;
-            origin.offset = clip->sourceOffsetSeconds;
-            origin.sourceDuration = clip->sourceDurationSeconds > 0.0 ? clip->sourceDurationSeconds : clip->durationSeconds;
-            origin.fadeIn = clip->fadeInSeconds;
-            origin.fadeOut = clip->fadeOutSeconds;
+            if (drag != Drag::move)
+                origin.audio = *clip;
         } else {
             const auto* clip = findMidiClip(engine, ref.track.midiId, ref.clipId);
             if (clip == nullptr)
                 continue;
             origin.start = engine.timeAtBeat(clip->startBeats);
             origin.duration = engine.timeAtBeat(clip->startBeats + clip->lengthBeats) - origin.start;
-            origin.lengthBeats = clip->lengthBeats;
-            origin.midi = *clip;
+            if (drag != Drag::move)
+                origin.midi = *clip;
         }
         dragOrigins_.push_back(origin);
     }
@@ -1467,53 +1578,119 @@ void ArrangementView::applyDrag(const std::vector<LaneHit>& lanes)
             lane != nullptr && !lane->track.master && (lane->track.midi == lead.ref.track.midi || !studio_.isBusTrack(lane->track)))
             dragLaneTrack_ = lane->track;
         studio_.markDirty();
-    } else if (drag_ == Drag::trimLeft || drag_ == Drag::trimRight) {
-        applyTrim(snap(lead.start + (drag_ == Drag::trimRight ? lead.duration : 0.0) + (mouseTime - dragStartTime_)));
-    } else if ((drag_ == Drag::fadeIn || drag_ == Drag::fadeOut) && !lead.ref.track.midi) {
+    } else if (drag_ == Drag::fadeIn || drag_ == Drag::fadeOut) {
+        if (lead.ref.track.midi)
+            return;
         // A fade as long as dragged (not past the other one).
+        auto clip = lead.audio;
         const auto inside = std::clamp(mouseTime - lead.start, 0.0, lead.duration);
-        const auto fadeIn = drag_ == Drag::fadeIn ? std::min(inside, lead.duration - lead.fadeOut) : lead.fadeIn;
-        const auto fadeOut = drag_ == Drag::fadeOut ? std::min(lead.duration - inside, lead.duration - lead.fadeIn) : lead.fadeOut;
-        (void) engine.updateAudioClip(lead.ref.track.audioIndex, lead.ref.clipId, lead.start, lead.offset, lead.duration, fadeIn, fadeOut,
-                                      lead.sourceDuration);
+        if (drag_ == Drag::fadeIn)
+            clip.fadeInSeconds = std::min(inside, lead.duration - clip.fadeOutSeconds);
+        else
+            clip.fadeOutSeconds = std::min(lead.duration - inside, lead.duration - clip.fadeInSeconds);
+        (void) engine.replaceAudioClip(lead.ref.track.audioIndex, std::move(clip));
         studio_.markDirty();
+    } else {
+        // (Ctrl and a click pick: the content moves only once dragged.)
+        if (drag_ == Drag::slide && std::abs(io.MousePos.x - dragStartMouse_.x) < 3.0f && dropOnRelease_.value_or(true))
+            return;
+        if (drag_ == Drag::slide)
+            dropOnRelease_ = false;
+        const auto end = drag_ == Drag::trimRight || drag_ == Drag::loopRight || drag_ == Drag::stretchRight;
+        const auto from = drag_ == Drag::loopLength ? xToTime(dragStartMouse_.x) : lead.start + (end ? lead.duration : 0.0);
+        const auto wanted = from + (mouseTime - dragStartTime_);
+        // (Alt is what stretches, there: not the magnet's opposite.)
+        if (drag_ == Drag::stretchLeft || drag_ == Drag::stretchRight)
+            applyHandle(state_.arrangementSnap && state_.snapBeats > 0.0 ? snap(wanted, true) : std::max(0.0, wanted));
+        else
+            applyHandle(snap(wanted));
     }
 }
 
-void ArrangementView::applyTrim(const double seconds)
+void ArrangementView::applyHandle(const double seconds)
 {
     if (dragOrigins_.empty())
         return;
+    // Always from the clip as it was: what an edge passed over comes back
+    // when it does.
     auto& engine = studio_.engine();
     const auto& lead = dragOrigins_.front();
-    if (drag_ == Drag::trimRight) {
-        const auto end = std::max(lead.start + kMinimumClipSeconds, seconds);
-        const auto duration = end - lead.start;
-        if (!lead.ref.track.midi) {
-            const auto ratio = lead.duration > 0.0 ? lead.sourceDuration / lead.duration : 1.0;
-            (void) engine.updateAudioClip(lead.ref.track.audioIndex, lead.ref.clipId, lead.start, lead.offset, duration,
-                                          -1.0, -1.0, duration * ratio);
-        } else if (const auto* clip = findMidiClip(engine, lead.ref.track.midiId, lead.ref.clipId)) {
-            const auto beats = std::max(0.25, engine.beatAtTime(end) - clip->startBeats);
-            const auto loopEnd = clip->loopEndBeats > 0.0 ? std::min(clip->loopEndBeats, beats) : beats;
-            (void) engine.setMidiClipTimelineBounds(lead.ref.track.midiId, lead.ref.clipId, beats,
-                                                    std::min(clip->playStartBeats, beats - 0.25), beats,
-                                                    std::min(clip->loopStartBeats, loopEnd - 0.25), loopEnd, clip->looping);
+    const auto by = seconds - lead.start;
+    // A loop pulled out of a clip that had none is all it plays; pushed back
+    // inside it, only its length.
+    const auto beatSeconds = 60.0 / std::max(20.0, engine.tempo());
+    if (!lead.ref.track.midi) {
+        auto clip = lead.audio;
+        switch (drag_) {
+        case Drag::trimLeft:
+            (void) window::moveLeftEdge(clip, std::min(by, lead.duration - kMinimumClipSeconds));
+            break;
+        case Drag::trimRight:
+            (void) window::moveRightEdge(clip, std::max(kMinimumClipSeconds, by));
+            break;
+        case Drag::loopRight:
+            if (!clip.looping && by > lead.duration + 1.0e-6 && !window::setLoop(clip, true, 0.0, lead.duration)) {
+                report(ui::Ls("Ce clip a plusieurs prises : aplatissez-les pour le répéter", "This clip has several takes: flatten them to repeat it"),
+                       true);
+                return;
+            }
+            (void) window::moveRightEdge(clip, std::max(kMinimumClipSeconds, by));
+            break;
+        case Drag::loopLength:
+            (void) window::setLoop(clip, true, clip.loopStartSeconds,
+                                   std::clamp(by, std::max(0.0, clip.loopStartSeconds) + window::shortestTurn, lead.duration));
+            break;
+        case Drag::slide:
+            (void) window::slideContent(clip, by);
+            break;
+        case Drag::stretchRight:
+            window::stretch(clip, std::max(kMinimumClipSeconds, by));
+            break;
+        case Drag::stretchLeft: {
+            const auto length = std::max(kMinimumClipSeconds, lead.duration - by);
+            window::stretch(clip, length);
+            clip.startSeconds = std::max(0.0, lead.start + lead.duration - length);
+            break;
         }
-    } else if (!lead.ref.track.midi) {
-        const auto ratio = lead.duration > 0.0 ? lead.sourceDuration / lead.duration : 1.0;
-        const auto start = std::clamp(seconds, std::max(0.0, lead.start - lead.offset / ratio), lead.start + lead.duration - kMinimumClipSeconds);
-        const auto delta = start - lead.start;
-        const auto duration = lead.duration - delta;
-        (void) engine.updateAudioClip(lead.ref.track.audioIndex, lead.ref.clipId, start, lead.offset + delta * ratio, duration,
-                                      -1.0, -1.0, duration * ratio);
+        default:
+            return;
+        }
+        (void) engine.replaceAudioClip(lead.ref.track.audioIndex, std::move(clip));
     } else {
-        // Always from the clip as it was: notes passed over come back when
-        // the edge does.
-        const auto beats = std::min(engine.beatAtTime(std::max(0.0, seconds)) - lead.midi.startBeats,
-                                    std::max(0.0, lead.midi.lengthBeats - midi_clip_edits::shortestClip));
-        (void) replaceMidiClip(lead.ref.track, midi_clip_edits::withLeftEdgeMoved(
-                                                   lead.midi, beats, engine.timeAtBeat(lead.midi.startBeats + beats) - lead.start));
+        auto clip = lead.midi;
+        const auto beats = engine.beatAtTime(std::max(0.0, seconds)) - clip.startBeats;
+        switch (drag_) {
+        case Drag::trimLeft:
+            (void) window::moveLeftEdge(clip, beats, beatSeconds);
+            break;
+        case Drag::trimRight:
+            (void) window::moveRightEdge(clip, beats);
+            break;
+        case Drag::loopRight:
+            if (!clip.looping && beats > clip.lengthBeats + 1.0e-6)
+                window::setLoop(clip, true, 0.0, clip.lengthBeats);
+            (void) window::moveRightEdge(clip, beats);
+            break;
+        case Drag::loopLength:
+            window::setLoop(clip, true, clip.loopStartBeats,
+                            std::clamp(beats, std::max(0.0, clip.loopStartBeats) + window::shortestNote, clip.lengthBeats));
+            break;
+        case Drag::slide:
+            (void) window::slideContent(clip, beats, beatSeconds);
+            break;
+        case Drag::stretchRight:
+            window::stretch(clip, beats);
+            break;
+        case Drag::stretchLeft: {
+            const auto end = clip.startBeats + clip.lengthBeats;
+            window::stretch(clip, clip.lengthBeats - beats);
+            clip.startBeats = std::max(0.0, end - clip.lengthBeats);
+            break;
+        }
+        default:
+            return;
+        }
+        (void) replaceMidiClip(lead.ref.track, std::move(clip));
     }
     studio_.markDirty();
 }
@@ -1577,6 +1754,10 @@ void ArrangementView::endDrag(const std::vector<LaneHit>&)
         (void) engine.endArrangementEditBatch();
         keepMidiClipsStep();
     }
+    // Ctrl and a click on one that was picked: one less.
+    if (drag_ == Drag::slide && dropOnRelease_.value_or(false) && !dragOrigins_.empty())
+        std::erase(state_.selectedClips, dragOrigins_.front().ref);
+    dropOnRelease_.reset();
     drag_ = Drag::none;
     dragOrigins_.clear();
     dragLaneTrack_.reset();
@@ -1594,6 +1775,9 @@ void ArrangementView::handleKeys()
         duplicateSelection();
     if (!io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false))
         splitSelectionAtPlayhead();
+    // (Ctrl+J is the bottom panel's.)
+    if (io.KeyCtrl && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_J, false))
+        consolidateSelection();
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_A, false))
         selectAll();
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_C, false))
@@ -1655,6 +1839,52 @@ void ArrangementView::colourSelection(const std::uint32_t colour)
     studio_.markDirty();
 }
 
+void ArrangementView::eachPicked(const std::function<AudioClip(const TrackRef&, AudioClip)>& audio,
+                                 const std::function<MidiClip(const TrackRef&, MidiClip)>& midi)
+{
+    auto& engine = studio_.engine();
+    if (state_.selectedClips.empty())
+        return;
+    if (const auto tracks = pickedMidiTracks(); !tracks.empty())
+        rememberMidiClips(tracks);
+    engine.beginArrangementEditBatch();
+    for (const auto& ref : state_.selectedClips)
+        if (!ref.track.midi) {
+            if (const auto* clip = findAudioClip(engine, ref.track.audioIndex, ref.clipId))
+                (void) engine.replaceAudioClip(ref.track.audioIndex, audio(ref.track, *clip));
+        } else if (const auto* clip = findMidiClip(engine, ref.track.midiId, ref.clipId)) {
+            (void) replaceMidiClip(ref.track, midi(ref.track, *clip));
+        }
+    (void) engine.endArrangementEditBatch();
+    keepMidiClipsStep();
+    studio_.markDirty();
+}
+
+window::Logarithmic ArrangementView::logarithmicLanes(const TrackRef& track) const
+{
+    return [this, track](const cydaw::base::Text& lane) { return studio_.parameterIsLogarithmic(track, lane); };
+}
+
+void ArrangementView::consolidateSelection()
+{
+    const auto beatSeconds = 60.0 / std::max(20.0, studio_.engine().tempo());
+    eachPicked([this](const TrackRef& track, AudioClip clip) { return window::consolidated(std::move(clip), logarithmicLanes(track)); },
+               [&](const TrackRef& track, MidiClip clip) { return window::consolidated(std::move(clip), beatSeconds, logarithmicLanes(track)); });
+}
+
+void ArrangementView::doubleSelection()
+{
+    const auto beatSeconds = 60.0 / std::max(20.0, studio_.engine().tempo());
+    auto refused = false;
+    eachPicked([&](const TrackRef& track, AudioClip clip) {
+                   refused = refused || !window::canHoldSounds(clip);
+                   return window::doubled(std::move(clip), logarithmicLanes(track));
+               },
+               [&](const TrackRef& track, MidiClip clip) { return window::doubled(std::move(clip), beatSeconds, logarithmicLanes(track)); });
+    if (refused)
+        report(ui::Ls("Ce clip a plusieurs prises : aplatissez-les pour le doubler", "This clip has several takes: flatten them to double it"), true);
+}
+
 void ArrangementView::deleteSelection()
 {
     if (state_.selectedClips.empty())
@@ -1668,7 +1898,7 @@ std::vector<std::uint64_t> ArrangementView::addMidiClips(const TrackRef& track, 
     auto clips = std::move(midiClipsOf({ track }).tracks.front().second);
     const auto before = clips.size();
     for (auto& clip : added)
-        clips.push_back(midi_clip_edits::copyOf(std::move(clip)));
+        clips.push_back(window::copyOf(std::move(clip)));
     std::vector<std::uint64_t> ids;
     if (!studio_.engine().setArrangementMidiClips(track.midiId, std::move(clips), &ids) || ids.size() < before)
         return {};
@@ -1769,10 +1999,15 @@ void ArrangementView::splitSelectionAt(const double seconds)
                 cut = true;
             }
         } else if (const auto* clip = findMidiClip(engine, ref.track.midiId, ref.clipId)) {
-            auto halves = midi_clip_edits::split(*clip, engine.beatAtTime(seconds) - clip->startBeats, seconds - engine.timeAtBeat(clip->startBeats));
-            if (!halves || !replaceMidiClip(ref.track, std::move(halves->first)))
+            // Each half keeps all the content, hidden behind its new edge.
+            const auto beat = engine.beatAtTime(seconds) - clip->startBeats;
+            const auto beatSeconds = 60.0 / std::max(20.0, engine.tempo());
+            if (beat < window::shortestMidi || clip->lengthBeats - beat < window::shortestMidi)
                 continue;
-            for (const auto id : addMidiClips(ref.track, { std::move(halves->second) }))
+            auto right = window::part(*clip, beat, clip->lengthBeats, beatSeconds);
+            if (!replaceMidiClip(ref.track, window::part(*clip, 0.0, beat, beatSeconds)))
+                continue;
+            for (const auto id : addMidiClips(ref.track, { std::move(right) }))
                 after.push_back({ ref.track, id });
             cut = true;
         }
@@ -1820,7 +2055,7 @@ bool ArrangementView::copySelection()
             const auto* clip = findMidiClip(engine, ref.track.midiId, ref.clipId);
             if (clip == nullptr || clip->launcherScene >= 0)
                 continue;
-            entry.midiClip = midi_clip_edits::copyOf(*clip);
+            entry.midiClip = window::copyOf(*clip);
             entry.offsetSeconds = engine.timeAtBeat(clip->startBeats);
             entry.offsetBeats = clip->startBeats;
         }
@@ -2000,18 +2235,27 @@ cydaw::base::Value ArrangementView::command(const cydaw::base::Value& request)
         deleteSelection();
     else if (action == "colour")
         colourSelection(theme::toArgb(theme::trackColour(static_cast<int>(request.getProperty("index", 0)))));
-    else if (action == "trim") {
-        // An edge of the clips picked put at a time, as its drag does.
+    else if (action == "consolidate")
+        consolidateSelection();
+    else if (action == "double")
+        doubleSelection();
+    else if (action == "trim" || action == "repeat" || action == "loop_end" || action == "slide" || action == "stretch") {
+        // A handle of the clips picked put at a time, as its drag does.
         if (!at || state_.selectedClips.empty())
-            return cydaw::base::Text("trim: clips and at (seconds)");
-        const auto left = request.getProperty("edge", "left").toString() == "left";
+            return action + ": clips and at (seconds)";
+        const auto left = request.getProperty("edge", action == "trim" ? "left" : "right").toString() == "left";
+        const auto handle = action == "trim"       ? (left ? Drag::trimLeft : Drag::trimRight)
+                            : action == "stretch"  ? (left ? Drag::stretchLeft : Drag::stretchRight)
+                            : action == "repeat"   ? Drag::loopRight
+                            : action == "loop_end" ? Drag::loopLength
+                                                   : Drag::slide;
         const auto refs = state_.selectedClips;
         for (const auto& ref : refs) {
             state_.selectedClips = { ref };
-            beginDrag(left ? Drag::trimLeft : Drag::trimRight, {});
+            beginDrag(handle, ref);
             if (drag_ == Drag::none)
                 continue;
-            applyTrim(*at);
+            applyHandle(*at);
             endDrag({});
         }
         state_.selectedClips = refs;
@@ -2029,12 +2273,19 @@ cydaw::base::Value ArrangementView::command(const cydaw::base::Value& request)
             if (const auto* clip = findAudioClip(engine, ref.track.audioIndex, ref.clipId)) {
                 entry->setProperty("start", clip->startSeconds);
                 entry->setProperty("duration", clip->durationSeconds);
+                entry->setProperty("looping", clip->looping);
+                entry->setProperty("loopStart", clip->loopStartSeconds);
+                entry->setProperty("loopEnd", clip->loopEndSeconds);
+                entry->setProperty("events", static_cast<int>(clip->events.size()));
                 entry->setProperty("colour", static_cast<std::int64_t>(clip->colour));
             }
         } else if (const auto* clip = findMidiClip(engine, ref.track.midiId, ref.clipId)) {
             entry->setProperty("start", engine.timeAtBeat(clip->startBeats));
             entry->setProperty("duration", engine.timeAtBeat(clip->startBeats + clip->lengthBeats) - engine.timeAtBeat(clip->startBeats));
             entry->setProperty("notes", static_cast<int>(clip->notes.size()));
+            entry->setProperty("looping", clip->looping);
+            entry->setProperty("loopStartBeats", clip->loopStartBeats);
+            entry->setProperty("loopEndBeats", clip->loopEndBeats > clip->loopStartBeats ? clip->loopEndBeats : clip->lengthBeats);
             entry->setProperty("colour", static_cast<std::int64_t>(clip->colour));
         }
         selected.add(cydaw::base::Value(entry));
@@ -2349,6 +2600,11 @@ void ArrangementView::clipContextMenu()
             duplicateSelection();
         if (ImGui::MenuItem(L("Scinder à la tête de lecture", "Split at the playhead"), "S"))
             splitSelectionAtPlayhead();
+        if (ImGui::MenuItem(L("Doubler le contenu", "Double the content")))
+            doubleSelection();
+        if (ImGui::MenuItem(L("Consolider", "Consolidate"), ui::L("Ctrl+Maj+J", "Ctrl+Shift+J")))
+            consolidateSelection();
+        ImGui::SetItemTooltip("%s", L("Écrire les répétitions et retirer ce que les bords cachent", "Write the repeats out and drop what the edges hide"));
         if (ImGui::BeginMenu(L("Couleur", "Colour"))) {
             for (auto index = 0; index < 12; ++index) {
                 ImGui::PushID(index);
@@ -2424,9 +2680,10 @@ ArrangementView::LaneScale ArrangementView::laneScale(const TrackRef& track, cyd
             for (const auto& parameter : node.parameters)
                 if (parameter.binding == lane) {
                     scale.volume = false;
-                    scale.parameter = { parameter.binding, parameter.label, parameter.unit, parameter.minimum,
+                    const auto label = studio_.externalSynths().label(track, parameter.binding, parameter.label);
+                    scale.parameter = { parameter.binding, label, parameter.unit, parameter.minimum,
                                         parameter.maximum, parameter.value, parameter.defaultValue };
-                    scale.label = node.title + cydaw::base::Text::fromUTF8(" \xc2\xb7 ") + parameter.label;
+                    scale.label = node.title + cydaw::base::Text::fromUTF8(" \xc2\xb7 ") + label;
                     return scale;
                 }
     lane.clear();
@@ -2720,7 +2977,7 @@ void ArrangementView::keepMidiClipsStep()
     const auto changed = !std::equal(before->tracks.begin(), before->tracks.end(), now.tracks.begin(), now.tracks.end(),
                                      [](const auto& a, const auto& b) {
                                          return std::equal(a.second.begin(), a.second.end(), b.second.begin(), b.second.end(),
-                                                           midi_clip_edits::same);
+                                                           window::same);
                                      });
     if (!changed)
         return;
@@ -2852,6 +3109,12 @@ void ArrangementView::laneChooserMenu()
         return;
     }
     auto nodes = slot->graph().editorNodes();
+    // A hardware synth's knobs by their own names, those that stand for
+    // nothing left out.
+    auto& hardware = studio_.externalSynths();
+    hardware.nameKnobs(track, nodes);
+    for (auto& node : nodes)
+        std::erase_if(node.parameters, [&](const auto& parameter) { return hardware.unused(track, parameter.binding); });
     std::erase_if(nodes, [](const auto& node) { return node.boundary || node.parameters.empty(); });
     std::stable_sort(nodes.begin(), nodes.end(), [](const auto& a, const auto& b) {
         if (std::abs(a.position.x - b.position.x) > 0.02f)

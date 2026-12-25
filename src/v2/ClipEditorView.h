@@ -1,6 +1,7 @@
 #include <cydaw/base/Text.h>
 #pragma once
 
+#include "ClipLanes.h"
 #include "Studio.h"
 #include "UiState.h"
 
@@ -69,6 +70,8 @@ private:
         double loopEnd {};
         bool looping {};
     };
+    // (In the arrangement a clip plays from its left edge to its right one,
+    // its loop anywhere in its content.)
     [[nodiscard]] static ClipBounds clipBounds(const MidiClip& clip);
     [[nodiscard]] ClipBounds shownBounds(const MidiClip& clip) const;
     void drawClipBar(const TrackRef& track, const MidiClip& clip, ImVec2 min, ImVec2 max);
@@ -109,6 +112,16 @@ private:
     [[nodiscard]] float noteToY(int note) const;
     [[nodiscard]] int yToNote(float y) const;
     [[nodiscard]] double snapBeat(double beat) const;
+    // The start of the grid's step a beat is in.
+    [[nodiscard]] double gridStart(double beat) const;
+    // The bars' lines and the grid's, behind the notes and the lanes.
+    void drawBeats(ImDrawList* list, ImVec2 min, ImVec2 max) const;
+    // Where the grid counts from: a launcher clip's start; in the
+    // arrangement, the song's bar the clip starts in.
+    [[nodiscard]] double gridOrigin(const MidiClip& clip) const;
+    [[nodiscard]] MidiClipLanes::Timeline laneTimeline(const TrackRef& track, const MidiClip& clip) const;
+    // Where the clip plays now, in its content.
+    [[nodiscard]] std::optional<double> playingBeat(const TrackRef& track, const MidiClip& clip) const;
 
     Studio& studio_;
     UiState& state_;
@@ -125,6 +138,11 @@ private:
     double scrollBeats_ {};
     float scrollY_ { -1.0f };
     double gridBeats_ { 0.25 };
+    double gridOrigin_ {};
+    // The clip's automation, under its notes.
+    MidiClipLanes lanes_;
+    // The length being dragged in the toolbar: one step of the history.
+    bool lengthDrag_ {};
     double lastLength_ { 0.25 };
     float defaultVelocity_ { 0.8f };
     ImVec2 gridMin_ {};

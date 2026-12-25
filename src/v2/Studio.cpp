@@ -13,6 +13,7 @@
 #include <cydaw/base/File.h>
 #include <cydaw/integration/CyAudioCoreAudioFormats.h>
 #include "Studio.h"
+#include "ClipWindow.h"
 #include "OfflineRender.h"
 #include <cydaw/base/DispatchPause.h>
 
@@ -22,6 +23,7 @@
 #include "DeviceOps.h"
 #include "GraphPolySynthRenderer.h"
 #include "DeviceTransfer.h"
+#include "ExternalSynths.h"
 #include "GraphPresetFile.h"
 
 #include "Locations.h"
@@ -49,6 +51,7 @@
 #include <thread>
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <set>
 #include <unordered_set>
@@ -169,6 +172,7 @@ struct Studio::RenderWorker {
 
 Studio::Studio(const bool auxiliary) : auxiliary_(auxiliary)
 {
+    externalSynths_ = std::make_unique<ExternalSynths>(*this);
     // The same settings file as CyDAW 1, so the audio device carries over.
     cydaw::base::PropertiesFile::Options options;
     options.applicationName = "CyDAW";
@@ -1028,6 +1032,8 @@ base::Result Studio::renderArrangement(const std::shared_ptr<app::ArrangementRen
 {
     using Result = cydaw::base::Result;
     using State = app::ArrangementRender::State;
+    // (A function just changed is the same in all its uses.)
+    settleEdits();
     if (renderWorker_) {
         const auto state = renderWorker_->job->state.load();
         if (state == State::completed || state == State::failed || state == State::cancelled)
@@ -1037,6 +1043,10 @@ base::Result Studio::renderArrangement(const std::shared_ptr<app::ArrangementRen
         return Result::fail(ui::Ls("Un enregistrement ou un rendu est en cours", "Recording or rendering is in progress"));
     if (job->ranges.empty() || job->ranges.size() > 64 || job->destination == base::File {})
         return Result::fail(ui::Ls("Sélectionnez une plage à rendre", "Select a range to render"));
+    // (An excerpt of a finished master plays nothing again.)
+    if (job->sourceJobId.isEmpty())
+        if (const auto refused = externalSynths_->refusal(onlyTrack); refused.isNotEmpty())
+            return Result::fail(refused);
     // A render is the whole sound, whatever card is listened to.
     stopListening();
     if (!job->stems)
@@ -1619,6 +1629,7 @@ cydaw::base::Result Studio::publishGraph(const TrackRef& track, const bool struc
         result = engine_.updateMidiTrackEffectParameters(track.midiId, chain);
         if (result.failed())
             result = engine_.setMidiTrackEffectGraph(track.midiId, chain);
+        externalSynths_->follow(track);
         if (compiled.failed())
             result = compiled;
     }
@@ -1938,10 +1949,14 @@ cydaw::base::Result Studio::insertDevice(const TrackRef& track, const cydaw::bas
         if (module != catalogue.end())
             device = module;
     }
+    if (key == engine::external_synth::typeKey)
+        return externalSynths_->insert(track);
     if (!track.midi && device->soundSource)
         return cydaw::base::Result::fail("\"" + device->name + "\" is an instrument");
-    // A whole chain of effects takes every card's place: the track's preset
-    // does that, never an added device.
+    // A whole chain of effects: after what the track has, as one card. (Its
+    // preset button is what puts one in place of the others.)
+    if (device->kind == "preset" && !device->soundSource && device->input == "audio")
+        return addFactoryChain(track, key);
     if (device->kind == "preset" && !device->soundSource)
         return cydaw::base::Result::fail("\"" + device->name + "\" "
                                   + ui::Ls("est une chaîne entière : le bouton Preset de piste (au-dessus des entrées de la piste, "
@@ -3174,7 +3189,7 @@ using LanePoint = app::AudioTrackController::AutomationPoint;
 
 // Where a lane stands at a time: its first value before it, its last after
 // it (none: `fallback`).
-float laneValueAt(const std::vector<LanePoint>& points, const double time, const float fallback)
+float laneValueAt(const std::vector<LanePoint>& points, const double time, const float fallback, const bool logarithmic = false)
 {
     if (points.empty())
         return fallback;
@@ -3183,18 +3198,47 @@ float laneValueAt(const std::vector<LanePoint>& points, const double time, const
         [](const LanePoint& point) {
             return engine::CurveKnot { point.timeSeconds, point.valueDb, static_cast<int>(point.curve), point.curveAmount, point.handles };
         },
-        time));
+        time, logarithmic));
 }
 
 struct ClipSpan {
     double start {};
     double end {};
-    const std::vector<LanePoint>* points {};
+    std::vector<LanePoint> points;
+};
+
+// What a signature is made of: any change of a value changes it.
+struct Signature {
+    std::uint64_t value { 1469598103934665603ull };
+    void add(const double number) noexcept
+    {
+        value = (value ^ std::bit_cast<std::uint64_t>(number)) * 1099511628211ull;
+        value ^= value >> 29;
+    }
+    void add(const std::vector<LanePoint>& points) noexcept
+    {
+        add(static_cast<double>(points.size()));
+        for (const auto& point : points) {
+            add(point.timeSeconds);
+            add(point.valueDb);
+            add(static_cast<double>(static_cast<int>(point.curve)) * 8.0 + point.curveAmount);
+            add(static_cast<double>(point.handles.inTime) + point.handles.outTime * 3.0);
+            add(static_cast<double>(point.handles.inValue) + point.handles.outValue * 3.0);
+        }
+    }
+    void add(const std::map<cydaw::base::Text, std::vector<LanePoint>>& lanes) noexcept
+    {
+        for (const auto& [name, points] : lanes) {
+            add(static_cast<double>(name.hashCode()));
+            add(points);
+        }
+    }
 };
 
 // A track's lane with its arrangement clips' lanes laid over their spans:
 // the clip's points (from its start) inside, the track's own outside.
-std::vector<LanePoint> mergedLane(const std::vector<LanePoint>& own, const float fallback, const std::vector<ClipSpan>& spans)
+std::vector<LanePoint> mergedLane(const std::vector<LanePoint>& own, const float fallback, const std::vector<ClipSpan>& spans,
+                                  const bool logarithmic = false)
 {
     constexpr auto edge = 0.0005;
     std::vector<LanePoint> out;
@@ -3204,16 +3248,16 @@ std::vector<LanePoint> mergedLane(const std::vector<LanePoint>& own, const float
             }))
             out.push_back(point);
     for (const auto& span : spans) {
-        const auto before = laneValueAt(own, span.start, fallback);
-        const auto after = laneValueAt(own, span.end, fallback);
+        const auto before = laneValueAt(own, span.start, fallback, logarithmic);
+        const auto after = laneValueAt(own, span.end, fallback, logarithmic);
         out.push_back({ 0, span.start - edge, before });
-        out.push_back({ 0, span.start, laneValueAt(*span.points, 0.0, before) });
-        for (const auto& point : *span.points) {
+        out.push_back({ 0, span.start, laneValueAt(span.points, 0.0, before, logarithmic) });
+        for (const auto& point : span.points) {
             const auto time = span.start + point.timeSeconds;
             if (time > span.start && time < span.end)
                 out.push_back({ 0, time, point.valueDb, point.curve, point.curveAmount, point.handles });
         }
-        out.push_back({ 0, span.end, laneValueAt(*span.points, span.end - span.start, before) });
+        out.push_back({ 0, span.end, laneValueAt(span.points, span.end - span.start, before, logarithmic) });
         out.push_back({ 0, span.end + edge, after });
     }
     std::stable_sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.timeSeconds < b.timeSeconds; });
@@ -3230,33 +3274,78 @@ void Studio::followClipLanes()
     if (opening_ != nullptr)
         return;
     // A launcher clip with lanes started or stopped, an arrangement clip
-    // with lanes moved: the track's automation published anew.
-    const auto hasLanes = [this](const std::size_t index, const int scene) {
-        if (scene < 0)
-            return false;
-        const auto clip = engine_.launcherClip(index, scene);
-        return clip && !clip->lanes.empty();
+    // with lanes moved, its curves changed (by an undo too), the tempo under
+    // it: the track's automation published anew.
+    const auto follow = [this](const TrackRef& track, ClipLanesSeen& seen, const Signature& signature) {
+        if (std::exchange(seen.signature, signature.value) != signature.value)
+            publishParameterAutomation(track);
     };
     for (std::size_t index = 0; index < audioTracks_.size() && index < engine_.trackCount(); ++index) {
-        auto& state = audioTracks_[index];
-        const auto scene = engine_.activeLauncherScene(index);
-        auto signature = 0.0;
+        Signature signature;
+        auto volume = false;
+        if (const auto scene = engine_.activeLauncherScene(index); scene >= 0)
+            if (const auto clip = engine_.launcherClip(index, scene); clip && !clip->lanes.empty()) {
+                signature.add(static_cast<double>(scene) + 1.0);
+                signature.add(clip->lanes);
+            }
         if (const auto* clips = engine_.audioClipsView(index))
             for (const auto& clip : *clips)
-                if (!clip.lanes.empty())
-                    signature += clip.startSeconds * 3.1 + clip.durationSeconds * 7.7 + static_cast<double>(clip.lanes.size()) + 1.0;
-        const auto moved = std::abs(signature - state.clipLaneSignature) > 1.0e-9;
-        if (scene == state.clipLaneScene && !moved)
-            continue;
-        const auto before = state.clipLaneScene;
-        state.clipLaneScene = scene;
-        state.clipLaneSignature = signature;
-        if (moved || hasLanes(index, scene) || hasLanes(index, before)) {
-            TrackRef track;
-            track.audioIndex = index;
-            publishParameterAutomation(track);
-        }
+                if (!clip.lanes.empty()) {
+                    signature.add(clip.startSeconds);
+                    signature.add(clip.durationSeconds);
+                    signature.add(clip.looping ? clip.loopStartSeconds : -1.0e6);
+                    signature.add(clip.looping ? clip.loopEndSeconds : -1.0e6);
+                    signature.add(clip.lanes);
+                    volume = volume || clip.lanes.contains(clipVolumeLane);
+                }
+        if (volume)
+            signature.add(engine_.automationPoints(index));
+        TrackRef track;
+        track.audioIndex = index;
+        follow(track, audioTracks_[index].clipLanes, signature);
     }
+    for (auto& [id, state] : midiTracks_) {
+        const auto* clips = engine_.midiClipsView(id);
+        if (clips == nullptr)
+            continue;
+        Signature signature;
+        auto volume = false;
+        const auto played = engine_.playedMidiClip(id);
+        for (const auto& clip : *clips) {
+            if (clip.lanes.empty())
+                continue;
+            if (played && played->clipId == clip.id) {
+                signature.add(static_cast<double>(clip.id));
+                signature.add(played->bpm);
+                signature.add(clip.lanes);
+            }
+            if (clip.launcherScene >= 0)
+                continue;
+            signature.add(engine_.timeAtBeat(clip.startBeats));
+            signature.add(engine_.timeAtBeat(clip.startBeats + clip.lengthBeats));
+            signature.add(clip.lengthBeats);
+            signature.add(clip.looping ? clip.loopStartBeats : -1.0e6);
+            signature.add(clip.looping ? clip.loopEndBeats : -1.0e6);
+            signature.add(clip.lanes);
+            volume = volume || clip.lanes.contains(clipVolumeLane);
+        }
+        if (volume)
+            signature.add(engine_.midiAutomationPoints(id));
+        TrackRef track;
+        track.midi = true;
+        track.midiId = id;
+        follow(track, state.clipLanes, signature);
+    }
+}
+
+float Studio::panOf(const TrackRef& track) const
+{
+    if (!track.midi)
+        return engine_.trackInfo(track.audioIndex).pan;
+    for (const auto& summary : engine_.midiTrackSummaries())
+        if (summary.id == track.midiId)
+            return summary.pan;
+    return 0.0f;
 }
 
 std::vector<Studio::MasterLaneChoice> Studio::clipLaneChoices(const TrackRef& track) const
@@ -3265,15 +3354,18 @@ std::vector<Studio::MasterLaneChoice> Studio::clipLaneChoices(const TrackRef& tr
     if (!isValid(track) || track.master)
         return choices;
     choices.push_back({ clipVolumeLane, ui::Ls("Volume", "Volume"), "dB", -60.0, 12.0, 0.0 });
-    if (!track.midi)
-        choices.push_back({ clipPanLane, ui::Ls("Panoramique", "Pan"), "", -1.0, 1.0, engine_.trackInfo(track.audioIndex).pan });
+    choices.push_back({ clipPanLane, ui::Ls("Panoramique", "Pan"), "", -1.0, 1.0, panOf(track) });
     if (const auto* slot = graphFor(track))
         for (const auto& node : slot->graph().editorNodes()) {
             if (node.boundary)
                 continue;
             for (const auto& parameter : node.parameters)
-                if (canAutomate(track, parameter.binding) && !parameter.binding.startsWith("plugin:"))
-                    choices.push_back({ parameter.binding, node.title + cydaw::base::Text::fromUTF8(" \xc2\xb7 ") + parameter.label, parameter.unit,
+                if (canAutomate(track, parameter.binding) && !parameter.binding.startsWith("plugin:")
+                    && !externalSynths_->unused(track, parameter.binding))
+                    choices.push_back({ parameter.binding,
+                                        node.title + cydaw::base::Text::fromUTF8(" \xc2\xb7 ")
+                                            + externalSynths_->label(track, parameter.binding, parameter.label),
+                                        parameter.unit,
                                         parameter.minimum, parameter.maximum, parameter.value, logarithmicParameter(track, parameter.binding) });
         }
     return choices;
@@ -3292,11 +3384,9 @@ void Studio::publishParameterAutomation(const TrackRef& track)
     // track's clock is then that clip's own time) in place of its own; else
     // its arrangement clips', laid over their spans.
     auto lanes = *stored;
-    if (!track.midi && !track.master) {
+    if (!track.master) {
         std::optional<std::vector<LanePoint>> volume;
         std::vector<LanePoint> pan;
-        const auto scene = engine_.activeLauncherScene(track.audioIndex);
-        const auto playing = scene >= 0 ? engine_.launcherClip(track.audioIndex, scene) : std::nullopt;
         const auto knob = [&](const cydaw::base::Text& binding) {
             if (slot != nullptr)
                 for (const auto& parameter : slot->graph().editorGraphParameters())
@@ -3304,33 +3394,80 @@ void Studio::publishParameterAutomation(const TrackRef& track)
                         return static_cast<float>(parameter.value);
             return 0.0f;
         };
-        if (playing && !playing->lanes.empty()) {
-            for (const auto& [name, points] : playing->lanes) {
-                if (name == clipVolumeLane)
-                    volume = points;
-                else if (name == clipPanLane)
-                    pan = points;
-                else
-                    lanes.lanes[name] = points;
+        // What plays in the arrangement's place, its times in seconds.
+        std::map<cydaw::base::Text, std::vector<LanePoint>> playing;
+        std::map<cydaw::base::Text, std::vector<ClipSpan>> byLane;
+        if (track.midi) {
+            const auto played = engine_.playedMidiClip(track.midiId);
+            if (const auto* clips = engine_.midiClipsView(track.midiId))
+                for (const auto& clip : *clips) {
+                    if (played && played->clipId == clip.id)
+                        for (const auto& [name, points] : clip.lanes)
+                            playing[name] = app::AudioTrackController::inSeconds(points, 60.0 / std::max(20.0, played->bpm));
+                    if (clip.launcherScene >= 0)
+                        continue;
+                    const auto start = engine_.timeAtBeat(clip.startBeats);
+                    const auto end = engine_.timeAtBeat(clip.startBeats + clip.lengthBeats);
+                    for (const auto& [name, points] : clip.lanes) {
+                        if (points.empty())
+                            continue;
+                        auto heard = app::clip_window::pointsHeard(points, clip.loop(), logarithmicParameter(track, name));
+                        for (auto& point : heard) {
+                            const auto beat = clip.startBeats + point.timeSeconds;
+                            const auto time = engine_.timeAtBeat(beat);
+                            const auto beatSeconds = engine_.timeAtBeat(beat + 1.0) - time;
+                            point.timeSeconds = time - start;
+                            point.handles.inTime = static_cast<float>(point.handles.inTime * beatSeconds);
+                            point.handles.outTime = static_cast<float>(point.handles.outTime * beatSeconds);
+                        }
+                        byLane[name].push_back({ start, end, std::move(heard) });
+                    }
+                }
+        } else {
+            const auto scene = engine_.activeLauncherScene(track.audioIndex);
+            if (auto clip = scene >= 0 ? engine_.launcherClip(track.audioIndex, scene) : std::nullopt)
+                playing = std::move(clip->lanes);
+            if (const auto* clips = engine_.audioClipsView(track.audioIndex))
+                for (const auto& clip : *clips)
+                    for (const auto& [name, points] : clip.lanes)
+                        if (!points.empty())
+                            byLane[name].push_back({ clip.startSeconds, clip.startSeconds + clip.durationSeconds,
+                                                     app::clip_window::pointsHeard(points, app::clip_window::loopOf(clip),
+                                                                                   logarithmicParameter(track, name)) });
+        }
+        // (A MIDI clip played there has its volume lane with it: the engine's.
+        // The arrangement's is then only what comes back after it.)
+        const auto volumeOf = [&] {
+            const auto spans = byLane.find(clipVolumeLane);
+            if (spans != byLane.end())
+                volume = mergedLane(track.midi ? engine_.midiAutomationPoints(track.midiId) : engine_.automationPoints(track.audioIndex), 0.0f,
+                                    spans->second);
+        };
+        if (track.midi || playing.empty())
+            volumeOf();
+        if (!playing.empty()) {
+            for (auto& [name, points] : playing) {
+                if (name == clipVolumeLane) {
+                    if (!track.midi)
+                        volume = std::move(points);
+                } else if (name == clipPanLane) {
+                    pan = std::move(points);
+                } else {
+                    lanes.lanes[name] = std::move(points);
+                }
             }
-        } else if (const auto* clips = engine_.audioClipsView(track.audioIndex)) {
-            std::map<cydaw::base::Text, std::vector<ClipSpan>> byLane;
-            for (const auto& clip : *clips)
-                for (const auto& [name, points] : clip.lanes)
-                    if (!points.empty())
-                        byLane[name].push_back({ clip.startSeconds, clip.startSeconds + clip.durationSeconds, &points });
+        } else {
             for (const auto& [name, spans] : byLane) {
-                if (name == clipVolumeLane)
-                    volume = mergedLane(engine_.automationPoints(track.audioIndex), 0.0f, spans);
-                else if (name == clipPanLane)
-                    pan = mergedLane({}, engine_.trackInfo(track.audioIndex).pan, spans);
-                else
-                    lanes.lanes[name] = mergedLane(lanes.lanes[name], knob(name), spans);
+                if (name == clipPanLane)
+                    pan = mergedLane({}, panOf(track), spans);
+                else if (name != clipVolumeLane)
+                    lanes.lanes[name] = mergedLane(lanes.lanes[name], knob(name), spans, logarithmicParameter(track, name));
             }
         }
-        engine_.setTrackClipAutomation(track.audioIndex, std::move(volume), std::move(pan));
-        if (track.audioIndex < audioTracks_.size())
-            audioTracks_[track.audioIndex].clipLaneScene = scene;
+        if (track.midi)
+            engine_.setMidiTrackClipAutomation(track.midiId, std::move(volume), std::move(pan));
+        else
+            engine_.setTrackClipAutomation(track.audioIndex, std::move(volume), std::move(pan));
     }
     for (const auto& [binding, points] : lanes.lanes) {
         if (points.empty())
@@ -3816,6 +3953,7 @@ cydaw::base::Result Studio::openWorkshopFromTrack(const TrackRef& track, const s
         return cydaw::base::Result::fail(ui::Ls("Le graphe du périphérique n'a pas pu être ouvert", "The device's graph could not be opened"));
     opened.instrument = module->role == cydaw::graph::GraphRole::instrument;
     opened.moduleKey = key;
+    opened.moduleNode = nodeId;
     opened.own = makeWorkshopSlot();
     opened.own->restore(state);
     if (opened.own->graph().editorGraphName().trim().isEmpty())
@@ -3863,6 +4001,7 @@ cydaw::base::Result Studio::linkWorkshop(const TrackRef& track)
     graph_layout::arrange(graph);
     workshop_->track = track;
     workshop_->moduleKey = module->key;
+    workshop_->moduleNode = card;
     dirty_ = true;
     return publishGraph(track, true);
 }
@@ -4000,7 +4139,7 @@ cydaw::base::Result Studio::enterWorkshopDevice(const std::uint64_t nodeId)
         nestedChanged(*owner, level, changed, structural);
     });
     slot->restore(state);
-    workshop_->nested.push_back({ key, std::move(slot) });
+    workshop_->nested.push_back({ key, std::move(slot), nodeId });
     return cydaw::base::Result::ok();
 }
 
@@ -5289,6 +5428,10 @@ cydaw::base::Value Studio::devicePresetState(const TrackRef& track, const std::u
     auto* object = state.getDynamicObject();
     if (object == nullptr)
         return state;
+    // An external synth: which one, its program.
+    if (nodeId != 0 && nodeId == externalSynths_->card(track))
+        if (const auto synth = externalSynths_->presetState(track); synth.isObject())
+            object->setProperty("externalSynth", synth);
     // A container: all it holds (its branches' cards, their modulators).
     if (slot->graph().editorIsContainer(nodeId))
         if (const auto whole = slot->graph().editorContainerState(nodeId); whole.isObject())
@@ -5324,7 +5467,13 @@ bool Studio::applyDevicePreset(const TrackRef& track, const std::uint64_t nodeId
     const auto kit = [this, &track, nodeId](const int number, cydaw::base::Text& problem) {
         return setBatterieKit(track, nodeId, number, problem);
     };
-    if (!device_ops::applyPreset(slot->graph(), nodeId, state, error, kit))
+    const auto hardware = nodeId != 0 && nodeId == externalSynths_->card(track);
+    if (hardware)
+        externalSynths_->applyPreset(track, state.getProperty("externalSynth", {}));
+    const auto applied = device_ops::applyPreset(slot->graph(), nodeId, state, error, kit);
+    if (hardware)
+        externalSynths_->settle(track);
+    if (!applied)
         return false;
     dirty_ = true;
     // An instrument container's pads or layers.
@@ -6312,8 +6461,14 @@ cydaw::base::Result Studio::insertLibraryDevice(const TrackRef& track, const cyd
     if (workshop_ && workshop_->track && *workshop_->track == track && workshop_->own == nullptr && instrument)
         unlinkWorkshop();
     if (instrument) {
-        // An instrument is the track's whole graph, as a factory instrument is.
-        slot->restore(withLibrary(root->getProperty("graph"), factoryMidiGraph_));
+        // In place of the one the track plays; its MIDI cards and its effects
+        // stay round it.
+        const auto before = slot->graph().serialise();
+        const auto state = withLibrary(root->getProperty("graph"), factoryMidiGraph_);
+        if (!instrument_swap::replaceWhole(slot->graph(), [&] { slot->restore(state); }, [&] { slot->restore(before); }))
+            return cydaw::base::Result::fail(ui::Ls("L'instrument n'a pas pu prendre place devant les effets de la piste",
+                                                    "The instrument could not take its place before the track's effects"));
+        graph_layout::arrange(slot->graph());
         dirty_ = true;
         return publishGraph(track, true);
     }
@@ -7243,6 +7398,7 @@ Studio::ProjectOpening Studio::projectOpening() const
 
 cydaw::base::Result Studio::saveProject(const cydaw::base::File& file)
 {
+    settleEdits();
     // A take being recorded goes on: the notes played so far are saved, and
     // the session is still to be saved once it ends.
     const auto recording = isRecording();
@@ -7671,6 +7827,7 @@ void Studio::watchSoundCard()
 void Studio::tick()
 {
     GraphSlot::processPending();
+    externalSynths_->tick();
     // The graph listened to went with its track or its device.
     if (listening_.slot != nullptr && listening_.slot != workshopRoot() && !trackOf(*listening_.slot))
         listening_ = {};

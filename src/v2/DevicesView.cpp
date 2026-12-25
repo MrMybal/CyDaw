@@ -15,6 +15,8 @@
 #include "SynthView.h"
 #include "BatterieView.h"
 #include "RackView.h"
+#include "ExternalSynthView.h"
+#include "ExternalSynths.h"
 #include "DeviceEditorView.h"
 #include "ModulatorsView.h"
 #include "PluginWindows.h"
@@ -245,6 +247,10 @@ void DevicesView::draw()
 
     // The cards in signal order: left to right as the graph lays them out.
     auto nodes = graph.editorNodes();
+    studio_.externalSynths().nameKnobs(track, nodes);
+    // A hardware synth plays in the instrument's place, which waits unseen
+    // (the card switched off, it is back).
+    const auto hardware = studio_.externalSynths().plays(track);
     std::vector<const app::GraphDocument::EditorNode*> chain;
     // Prisme plays the whole voice: the voice section's other cards (the
     // allocator, the envelope, the gain, the voice filter) do nothing it does
@@ -264,7 +270,7 @@ void DevicesView::draw()
     const auto voice = track.midi ? graph.editorVoiceNodes() : std::set<std::uint64_t>();
     for (const auto& node : nodes)
         if (!node.boundary && !(prismVoice && !wholeVoiceType(node.typeKey) && voice.contains(node.id))
-            && !(externalInstrument && voice.contains(node.id))
+            && !((externalInstrument || hardware) && voice.contains(node.id))
             && !modulators_->owned(node.id) && !inside.contains(node.id))
             chain.push_back(&node);
     std::stable_sort(chain.begin(), chain.end(), [](const auto* a, const auto* b) {
@@ -745,6 +751,7 @@ void DevicesView::drawCard(Strip& strip, const app::GraphDocument::EditorNode& c
     const auto synthCard = synth_ != nullptr && SynthView::handles(node->typeKey);
     const auto batterieCard = batterie_ != nullptr && BatterieView::handles(node->typeKey);
     const auto rackCard = rack_ != nullptr && RackView::handles(node->typeKey);
+    const auto hardwareCard = externalSynth_ != nullptr && ExternalSynthView::handles(node->typeKey);
     // A device made in the workshop with an interface of its own shows
     // that interface, played, as its plugin window does (scaled to the
     // card's height), instead of a row of knobs.
@@ -768,7 +775,7 @@ void DevicesView::drawCard(Strip& strip, const app::GraphDocument::EditorNode& c
     const auto missingPlugin = node->typeKey == "missing-plugin" || node->typeKey == "missing-instrument";
     // A container draws its own panel: its branches, its mix.
     const auto containerCard = graph.editorIsContainer(node->id);
-    if (prismCard || kickCard || synthCard || batterieCard || rackCard || designed || missingPlugin || containerCard) {
+    if (prismCard || kickCard || synthCard || batterieCard || rackCard || hardwareCard || designed || missingPlugin || containerCard) {
         surface.knobs.clear();
         surface.panes.clear();
     }
@@ -872,6 +879,8 @@ void DevicesView::drawCard(Strip& strip, const app::GraphDocument::EditorNode& c
         panesWidth += BatterieView::paneWidth() + dp(6.0f);
     if (rackCard)
         panesWidth += RackView::paneWidth() + dp(6.0f);
+    if (hardwareCard)
+        panesWidth += ExternalSynthView::paneWidth() + dp(6.0f);
     const auto designedWidth = designed ? std::clamp(
                                               (bodyHeight - dp(4.0f))
                                                   * static_cast<float>(designed->windowWidth != 0 ? designed->windowWidth : 720)
@@ -980,7 +989,9 @@ void DevicesView::drawCard(Strip& strip, const app::GraphDocument::EditorNode& c
         // On (lit) or switched off: what reaches it goes through, an
         // instrument falls silent; it keeps its settings.
         if (ui::iconButton(icon::power,
-                           node->bypassed ? L("Éteint : le son passe sans lui. Cliquez pour le rallumer.",
+                           hardwareCard   ? L("Allumé, le synthé matériel joue ; éteint, l'instrument de la piste revient jouer à sa place.",
+                                              "On, the hardware synth plays; off, the track's own instrument comes back and plays in its place.")
+                           : node->bypassed ? L("Éteint : le son passe sans lui. Cliquez pour le rallumer.",
                                               "Off: the sound goes past it. Click to switch it back on.")
                                           : L("Allumé. Cliquez pour l'éteindre (bypass) : le son passe sans lui.",
                                               "On. Click to switch it off (bypass): the sound goes past it."),
@@ -1150,7 +1161,7 @@ void DevicesView::drawCard(Strip& strip, const app::GraphDocument::EditorNode& c
             list->AddRectFilled(ImVec2(origin.x, origin.y + dp(24.0f)), ImVec2(origin.x + width * t, origin.y + dp(26.0f)),
                                 p.modulation);
         }
-        if (count == 0 && surface.panes.empty() && !prismCard && !kickCard && !synthCard && !batterieCard && !samplerCard
+        if (count == 0 && surface.panes.empty() && !prismCard && !kickCard && !synthCard && !batterieCard && !samplerCard && !hardwareCard
             && !modelCard && !designed) {
             ImGui::SetCursorScreenPos(ImVec2(origin.x + dp(8.0f), origin.y + dp(36.0f)));
             ImGui::TextDisabled("%s", node->category.isNotEmpty() ? node->category.toRawUTF8() : "");
@@ -1254,6 +1265,10 @@ void DevicesView::drawCard(Strip& strip, const app::GraphDocument::EditorNode& c
         if (rackCard) {
             rack_->drawPane(track, ImVec2(x, origin.y + bodyTop), ImVec2(RackView::paneWidth(), bodyHeight), colour);
             x += RackView::paneWidth() + dp(6.0f);
+        }
+        if (hardwareCard) {
+            externalSynth_->drawPane(track, *node, ImVec2(x, origin.y + bodyTop), ImVec2(ExternalSynthView::paneWidth(), bodyHeight), colour);
+            x += ExternalSynthView::paneWidth() + dp(6.0f);
         }
         if (designed) {
             ImGui::SetCursorScreenPos(ImVec2(x, origin.y + bodyTop));

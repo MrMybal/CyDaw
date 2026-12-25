@@ -106,6 +106,7 @@ private:
     std::optional<cydaw::base::Text> nodeTreeQuery_;
     bool nodeTreeEmpty_ {};
     const void* nodeTypesSlot_ {};
+    std::size_t nodeTypesFunctions_ {}; // what the functions listed were
     int nodeTypesLanguage_ { -1 };
     bool showLibrary_ { true };
     bool showSide_ { true };

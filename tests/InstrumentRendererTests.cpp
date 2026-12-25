@@ -3,6 +3,7 @@
 // for the project an export generates.
 #include "../src/native_plugin/NativeProcessor.cpp"
 #include <cydaw/audio/FiniteGuard.h>
+#include <chrono>
 #include <iostream>
 #include <stdexcept>
 using namespace cydaw;
@@ -35,9 +36,17 @@ bool exportedSynth = true;
 // An LFO on the song's quarter notes moves its gain.
 bool exportedLfo = false;
 namespace cydaw::native {
-std::filesystem::path findResource(const std::string &) { return {}; }
+// Its bundle's Resources folder: no file there unless a test puts one.
+std::filesystem::path exportedResources;
+std::string exportedVoice;
+std::filesystem::path findResource(const std::string &name) {
+  const auto file = exportedResources / name;
+  std::error_code error;
+  return !exportedResources.empty() && std::filesystem::is_regular_file(file, error) ? file : std::filesystem::path{};
+}
 Definition makeDefinition() {
   Definition d;
+  d.voiceAssets = exportedVoice;
   d.synth = d.acceptsMidi = exportedSynth;
   d.buses = {{"Out", 2, false}};
   if (!exportedSynth)
@@ -224,6 +233,61 @@ void exportedInstrumentPlaysAsInCyDaw() {
   require(std::abs(double(rest) / up - 2) < .03, "a Prisme's wheel bends by its own range");
   exportedPlan = sine();
 }
+// A sampler's samples are all there at the first block (an offline export
+// plays it at once); without its file, the plug-in says so and looks again.
+void exportedSamplesAreThereFromTheFirstNote() {
+  const auto folder = std::filesystem::temp_directory_path() /
+                      ("cydaw-exported-voice-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(folder);
+  exportedPlan = sine();
+  exportedPlan.waveform = engine::PolyOscillatorWaveform::sampler;
+  exportedPlan.oscillatorLevel = 1;
+  exportedPlan.filterCutoffHz = 20000;
+  exportedPlan.samplerValues = engine::defaultSamplerValues();
+  native::exportedResources = folder;
+  native::exportedVoice = "Voice.cyvoice";
+  {
+    Exported missing;
+    missing.play(4800, {event(0x90, 60, 100)});
+    require(missing.loudest(4800) == 0, "an export without its samples is silent");
+    require(missing.processor.notice().find("Voice.cyvoice") != std::string::npos, "it says which file is missing");
+    // Thirty seconds of a long note, far more than a head: read whole.
+    engine::SamplerMap map;
+    engine::SamplerZone zone;
+    zone.sample = std::make_shared<engine::SampleData>();
+    zone.sample->path = "Long.wav";
+    zone.sample->channels = 1;
+    zone.sample->sampleRate = 48000;
+    zone.sample->frames = 48000 * 30;
+    for (std::int64_t i = 0; i < zone.sample->frames; ++i)
+      zone.sample->pcm.push_back(std::int16_t(std::lround(12000 * std::sin(double(i) * .05))));
+    zone.sample->ready = true;
+    zone.rootNote = 60;
+    map.zones = {zone};
+    std::ofstream out(folder / "Voice.cyvoice", std::ios::binary);
+    std::string error;
+    require(engine::writeVoiceAssets(out, &map, [](const auto &sample) { return sample; }, nullptr, error),
+            "the voice data is written");
+    out.close();
+    require(missing.processor.prepare(48000, 512) && missing.processor.notice().empty(),
+            "its file put back, the next start finds it");
+    missing.heard.clear();
+    missing.play(4800, {event(0x90, 60, 100)});
+    require(missing.loudest(4800) > .01f, "and it plays");
+  }
+  Exported first;
+  first.play(512, {event(0x90, 60, 100)});
+  require(first.loudest(512) > .01f, "the first note sounds in the first block");
+  // As fast as it can, to the end of the sample: nothing is waited for.
+  first.play(48000 * 29);
+  require(first.loudest(4800) > .01f, "a long sample plays whole, faster than real time");
+  native::exportedVoice.clear();
+  native::exportedResources.clear();
+  exportedPlan = sine();
+  std::error_code error;
+  std::filesystem::remove(folder / "Voice.cyvoice", error);
+  std::filesystem::remove(folder, error);
+}
 void exportedSoundIsTheSameInAnyBlock() {
   exportedPlan = sine();
   const auto played = [](int block) {
@@ -380,6 +444,7 @@ int main() {
     renderer.release();
     previewVoicesGiveWay();
     exportedInstrumentPlaysAsInCyDaw();
+    exportedSamplesAreThereFromTheFirstNote();
     exportedSoundIsTheSameInAnyBlock();
     exportedValuesAndLatencyFollow();
     exportedClockIsItsHosts();

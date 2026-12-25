@@ -29,6 +29,13 @@ public:
         ImVec2 centre;         // screen
         std::string label;
         bool cabled {};
+        // The number it takes while nothing sets it, written beside it: a
+        // setting of its card (its index), or the socket's own (-1).
+        bool field {};
+        int setting { -1 };
+        double value {};
+        double minimum {};
+        double maximum {};
     };
     struct Card {
         const EditorNode* node {};
@@ -42,6 +49,10 @@ public:
         ImVec2 size;           // world
         int rows {};           // of sockets
         bool visible {};       // on the canvas
+        // It has inputs of sound or notes and none reaches them; it makes
+        // some that goes to no output. (Of a chain, its first or last card.)
+        bool nothingComes {};
+        bool leadsNowhere {};
         [[nodiscard]] bool holds(const ImVec2 at) const noexcept
         {
             return at.x >= min.x && at.x <= max.x && at.y >= min.y && at.y <= max.y;
@@ -62,6 +73,10 @@ public:
         ImVec2 boxMin;
         ImVec2 boxMax;
         bool visible {};
+        // Told by a name at each of its ends, not drawn as a line; the first
+        // of those that leave its output under that name.
+        [[nodiscard]] bool named() const noexcept { return cable->link.isNotEmpty(); }
+        bool firstNamed {};
         [[nodiscard]] ImVec2 at(float t) const;
     };
     // What the view is: screen = canvas + (world - scroll) x scale.
@@ -108,9 +123,13 @@ public:
     aligned(const std::vector<std::uint64_t>& ids, Align how) const;
     // Times the graph was read whole (a check that it is not each frame).
     [[nodiscard]] std::uint64_t reads() const noexcept { return reads_; }
+    // Moves on when what that card shows changed.
+    [[nodiscard]] std::uint64_t versionOf(std::uint64_t card) const;
 
 private:
     void measure(bool everySocket);
+    // Which cards the sound and the notes reach, and which lead somewhere.
+    void follow();
 
     const GraphSlot* slot_ {};
     std::uint64_t revision_ {};
@@ -123,6 +142,7 @@ private:
     std::uint64_t reads_ {};
     std::vector<EditorNode> nodes_;
     std::vector<graph_layout::CardContent> contents_;
+    std::vector<std::uint64_t> versions_; // of the contents
     std::vector<EditorConnection> cables_;
     std::vector<EditorComment> comments_;
     std::vector<Card> cards_;

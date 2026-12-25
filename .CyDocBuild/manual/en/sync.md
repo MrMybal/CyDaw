@@ -8,7 +8,7 @@ kind: guide
 previous: controllers
 next: mcp
 section: Manual / Connections and assistance
-revision: 20f63acaa1293747
+revision: 007697aa453e7a64
 ---
 
 ## Overview {#overview}
@@ -35,6 +35,8 @@ MTC recognises 24, 25, 29.97 drop-frame and 30 fps. Match the video's rate and t
 
 ## Connect a target {#connect}
 Choose Studio, active Foundry/Cinema document or deck A/B/C/D. Choose Follow or Send, endpoint/server and shared elements; Link participants are peers. Enable or Apply/reconnect after changing configuration. Settings persist, but reconnect deliberately after restarting. A missing JACK library/server or MIDI-network driver must be installed/configured separately. JACK transport does not replace the selected WASAPI/ASIO audio device.
+
+An [external synth](doc:synths#external) can receive MIDI Clock on its own port without this window. When SYNC already sends the clock to that port, the card sends no second one.
 
 ## Check behaviour {#check}
 Test play, stop, locate and tempo independently. Check offsets, leader roles, receiving ports and stop-on-signal-loss. Avoid a feedback loop between Send and Follow or two competing deck leaders. With a DJ target, tempo must fit its supported speed range and KEY remains an independent pitch-lock choice.

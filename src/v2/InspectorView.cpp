@@ -9,6 +9,7 @@
 
 #include "Icons.h"
 #include "Theme.h"
+#include "../app/ClipWindow.h"
 #include "Widgets.h"
 
 #include <imgui_internal.h>
@@ -250,6 +251,8 @@ void InspectorView::draw()
     }
 
     // ---- Clip ---------------------------------------------------------------------
+    if (clipEdit_ && !ImGui::IsAnyItemActive())
+        endClipEdit();
     if (state_.selectedClips.size() == 1) {
         const auto ref = state_.selectedClips.front();
         ImGui::Separator();
@@ -257,27 +260,73 @@ void InspectorView::draw()
             if (const auto* clip = findAudioClip(engine, ref.track.audioIndex, ref.clipId)) {
                 ui::sectionTitle(L("CLIP AUDIO", "AUDIO CLIP"));
                 ImGui::TextUnformatted((clip->name.isNotEmpty() ? clip->name : clip->sourceFile.getFileNameWithoutExtension()).toRawUTF8());
+                // A window on its content: where it is, how long, what of its
+                // content its left edge hides, its loop.
+                namespace window = app::clip_window;
+                auto edited = *clip;
                 auto start = static_cast<float>(clip->startSeconds);
                 auto duration = static_cast<float>(clip->durationSeconds);
-                auto offset = static_cast<float>(clip->sourceOffsetSeconds);
                 auto fadeIn = static_cast<float>(clip->fadeInSeconds);
                 auto fadeOut = static_cast<float>(clip->fadeOutSeconds);
+                const auto hidden = window::hiddenBefore(*clip);
+                auto offset = static_cast<float>(hidden);
                 auto changed = false;
-                row(L("Début", "Start"));
-                changed |= ImGui::DragFloat("##start", &start, 0.005f, 0.0f, 36'000.0f, "%.3f s");
-                row(L("Durée", "Length"));
-                changed |= ImGui::DragFloat("##duration", &duration, 0.005f, 0.02f, 36'000.0f, "%.3f s");
-                row(L("Décalage", "Offset"));
-                changed |= ImGui::DragFloat("##offset", &offset, 0.005f, 0.0f, 36'000.0f, "%.3f s");
-                row(L("Fondu ent.", "Fade in"));
-                changed |= ImGui::DragFloat("##fadeIn", &fadeIn, 0.002f, 0.0f, duration * 0.5f, "%.3f s");
-                row(L("Fondu sort.", "Fade out"));
-                changed |= ImGui::DragFloat("##fadeOut", &fadeOut, 0.002f, 0.0f, duration * 0.5f, "%.3f s");
-                if (changed) {
-                    (void) engine.updateAudioClip(ref.track.audioIndex, ref.clipId, std::max(0.0f, start), std::max(0.0f, offset),
-                                                  std::max(0.02f, duration), fadeIn, fadeOut);
-                    studio_.markDirty();
+                const auto drag = [&](const char* name, const char* id, float* value, const float speed, const float least, const float most) {
+                    row(name);
+                    const auto moved = ImGui::DragFloat(id, value, speed, least, most, "%.3f s");
+                    holdClipEdit(ref);
+                    return moved;
+                };
+                if (drag(L("Début", "Start"), "##start", &start, 0.005f, 0.0f, 36'000.0f)) {
+                    edited.startSeconds = std::max(0.0, static_cast<double>(start));
+                    changed = true;
                 }
+                if (drag(L("Durée", "Length"), "##duration", &duration, 0.005f, 0.005f, 36'000.0f))
+                    changed |= window::moveRightEdge(edited, duration);
+                if (drag(L("Décalage", "Offset"), "##offset", &offset, 0.005f, -36'000.0f, 36'000.0f))
+                    changed |= window::slideContent(edited, hidden - static_cast<double>(offset));
+                ui::tooltip(L("Ce que le bord gauche du clip cache de son contenu : il glisse dessous, ses bords ne bougent pas",
+                              "How much of the content the clip's left edge hides: it slides under it, its edges do not move"));
+                if (drag(L("Fondu ent.", "Fade in"), "##fadeIn", &fadeIn, 0.002f, 0.0f, duration * 0.5f)) {
+                    edited.fadeInSeconds = std::clamp(static_cast<double>(fadeIn), 0.0, edited.durationSeconds * 0.5);
+                    changed = true;
+                }
+                if (drag(L("Fondu sort.", "Fade out"), "##fadeOut", &fadeOut, 0.002f, 0.0f, duration * 0.5f)) {
+                    edited.fadeOutSeconds = std::clamp(static_cast<double>(fadeOut), 0.0, edited.durationSeconds * 0.5);
+                    changed = true;
+                }
+                auto looping = clip->looping;
+                const auto held = clip->loopEndSeconds > clip->loopStartSeconds + 1.0e-6;
+                const auto loopFrom = held ? clip->loopStartSeconds : 0.0;
+                const auto loopTurn = held ? clip->loopEndSeconds - clip->loopStartSeconds : clip->durationSeconds;
+                auto loopStart = static_cast<float>(loopFrom);
+                auto loopLength = static_cast<float>(loopTurn);
+                row(L("Boucle", "Loop"));
+                auto loop = ImGui::Checkbox("##looping", &looping);
+                auto from = loopFrom;
+                auto turn = loopTurn;
+                if (looping) {
+                    if (drag(L("Déb. boucle", "Loop start"), "##loopStart", &loopStart, 0.005f, -36'000.0f, 36'000.0f)) {
+                        from = loopStart;
+                        loop = true;
+                    }
+                    if (drag(L("Dur. boucle", "Loop length"), "##loopLength", &loopLength, 0.005f, 0.01f, 36'000.0f)) {
+                        turn = std::max(window::shortestTurn, static_cast<double>(loopLength));
+                        loop = true;
+                    }
+                }
+                if (loop) {
+                    if (window::setLoop(edited, looping, from, from + turn))
+                        changed = true;
+                    else {
+                        state_.status = ui::Ls("Ce clip a plusieurs prises : aplatissez-les pour le répéter",
+                                               "This clip has several takes: flatten them to repeat it");
+                        state_.statusIsError = true;
+                        state_.statusTime = ImGui::GetTime();
+                    }
+                }
+                if (changed && engine.replaceAudioClip(ref.track.audioIndex, std::move(edited)))
+                    studio_.markDirty();
                 // Stretch.
                 auto tempo = static_cast<float>(clip->sourceTempoBpm);
                 const char* modes[] = { L("Vitesse", "Repitch"), L("Tonal", "Tonal"), L("Rythme", "Beats"),
@@ -308,19 +357,55 @@ void InspectorView::draw()
                 (void) engine.setMidiClipStartBeats(ref.track.midiId, ref.clipId, std::max(0.0f, start));
                 studio_.markDirty();
             }
-            auto length = static_cast<float>(clip->lengthBeats);
-            row(L("Longueur", "Length"));
-            if (ImGui::DragFloat("##lengthBeats", &length, 0.05f, 0.25f, 4'096.0f, L("%.2f temps", "%.2f beats"))) {
-                const auto beats = std::max(0.25, static_cast<double>(length));
-                const auto loopEnd = clip->loopEndBeats > 0.0 ? std::min(clip->loopEndBeats, beats) : beats;
-                (void) engine.setMidiClipTimelineBounds(ref.track.midiId, ref.clipId, beats, std::min(clip->playStartBeats, beats - 0.25),
-                                                        beats, std::min(clip->loopStartBeats, loopEnd - 0.25), loopEnd, clip->looping);
-                studio_.markDirty();
-            }
+            // In the arrangement, a window on its content, as an audio clip;
+            // the launcher's has its own bounds.
+            const auto arranged = clip->launcherScene < 0;
+            const auto held = clip->loopEndBeats > clip->loopStartBeats;
+            auto loopStart = held ? clip->loopStartBeats : 0.0;
+            auto loopEnd = held ? clip->loopEndBeats : clip->lengthBeats;
+            auto beats = clip->lengthBeats;
             auto looping = clip->looping;
+            auto bounds = false;
+            const auto drag = [&](const char* name, const char* id, float* value, const float least) {
+                row(name);
+                const auto moved = ImGui::DragFloat(id, value, 0.05f, least, 4'096.0f, L("%.2f temps", "%.2f beats"));
+                holdClipEdit(ref);
+                return moved;
+            };
+            auto length = static_cast<float>(clip->lengthBeats);
+            if (drag(L("Longueur", "Length"), "##lengthBeats", &length, 0.25f)) {
+                beats = std::max(0.25, static_cast<double>(length));
+                bounds = true;
+            }
             row(L("Boucle", "Loop"));
             if (ImGui::Checkbox("##looping", &looping)) {
-                (void) engine.setMidiClipLooping(ref.track.midiId, ref.clipId, looping);
+                if (arranged)
+                    bounds = true;
+                else
+                    (void) engine.setMidiClipLooping(ref.track.midiId, ref.clipId, looping);
+                studio_.markDirty();
+            }
+            if (looping && arranged) {
+                auto from = static_cast<float>(loopStart);
+                auto turn = static_cast<float>(loopEnd - loopStart);
+                if (drag(L("Déb. boucle", "Loop start"), "##loopStart", &from, -4'096.0f)) {
+                    loopEnd += static_cast<double>(from) - loopStart;
+                    loopStart = from;
+                    bounds = true;
+                }
+                if (drag(L("Dur. boucle", "Loop length"), "##loopLength", &turn, 0.03125f)) {
+                    loopEnd = loopStart + std::max(0.03125, static_cast<double>(turn));
+                    bounds = true;
+                }
+            }
+            if (bounds) {
+                if (arranged) {
+                    (void) engine.setMidiClipTimelineBounds(ref.track.midiId, ref.clipId, beats, 0.0, beats, loopStart, loopEnd, looping);
+                } else {
+                    loopEnd = std::min(loopEnd, beats);
+                    (void) engine.setMidiClipTimelineBounds(ref.track.midiId, ref.clipId, beats, std::min(clip->playStartBeats, beats - 0.25),
+                                                            beats, std::min(loopStart, loopEnd - 0.25), loopEnd, looping);
+                }
                 studio_.markDirty();
             }
             row(L("Notes", "Notes"));
@@ -389,6 +474,31 @@ void InspectorView::draw()
     }
     row(L("Pistes", "Tracks"));
     ImGui::TextDisabled("%d", static_cast<int>(studio_.tracks().size()));
+}
+
+void InspectorView::holdClipEdit(const ClipRef& clip)
+{
+    if (ImGui::IsItemActivated()) {
+        endClipEdit();
+        clipEdit_ = clip;
+        if (clip.track.midi)
+            (void) studio_.engine().beginMidiEdit(clip.track.midiId, clip.clipId);
+        else
+            studio_.engine().beginArrangementEditBatch();
+    }
+    if (ImGui::IsItemDeactivated())
+        endClipEdit();
+}
+
+void InspectorView::endClipEdit()
+{
+    if (!clipEdit_)
+        return;
+    if (clipEdit_->track.midi)
+        (void) studio_.engine().endMidiEdit();
+    else
+        (void) studio_.engine().endArrangementEditBatch();
+    clipEdit_.reset();
 }
 
 // A virtual input or output of the software: its name, format, level, its

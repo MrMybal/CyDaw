@@ -3,7 +3,9 @@
 #include <cydaw/engine/EffectCatalogue.h>
 #include <cydaw/engine/MidiEffectsDesign.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -84,6 +86,65 @@ struct MidiEffectClock {
     double quarterNotes {};
 };
 
+// What goes through a track's MIDI effects, for whoever looks at it: the notes
+// it is given (stage 0), then what each effect makes of them (stages 1 and
+// on). The audio thread writes and never waits; while nobody looks, it is one
+// test a block.
+class MidiTap final {
+public:
+    static constexpr std::size_t capacity = 256; // a power of two
+    struct Event {
+        std::uint32_t at {}; // samples, on the tap's own clock
+        std::uint8_t status {};
+        std::uint8_t data1 {};
+        std::uint8_t data2 {};
+        std::uint8_t stage {};
+    };
+
+    // Which stages are looked at, one bit each; none: nothing is kept.
+    void want(const std::uint32_t stages) noexcept { wanted_.store(stages, std::memory_order_relaxed); }
+    [[nodiscard]] std::uint32_t wanted() const noexcept { return wanted_.load(std::memory_order_relaxed); }
+    // Audio thread.
+    void add(const std::size_t stage, const MidiEffectEvent& event) noexcept
+    {
+        if ((wanted() >> stage & 1u) == 0)
+            return;
+        const auto at = static_cast<std::uint32_t>(clock_.load(std::memory_order_relaxed)) + event.offset;
+        const auto next = written_.load(std::memory_order_relaxed);
+        events_[next % capacity].store(static_cast<std::uint64_t>(at) << 32 | static_cast<std::uint64_t>(event.status) << 24
+                                           | static_cast<std::uint64_t>(event.data1) << 16
+                                           | static_cast<std::uint64_t>(event.data2) << 8 | static_cast<std::uint64_t>(stage),
+                                       std::memory_order_relaxed);
+        written_.store(next + 1, std::memory_order_release);
+    }
+    void advance(const std::uint32_t frames) noexcept
+    {
+        clock_.store(clock_.load(std::memory_order_relaxed) + frames, std::memory_order_release);
+    }
+    [[nodiscard]] std::uint32_t now() const noexcept { return static_cast<std::uint32_t>(clock_.load(std::memory_order_acquire)); }
+    // Each event since `from` (what this gave the last time), the oldest
+    // first; those long gone are skipped.
+    template <class Visit>
+    std::uint64_t read(const std::uint64_t from, const Visit& visit) const
+    {
+        const auto end = written_.load(std::memory_order_acquire);
+        constexpr std::uint64_t kept = capacity - 16;
+        for (auto index = from > end ? end : std::max(from, end > kept ? end - kept : 0); index < end; ++index) {
+            const auto packed = events_[index % capacity].load(std::memory_order_relaxed);
+            visit(Event { static_cast<std::uint32_t>(packed >> 32), static_cast<std::uint8_t>(packed >> 24),
+                          static_cast<std::uint8_t>(packed >> 16), static_cast<std::uint8_t>(packed >> 8),
+                          static_cast<std::uint8_t>(packed) });
+        }
+        return end;
+    }
+
+private:
+    std::atomic<std::uint32_t> wanted_ {};
+    std::atomic<std::uint64_t> clock_ {};
+    std::atomic<std::uint64_t> written_ {};
+    std::array<std::atomic<std::uint64_t>, capacity> events_ {};
+};
+
 class MidiEffectChain final {
 public:
     // Events a block may carry, and future ones each effect may hold.
@@ -101,7 +162,7 @@ public:
     // effects; what comes out is written to `out` in order. How many.
     // Audio thread.
     std::size_t process(const MidiEffectEvent* in, std::size_t count, MidiEffectEvent* out, std::size_t room, std::uint32_t frames,
-                        const MidiEffectClock& clock, const MidiEffectsPlan* plan) noexcept;
+                        const MidiEffectClock& clock, const MidiEffectsPlan* plan, MidiTap* tap = nullptr) noexcept;
 
 private:
     struct State;

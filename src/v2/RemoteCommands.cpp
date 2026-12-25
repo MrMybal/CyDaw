@@ -17,6 +17,8 @@
 // published to the engine after every edit; what the interface shows goes
 // through RemoteUi.
 #include "RemoteCommands.h"
+#include "../app/ClipWindow.h"
+#include "GraphRemote.h"
 #include "MissingFiles.h"
 #include "CustomInterface.h"
 #include "InterfaceEditor.h"
@@ -28,6 +30,7 @@
 #include "NativeDspRuntime.h"
 #include "KeyLatencyProbe.h"
 
+#include "ExternalSynths.h"
 #include "GraphLayout.h"
 #include "GraphScene.h"
 #include "Localization.h"
@@ -865,6 +868,11 @@ private:
                 set(entry, "fadeIn", clip.fadeInSeconds);
                 set(entry, "fadeOut", clip.fadeOutSeconds);
                 set(entry, "looping", clip.looping);
+                // (Its loop's, in its content: seconds from its left edge.)
+                set(entry, "loopStart", clip.loopStartSeconds);
+                set(entry, "loopEnd", clip.loopEndSeconds > clip.loopStartSeconds ? clip.loopEndSeconds : clip.durationSeconds);
+                set(entry, "turn", app::clip_window::loopOf(clip).turn);
+                set(entry, "sounds", static_cast<int>(clip.usesEventTimeline ? clip.events.size() : 1));
                 set(entry, "sourceDuration", clip.sourceDurationSeconds);
                 set(entry, "source", clip.sourceFile.getFullPathName());
                 set(entry, "stretchMode", stretchModeName(clip.stretchMode));
@@ -932,6 +940,17 @@ private:
             if (name == stretchModeName(static_cast<Engine::StretchMode>(mode)))
                 return static_cast<Engine::StretchMode>(mode);
         return fallback;
+    }
+    // A lane's points given as [[time, value], ...].
+    static std::vector<Engine::AutomationPoint> lanePoints(const cydaw::base::Value& given)
+    {
+        std::vector<Engine::AutomationPoint> points;
+        std::uint64_t id = 1;
+        if (const auto* list = given.getArray())
+            for (const auto& pair : *list)
+                if (const auto* values = pair.getArray(); values != nullptr && values->size() >= 2)
+                    points.push_back({ id++, static_cast<double>((*values)[0]), static_cast<float>(static_cast<double>((*values)[1])) });
+        return points;
     }
     // Lanes as {name: [[seconds, value], ...]}.
     static cydaw::base::Value lanesToVar(const std::map<cydaw::base::Text, std::vector<Engine::AutomationPoint>>& lanes)
@@ -1037,6 +1056,7 @@ private:
     cydaw::base::Value onPresets();
     cydaw::base::Value onPrism();
     cydaw::base::Value onKick();
+    cydaw::base::Value onExternalSynth();
     cydaw::base::Value onSynth();
     cydaw::base::Value onBatterie();
     cydaw::base::Value onGroove();
@@ -1260,6 +1280,8 @@ cydaw::base::Value Commands::run()
         return onPrism();
     if (command == "kick")
         return onKick();
+    if (command == "external_synth")
+        return onExternalSynth();
     if (command == "synth")
         return onSynth();
     if (command == "batterie")
@@ -3138,6 +3160,12 @@ cydaw::base::Value Commands::onNotes()
             set(clipEntry, "loopStartBeats", clip.loopStartBeats);
             set(clipEntry, "loopEndBeats", clip.loopEndBeats);
             set(clipEntry, "looping", clip.looping);
+            set(clipEntry, "scene", clip.launcherScene);
+            // How long each turn of its loop is in the arrangement, when it
+            // is longer than it (0: it plays through once).
+            set(clipEntry, "turnBeats", clip.launcherScene < 0 ? clip.turnBeats() : 0.0);
+            if (!clip.lanes.empty())
+                set(clipEntry, "lanes", lanesToVar(clip.lanes));
             set(clipEntry, "notes", entries);
             clips.add(clipEntry);
         }
@@ -3262,7 +3290,16 @@ cydaw::base::Value Commands::onEditNotes()
             applied = engine_.setMidiClipStartBeats(track->id, clip->id, number("startBeats", clip->startBeats));
         if (applied && (has("name") || has("colour")))
             applied = engine_.setMidiClipPresentation(track->id, clip->id, text("name"), colourFrom(text("colour")));
-        if (has("lengthBeats") || has("loopStartBeats") || has("loopEndBeats")) {
+        if ((has("lengthBeats") || has("loopStartBeats") || has("loopEndBeats") || (has("looping") && looping != clip->looping))
+            && (has("scene") ? static_cast<int>(number("scene", -1.0)) : clip->launcherScene) < 0) {
+            // The arrangement's: its right edge, and its loop anywhere in its
+            // content; longer than its loop, it repeats it.
+            const auto length = std::max(0.25, number("lengthBeats", clip->lengthBeats));
+            const auto end = clip->loopEndBeats > clip->loopStartBeats ? clip->loopEndBeats : clip->lengthBeats;
+            const auto from = number("loopStartBeats", clip->loopStartBeats);
+            applied = engine_.setMidiClipTimelineBounds(track->id, clip->id, length, 0.0, length, from,
+                                                        std::max(from + 0.03125, number("loopEndBeats", end)), looping);
+        } else if (has("lengthBeats") || has("loopStartBeats") || has("loopEndBeats")) {
             const auto length = std::max(0.25, number("lengthBeats", clip->lengthBeats));
             const auto loopStart = std::clamp(number("loopStartBeats", clip->loopStartBeats), 0.0, length - 0.25);
             const auto kept = has("lengthBeats") || clip->loopEndBeats <= 0.0 ? length : clip->loopEndBeats;
@@ -3303,7 +3340,9 @@ cydaw::base::Value Commands::onEditNotes()
                         && engine_.updateMidiNote(
                             track->id, clip.id, noteId,
                             cydaw::base::limit(0, 127, static_cast<int>(numberOf(change, "note", note.noteNumber))),
-                            std::max(0.0, numberOf(change, "start", note.startBeats)),
+                            // (An arrangement clip keeps notes before its left edge.)
+                            clip.launcherScene >= 0 ? std::max(0.0, numberOf(change, "start", note.startBeats))
+                                                    : numberOf(change, "start", note.startBeats),
                             std::max(0.01, numberOf(change, "length", note.durationBeats)),
                             static_cast<float>(cydaw::base::limit(0.01, 1.0, numberOf(change, "velocity", note.velocity))))) {
                         ++touched;
@@ -3321,7 +3360,7 @@ cydaw::base::Value Commands::onEditNotes()
         const auto ranged = has("from") || has("to");
         if ((ids == nullptr || ids->isEmpty()) && !ranged)
             return fail("give ids, or a from/to range in beats");
-        const auto from = number("from", 0.0);
+        const auto from = number("from", -1.0e9);
         const auto to = number("to", 1.0e9);
         for (const auto& clip : info->clips) {
             if (clipName.isNotEmpty() && !clip.name.equalsIgnoreCase(clipName))
@@ -3371,6 +3410,12 @@ cydaw::base::Value Commands::onAddMidiClip()
                                             colour != 0 ? colour : 0xff4fd3aeu, std::max(-1, scene));
     if (clipId == 0)
         return fail("the clip could not be created");
+    // {loopBeats}: a loop of that length, repeated until the clip's end.
+    if (const auto turn = number("loopBeats", 0.0); turn > 0.0) {
+        const auto length = std::max(0.25, number("lengthBeats", 16.0));
+        (void) engine_.setMidiClipTimelineBounds(track->id, clipId, length, 0.0, length, 0.0,
+                                                 scene >= 0 ? std::min(turn, length) : turn, true);
+    }
     studio_.markDirty();
     auto result = object();
     set(result, "clipId", idOf(clipId));
@@ -3462,8 +3507,9 @@ cydaw::base::Value Commands::onListDevices()
     }
     auto result = object();
     set(result, "devices", entries);
-    set(result, "hint", "preset: replaces the track's graph (instruments go on MIDI"
-                        " tracks); module and node: inserted before the output");
+    set(result, "hint", "nothing of the track is removed: an effect or a whole chain (kind preset) goes"
+                        " after what is there; an instrument (MIDI tracks) in place of the one it plays,"
+                        " its effects kept");
     return ok(result);
 }
 
@@ -3487,10 +3533,11 @@ cydaw::base::Value Commands::onInsertDevice()
         return fail("\"" + key + "\" is an instrument; put it on a MIDI track");
     if (track->bus && device->kind == "preset" && device->input != "audio")
         return fail("\"" + key + "\" does not process audio; a bus takes effects");
-    // A preset is the whole graph (an instrument's, on an instrument track,
-    // takes the place of the one it plays, the effects after it kept); a
-    // card with an input is spliced before the output; a source — an LFO,
-    // an oscillator — is placed free, to be cabled by modulate.
+    // Nothing of the track is taken away: a whole chain of effects goes after
+    // what is there, as one card ({replace: true}: in its place); an
+    // instrument takes the place of the one it plays, the effects after it
+    // kept; a card with an input is spliced before the output; a source — an
+    // LFO, an oscillator — is placed free, to be cabled by modulate.
     // A MIDI card (an arpeggiator, chords…) goes before the instrument,
     // after the MIDI cards already there.
     const auto notes = device->input == "midi" && device->output == "midi";
@@ -3502,21 +3549,26 @@ cydaw::base::Value Commands::onInsertDevice()
     // cleared, a container's pads made).
     // An explicit module choice follows the device browser. A bare key
     // still selects the original preset for existing control scripts.
-    if (kind == "module" || (track->midi && !track->master && !track->bus
+    if (kind == "module" || key == engine::external_synth::typeKey || (track->midi && !track->master && !track->bus
         && ((device->kind == "preset" && device->soundSource) || (device->kind != "preset" && Studio::instrumentOfCard(key).isNotEmpty())))) {
         if (const auto inserted = studio_.insertDevice(track->ref(), key); inserted.failed())
             return fail(key + ": " + inserted.getErrorMessage());
         return ok(graphSummary(*target));
     }
-    auto applied = device->kind == "preset"   ? (track->midi && device->soundSource ? graph.replaceInstrument(key)
-                                                                                    : graph.insertFactoryDevice(key))
+    if (device->kind == "preset" && !device->soundSource) {
+        const auto added = flag("replace", false) ? studio_.applyFactoryChain(track->ref(), key) : studio_.addFactoryChain(track->ref(), key);
+        return added.failed() ? fail(key + ": " + added.getErrorMessage()) : ok(graphSummary(*target));
+    }
+    auto applied = device->kind == "preset"  ? graph.replaceInstrument(key)
                    : notes                   ? graph.insertNodeBeforeInstrument(key)
                    : device->input == "none" ? graph.insertNode(key)
                                              : graph.insertNodeBeforeOutput(key);
     if (applied.failed() && device->kind != "preset")
         applied = graph.insertFactoryDevice(key);
     if (applied.failed())
-        return fail(key + ": " + applied.getErrorMessage());
+        return fail(key + ": " + applied.getErrorMessage()
+                    + (track->midi && graph.editorConnections().empty() ? cydaw::base::Text(" (that track has no instrument yet: insert one first)")
+                                                                        : cydaw::base::Text()));
     graph_layout::arrange(graph);
     commitGraph(*target, true);
     return ok(graphSummary(*target));
@@ -3542,9 +3594,11 @@ cydaw::base::Value Commands::onParameters()
     cydaw::base::Array<cydaw::base::Value> entries;
     const auto interfaceState = graph.graphInterfaceState();
     for (const auto& parameter : interfaceState.parameters) {
+        if (studio_.externalSynths().unused(target->track.value_or(TrackRef {}), parameter.key))
+            continue;
         auto entry = object();
         set(entry, "key", parameter.key);
-        set(entry, "label", parameter.label);
+        set(entry, "label", studio_.externalSynths().label(target->track.value_or(TrackRef {}), parameter.key, parameter.label));
         set(entry, "value", parameter.value);
         set(entry, "minimum", parameter.minimum);
         set(entry, "maximum", parameter.maximum);
@@ -4057,6 +4111,18 @@ cydaw::base::Value Commands::onPrism()
 // "Tube"). init puts every setting back to its default first. Answers every
 // value and what the kick is, measured off the speakers: its peak (dBFS), how
 // long it lasts, the pitch it ends on.
+// An instrument track's hardware synth (ExternalSynths::command).
+cydaw::base::Value Commands::onExternalSynth()
+{
+    std::optional<RemoteTrack> track;
+    if (has("track"))
+        if (auto error = trackOrFail(track, true); !error.isVoid())
+            return error;
+    cydaw::base::Text error;
+    const auto answer = studio_.externalSynths().command(track ? track->ref() : TrackRef {}, request_, error);
+    return error.isNotEmpty() ? fail(error) : ok(answer);
+}
+
 cydaw::base::Value Commands::onKick()
 {
     namespace kick = engine::kick;
@@ -6032,7 +6098,8 @@ cydaw::base::Value Commands::onGraphEdit()
     //   bypass {nodeIds, on};
     //   comment {commentId (0: a new one), title, x, y, width, height, colour "#rrggbb"};
     //   points {cable, points: [[x, y], ...]};
-    //   listen {nodeId, port} (0: the whole graph again).
+    //   listen {nodeId, port} (0: the whole graph again);
+    //   and those of GraphRemote.cpp (probe, find, tidy, link, function_…).
     std::optional<GraphTarget> target;
     if (auto error = targetOrFail(target); !error.isVoid())
         return error;
@@ -6117,12 +6184,18 @@ cydaw::base::Value Commands::onGraphEdit()
         }
         set(result, "cards", places);
         cydaw::base::Array<cydaw::base::Value> led;
+        cydaw::base::Array<cydaw::base::Value> namedCables;
         for (const auto& item : graph.editorConnections()) {
-            if (item.points.empty())
+            if (item.points.empty() && item.link.isEmpty())
                 continue;
             auto entry = object();
             set(entry, "source", static_cast<std::int64_t>(item.source));
             set(entry, "destination", static_cast<std::int64_t>(item.destination));
+            if (item.link.isNotEmpty()) {
+                set(entry, "name", item.link);
+                namedCables.add(entry);
+                continue;
+            }
             cydaw::base::Array<cydaw::base::Value> points;
             for (const auto& point : item.points) {
                 cydaw::base::Array<cydaw::base::Value> pair;
@@ -6134,6 +6207,7 @@ cydaw::base::Value Commands::onGraphEdit()
             led.add(entry);
         }
         set(result, "ledCables", led);
+        set(result, "namedCables", namedCables);
         return ok(result);
     }
     if (action == "insert" || action == "splice" || action == "move_cable" || action == "cut" || action == "points") {
@@ -6287,6 +6361,12 @@ cydaw::base::Value Commands::onGraphEdit()
         set(result, "listening", static_cast<std::int64_t>(studio_.listening().node));
         return ok(result);
     }
+    // Signals, finding, functions, names of cables, sockets (GraphRemote.cpp).
+    if (auto answer = graph_remote::run(studio_, *target->slot, target->track, target->workshop, action, request_)) {
+        if (answer->error.isNotEmpty())
+            return fail(answer->error);
+        return answer->sound ? edited(answer->result) : ok(answer->result);
+    }
     return fail("unknown graph_edit action \"" + action + "\"");
 }
 
@@ -6300,11 +6380,49 @@ cydaw::base::Value Commands::onClipLanes()
     // one); seconds of the clip's content. With event (a sound's id,
     // audio_events / list_audio_clips give them): that sound's own lanes
     // ("volume" dB, "pan" -1..1, "pitch" semitones), in its own seconds.
+    // On a MIDI track {clip | clipId | scene}: a MIDI clip's lanes, in beats
+    // of its content.
     std::optional<RemoteTrack> track;
     if (auto error = trackOrFail(track); !error.isVoid())
         return error;
-    if (track->midi)
-        return fail("clip lanes are on audio clips");
+    if (track->midi) {
+        const auto info = midiInfo(track->id);
+        const auto wanted = idFrom(request_.getProperty("clipId", cydaw::base::Value()));
+        const auto name = text("clip").trim();
+        const Engine::MidiClip* clip = nullptr;
+        if (info)
+            for (const auto& one : info->clips)
+                if (clip == nullptr
+                    && (has("scene") ? one.launcherScene == static_cast<int>(number("scene", -1.0))
+                        : wanted != 0 ? one.id == wanted
+                                      : name.isEmpty() || one.name.equalsIgnoreCase(name)))
+                    clip = &one;
+        if (clip == nullptr)
+            return fail("no such MIDI clip on that track; list_notes gives them");
+        auto lanes = clip->lanes;
+        if (const auto* given = request_.getProperty("lanes", cydaw::base::Value()).getDynamicObject()) {
+            const auto choices = studio_.clipLaneChoices(track->ref());
+            for (const auto& property : given->getProperties()) {
+                const auto lane = property.name.toString();
+                if (std::none_of(choices.begin(), choices.end(), [&lane](const auto& choice) { return choice.binding == lane; }))
+                    return fail("no value a curve can move is named \"" + lane + "\" on that track: volume, pan, or a key of "
+                                "list_parameters (an instrument's inner voice cards have none)");
+                if (auto points = lanePoints(property.value); points.empty())
+                    lanes.erase(lane);
+                else
+                    lanes[lane] = std::move(points);
+            }
+            if (!engine_.setMidiClipLanes(track->id, clip->id, lanes))
+                return fail("the lanes could not be set");
+            studio_.publishParameterAutomation(track->ref());
+            studio_.markDirty();
+        }
+        auto result = object();
+        set(result, "clipId", idOf(clip->id));
+        set(result, "unit", "beats");
+        set(result, "lanes", lanesToVar(lanes));
+        return ok(result);
+    }
     const auto index = track->index;
     const auto launcher = has("scene");
     const auto scene = static_cast<int>(number("scene", -1.0));
@@ -6620,13 +6738,13 @@ cydaw::base::Value Commands::onEditAudioClip()
                 return fail(done.getErrorMessage());
             set(result, "eventId", idOf(added));
         } else if (action == "move") {
-            if (!engine_.updateAudioClipEvent(index, clipId, eventId, std::max(0.0, number("start", event->startSeconds)),
+            if (!engine_.updateAudioClipEvent(index, clipId, eventId, number("start", event->startSeconds),
                                               event->sourceOffsetSeconds, event->durationSeconds, event->sourceDurationSeconds))
                 return fail("the event could not be moved");
         } else if (action == "trim") {
             // Its edges on the clip's timeline, its sound staying in place.
             const auto ratio = event->sourceDurationSeconds / std::max(1.0e-6, event->durationSeconds);
-            const auto start = std::max(0.0, number("start", event->startSeconds));
+            const auto start = number("start", event->startSeconds);
             const auto stop = number("end", event->startSeconds + event->durationSeconds);
             const auto offset = event->sourceOffsetSeconds + (start - event->startSeconds) * ratio;
             if (offset < -1.0e-9 || stop - start < 0.001
@@ -6646,7 +6764,7 @@ cydaw::base::Value Commands::onEditAudioClip()
             auto all = events;
             auto copy = *event;
             copy.id = 0;
-            copy.startSeconds = has("start") ? std::max(0.0, number("start", 0.0)) : event->startSeconds + event->durationSeconds;
+            copy.startSeconds = has("start") ? number("start", 0.0) : event->startSeconds + event->durationSeconds;
             for (auto& marker : copy.stretchMarkers)
                 marker.id = 0;
             all.push_back(copy);
@@ -6797,12 +6915,14 @@ cydaw::base::Value Commands::onEditAudioClip()
         return ok(describeAudioClips(index));
     }
     if (command_ == "set_audio_clip_bounds") {
+        // Its edges and its loop, seconds of its content (0: its left edge as
+        // it is): playStart moves the left edge, the music staying in place;
+        // longer than its loop, it repeats it.
         const auto duration = std::max(0.01, number("duration", clip->durationSeconds));
-        if (!engine_.setAudioClipTimelineBounds(index, clipId, duration,
-                                                std::max(0.0, number("playStart", clip->playStartSeconds)),
-                                                std::max(0.0, number("playEnd", duration)),
-                                                std::max(0.0, number("loopStart", 0.0)),
-                                                std::max(0.0, number("loopEnd", duration)),
+        const auto whole = clip->loopEndSeconds <= clip->loopStartSeconds;
+        const auto loopStart = number("loopStart", whole ? 0.0 : clip->loopStartSeconds);
+        if (!engine_.setAudioClipTimelineBounds(index, clipId, duration, number("playStart", 0.0), number("playEnd", duration), loopStart,
+                                                number("loopEnd", whole ? clip->durationSeconds : clip->loopEndSeconds),
                                                 flag("looping", clip->looping)))
             return fail("the clip refused those bounds");
         studio_.markDirty();

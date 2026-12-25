@@ -1,0 +1,143 @@
+{
+  "format": "CyDAW external synth",
+  "version": 1,
+  "name": "MIDI standard controllers",
+  "description": "The controllers and registered parameters MIDI itself names; each synth follows those it knows.",
+  "document": {
+    "title": "MIDI 1.0 Control Change Messages (Data Bytes), MIDI Association",
+    "url": "https://midi.org/midi-1-0-control-change-messages"
+  },
+  "parameters": [
+    {
+      "name": "Brightness",
+      "group": "Sound",
+      "address": "cc/74",
+      "default": 64
+    },
+    {
+      "name": "Timbre",
+      "group": "Sound",
+      "address": "cc/71",
+      "default": 64
+    },
+    {
+      "name": "Attack",
+      "group": "Sound",
+      "address": "cc/73",
+      "default": 64
+    },
+    {
+      "name": "Decay",
+      "group": "Sound",
+      "address": "cc/75",
+      "default": 64
+    },
+    {
+      "name": "Release",
+      "group": "Sound",
+      "address": "cc/72",
+      "default": 64
+    },
+    {
+      "name": "Variation",
+      "group": "Sound",
+      "address": "cc/70",
+      "default": 64
+    },
+    {
+      "name": "Vibrato Rate",
+      "group": "Vibrato",
+      "address": "cc/76",
+      "default": 64
+    },
+    {
+      "name": "Vibrato Depth",
+      "group": "Vibrato",
+      "address": "cc/77",
+      "default": 64
+    },
+    {
+      "name": "Vibrato Delay",
+      "group": "Vibrato",
+      "address": "cc/78",
+      "default": 64
+    },
+    {
+      "name": "Modulation",
+      "group": "Play",
+      "address": "cc/1",
+      "default": 0
+    },
+    {
+      "name": "Portamento Time",
+      "group": "Play",
+      "address": "cc/5",
+      "default": 0
+    },
+    {
+      "name": "Portamento",
+      "group": "Play",
+      "address": "cc/65",
+      "default": 0,
+      "values": [
+        "Off",
+        "On"
+      ]
+    },
+    {
+      "name": "Volume",
+      "group": "Mix",
+      "address": "cc/7",
+      "default": 100
+    },
+    {
+      "name": "Expression",
+      "group": "Mix",
+      "address": "cc/11",
+      "default": 127
+    },
+    {
+      "name": "Pan",
+      "group": "Mix",
+      "address": "cc/10",
+      "default": 64
+    },
+    {
+      "name": "Reverb Send",
+      "group": "Mix",
+      "address": "cc/91",
+      "default": 40
+    },
+    {
+      "name": "Chorus Send",
+      "group": "Mix",
+      "address": "cc/93",
+      "default": 0
+    },
+    {
+      "name": "Bend Range",
+      "group": "Tune",
+      "address": "rpn/0",
+      "default": 2,
+      "maximum": 24,
+      "unit": "st",
+      "step": 128
+    },
+    {
+      "name": "Fine Tune",
+      "group": "Tune",
+      "address": "rpn/1",
+      "default": 8192,
+      "maximum": 16383
+    },
+    {
+      "name": "Coarse Tune",
+      "group": "Tune",
+      "address": "rpn/2",
+      "default": 64,
+      "minimum": 0,
+      "maximum": 127,
+      "step": 128
+    }
+  ]
+}

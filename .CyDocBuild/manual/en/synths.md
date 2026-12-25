@@ -8,7 +8,7 @@ order: 10
 kind: guide
 previous: devices
 next: prisme
-revision: 752f553c7d7cfb3b
+revision: 4594384320b27e71
 ---
 
 ## Overview {#overview}
@@ -46,6 +46,15 @@ Start with one oscillator and a short phrase, then add complexity. Most family i
 Poly plays overlapping notes; Mono uses one note voice; Legato changes retrigger behaviour. More voices and long releases increase simultaneous work. Glide time and Always determine when transitions slide. Bend range affects how incoming pitch bend is interpreted. Set master level after adjusting unison or oscillator count.
 
 Attack controls onset, Decay moves to Sustain, and Release controls the tail after note-off. A filter-envelope amount changes tone through that envelope; a negative amount moves in the opposite direction. Cutoff and resonance interact: audition resonant peaks at moderate level.
+
+## External synths {#external}
+The **External Synth** card (library, Instruments > Synths) makes a hardware synth the instrument of a track. The track's own instrument stays underneath: switch the card off or remove it and that instrument plays again.
+
+Choose the MIDI port, channel, bank and program on the left. They are sent when the project opens, when they change and when the synth is plugged back in. **Clock** and **Start / Stop** make its sequencer and arpeggiator follow the song, on that port only. **Audio in** is the sound-card input the synth comes back through: its sound then goes through the track's effects, volume and sends. **Latency** is the round trip, typed or measured: stop playback, choose a sound with a quick attack, press **Measure**. The rest of the project waits for it, so everything stays together.
+
+The knobs on the right come from the synth's description file, which gives their names and messages. Shipped: MIDI standard controllers, Roland S-1 (from its published implementation chart) and 16 blank controllers. Right-click a knob to automate or edit it, + adds one, and the menu beside the synth's name saves, imports or exports the description. A dim knob has not been sent yet: the synth's program keeps its own value until you move it.
+
+Hardware plays in real time only. An offline render or freeze of such a track is refused and names the track: use Bounce to WAV or Export the mix, which run in real time.
 
 ## Modulation and effects {#design}
 Use synced LFOs for rhythmic motion and free rates for independent motion. Compare one destination at a time before assigning several macros. Built-in instrument FX follow the generated voice sound; track effects follow the instrument as a whole. Save a preset with a descriptive name and test soft/hard notes, low/high pitches and chords.

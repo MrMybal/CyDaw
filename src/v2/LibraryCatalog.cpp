@@ -334,7 +334,7 @@ std::shared_ptr<LibraryCatalog::Data> LibraryCatalog::read(const Snapshot& s)
                 item.branch = library::presetBranch(entry.key, name);
                 item.device = entry.soundSource ? s.instrumentChain : s.chain;
             }
-        } else if (entry.soundSource && entry.key != "poly-synth" && entry.key != "poly-oscillator") {
+        } else if (entry.key == "external-synth" || (entry.soundSource && entry.key != "poly-synth" && entry.key != "poly-oscillator")) {
             item.kind = Kind::instrument;
             item.instrument = true;
             item.id = "instrument:" + entry.key.toStdString();

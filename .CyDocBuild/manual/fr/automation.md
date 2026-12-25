@@ -8,7 +8,7 @@ order: 7
 kind: guide
 previous: audio
 next: mixing
-sourceRevision: 49d8f12b179aaebe
+sourceRevision: fefc1019460fff33
 ---
 
 ## Vue d’ensemble {#overview}
@@ -25,6 +25,9 @@ L'automation inscrit les changements dans la timeline ; la modulation produit de
 
 ## Créer les lignes {#lanes}
 Utiliser le menu contextuel d'un réglage ou les commandes A de piste pour choisir la destination. Ajouter les points où la valeur doit être définie. Encadrer un changement pour préserver les autres passages. Volume, paramètres d'effets et master ont des liaisons distinctes : nommer les lignes. Studio, Fonderie et Cinéma ont leurs propres temps.
+
+## Couloirs d'un clip {#clip-lanes}
+Un clip audio ou MIDI porte aussi ses propres couloirs, dans l'Éditeur. Les choisir pour un mouvement qui appartient au motif (un filtre qui s'ouvre à chaque tour), et ceux de la piste pour ce qui appartient au morceau. Ils se comptent depuis le contenu du clip, en temps pour un clip MIDI, et tournent avec sa boucle.
 
 ## Dessiner les courbes {#curves}
 Sélectionner avant déplacement, copie ou suppression. Choisir l'interpolation : palier pour commuter, linéaire pour une rampe, lisse/Bézier/B-spline si proposé. Tangentes et pliage modifient le chemin entre les points. Vérifier unités et échelles : fréquence logarithmique, temps et gain avec leurs plages. Annuler suit l'éditeur propriétaire du geste.

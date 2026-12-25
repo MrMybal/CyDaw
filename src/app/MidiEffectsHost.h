@@ -35,8 +35,23 @@ public:
              const engine::MidiEffectsPlan *plan,
              const engine::MidiEffectClock &clock) noexcept {
     const auto effects = plan != nullptr && plan->count > 0;
-    if (!effects && !active_)
+    const auto looked = tap_.wanted() != 0;
+    if (!effects && !active_ && !looked)
       return;
+    if (looked)
+      for (const auto metadata : midi)
+        if (const auto at = metadata.samplePosition - start;
+            metadata.numBytes >= 1 && metadata.numBytes <= 3 && at >= 0 &&
+            at < frames)
+          tap_.add(0, {static_cast<std::uint32_t>(at), metadata.data[0],
+                       static_cast<std::uint8_t>(
+                           metadata.numBytes > 1 ? metadata.data[1] : 0),
+                       static_cast<std::uint8_t>(
+                           metadata.numBytes > 2 ? metadata.data[2] : 0)});
+    if (!effects && !active_) {
+      tap_.advance(static_cast<std::uint32_t>(std::max(0, frames)));
+      return;
+    }
     active_ = effects;
     std::size_t count = 0;
     others_.clear();
@@ -55,7 +70,9 @@ public:
     const auto made =
         chain_.process(in_.data(), count, out_.data(), out_.size(),
                        static_cast<std::uint32_t>(std::max(0, frames)), clock,
-                       effects ? plan : nullptr);
+                       effects ? plan : nullptr, looked ? &tap_ : nullptr);
+    if (looked)
+      tap_.advance(static_cast<std::uint32_t>(std::max(0, frames)));
     midi.clear();
     for (std::size_t index = 0; index < made; ++index) {
       const auto &event = out_[index];
@@ -68,8 +85,13 @@ public:
       midi.addEvent(event.data, event.numBytes, event.samplePosition);
   }
 
+  // What goes through them, for the graph's display.
+  [[nodiscard]] engine::MidiTap &tap() noexcept { return tap_; }
+  [[nodiscard]] const engine::MidiTap &tap() const noexcept { return tap_; }
+
 private:
   engine::MidiEffectChain chain_;
+  engine::MidiTap tap_;
   std::array<engine::MidiEffectEvent, engine::MidiEffectChain::capacity> in_{};
   std::array<engine::MidiEffectEvent, engine::MidiEffectChain::capacity> out_{};
   cydaw::midi::EventBuffer others_;

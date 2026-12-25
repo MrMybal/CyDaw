@@ -1,0 +1,104 @@
+{
+  "format": "CyDAW external synth",
+  "version": 1,
+  "name": "16 controllers (blank)",
+  "description": "CC 16 to 31, to be named after your synth: open the file, or name the knobs in the card.",
+  "parameters": [
+    {
+      "name": "CC 16",
+      "group": "Controllers",
+      "address": "cc/16",
+      "default": 64
+    },
+    {
+      "name": "CC 17",
+      "group": "Controllers",
+      "address": "cc/17",
+      "default": 64
+    },
+    {
+      "name": "CC 18",
+      "group": "Controllers",
+      "address": "cc/18",
+      "default": 64
+    },
+    {
+      "name": "CC 19",
+      "group": "Controllers",
+      "address": "cc/19",
+      "default": 64
+    },
+    {
+      "name": "CC 20",
+      "group": "Controllers",
+      "address": "cc/20",
+      "default": 64
+    },
+    {
+      "name": "CC 21",
+      "group": "Controllers",
+      "address": "cc/21",
+      "default": 64
+    },
+    {
+      "name": "CC 22",
+      "group": "Controllers",
+      "address": "cc/22",
+      "default": 64
+    },
+    {
+      "name": "CC 23",
+      "group": "Controllers",
+      "address": "cc/23",
+      "default": 64
+    },
+    {
+      "name": "CC 24",
+      "group": "Controllers",
+      "address": "cc/24",
+      "default": 64
+    },
+    {
+      "name": "CC 25",
+      "group": "Controllers",
+      "address": "cc/25",
+      "default": 64
+    },
+    {
+      "name": "CC 26",
+      "group": "Controllers",
+      "address": "cc/26",
+      "default": 64
+    },
+    {
+      "name": "CC 27",
+      "group": "Controllers",
+      "address": "cc/27",
+      "default": 64
+    },
+    {
+      "name": "CC 28",
+      "group": "Controllers",
+      "address": "cc/28",
+      "default": 64
+    },
+    {
+      "name": "CC 29",
+      "group": "Controllers",
+      "address": "cc/29",
+      "default": 64
+    },
+    {
+      "name": "CC 30",
+      "group": "Controllers",
+      "address": "cc/30",
+      "default": 64
+    },
+    {
+      "name": "CC 31",
+      "group": "Controllers",
+      "address": "cc/31",
+      "default": 64
+    }
+  ]
+}

@@ -258,6 +258,20 @@ def main() -> int:
         finally:
             close(process)
             server.shutdown()
+
+        # Settings from before the controllers had a folder: beside the others
+        # when they were all put in one place, not on the system's disk.
+        mine = scratch / "Mine"
+        kept = {"soundModels": "Sound Models", "devices": "Devices", "presets": "Presets", "mixes": "Mixes", "foundry": "Foundry",
+                "processings": "Processings"}
+        locations.write_text(json.dumps({"format": "CyDAW Locations", "version": 1, "folders": dict(
+            {key: str(mine / name) for key, name in kept.items()}, cache=str(scratch / "Cache"))}), encoding="utf-8")
+        process = launch(args.exe, environment)
+        try:
+            folders = {item["key"]: item["folder"] for item in need({"cmd": "locations"}, "locations")["locations"]}
+            check(Path(folders["controllers"]) == mine / "Controllers", f"a new folder goes beside the user's ({folders['controllers']})")
+        finally:
+            close(process)
     except Exception as error:  # noqa: BLE001 - reported as a failure
         failures.append(str(error))
         print("FAIL " + str(error), flush=True)

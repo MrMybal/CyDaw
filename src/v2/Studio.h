@@ -110,6 +110,11 @@ struct TrackInput {
     cydaw::base::Text name;
 };
 
+// What the automation published last was made of, of its clips' lanes.
+struct ClipLanesSeen {
+    std::uint64_t signature { 1469598103934665603ull };
+};
+
 struct AudioTrackState {
     cydaw::base::Text name;
     // The launcher's empty slots whose stop was taken off, a bit per scene.
@@ -127,8 +132,7 @@ struct AudioTrackState {
     ParameterLanes parameterLanes;
     // Runtime only: the launcher scene and the arrangement clips its clips'
     // lanes were last published for.
-    int clipLaneScene { -1 };
-    double clipLaneSignature {};
+    ClipLanesSeen clipLanes;
     std::unique_ptr<GraphSlot> graph;
     // The value graph that modulates the track and its assignments, kept as
     // the project stores them.
@@ -187,6 +191,7 @@ struct MidiTrackState {
     int laneHeight { 88 };
     bool automationVisible {};
     ParameterLanes parameterLanes;
+    ClipLanesSeen clipLanes;
     std::unique_ptr<GraphSlot> graph;
 };
 
@@ -199,6 +204,7 @@ namespace project_io {
 class DocumentLoad;
 }
 class MissingFiles;
+class ExternalSynths;
 
 class Studio final : public DeviceHost {
     friend class ModeProcessing;
@@ -442,6 +448,8 @@ public:
     void markDirty() noexcept { dirty_ = true; }
     // "Don't save": the changes are dropped, with their automatic copy.
     void discardChanges();
+    // The hardware synths its instrument tracks play (ExternalSynths.h).
+    [[nodiscard]] ExternalSynths& externalSynths() const noexcept { return *externalSynths_; }
     // What the last load could not bring back (missing audio, plugins…).
     [[nodiscard]] const cydaw::base::TextList& loadWarnings() const noexcept { return loadWarnings_; }
     // Whether a project may start this plug-in by itself: it is in a plug-in
@@ -764,6 +772,17 @@ public:
     // device's own.
     [[nodiscard]] GraphSlot* workshopGraph();
     [[nodiscard]] GraphSlot* workshopRoot();
+    // The cards opened, from the device's own graph down to the one shown.
+    [[nodiscard]] std::vector<std::uint64_t> workshopPath() const;
+    // Where what the workshop shows is played: by the simulator (no track),
+    // or on the track it is linked to; its graph there, and the cards opened
+    // down to the one shown.
+    struct WorkshopPlaying {
+        GraphSlot* root {};
+        std::optional<TrackRef> track;
+        std::vector<std::uint64_t> path;
+    };
+    [[nodiscard]] std::optional<WorkshopPlaying> workshopPlaying();
     // An effect's input and output widths: 1 mono, 2 stereo, up to 8.
     void newWorkshopDevice(bool instrument, const cydaw::base::Text& name, int inputChannels = 2, int outputChannels = 2);
     // The device's audio input and output widths: the chain between takes
@@ -1092,10 +1111,55 @@ public:
     [[nodiscard]] static cydaw::base::File deviceLibraryFolder();
     [[nodiscard]] std::vector<LibraryDevice> libraryDevices() const;
     // A library device put on a track: an effect into its chain, an
-    // instrument as its graph.
+    // instrument in place of the track's, its MIDI cards and its effects kept.
     cydaw::base::Result insertLibraryDevice(const TrackRef& track, const cydaw::base::File& file);
     // To the recycle bin.
     cydaw::base::Result removeLibraryDevice(const cydaw::base::File& file);
+
+    // ---- Functions (StudioFunctions.cpp) ------------------------------------------------------
+    // Cards kept under one name and used in any graph. Every use of one in
+    // the session is the same cards: changed in one place, the others follow,
+    // in one step to undo. The library keeps a copy of its own, in a folder
+    // beside My devices, that only changes when asked.
+    struct Function {
+        cydaw::base::Text key;
+        cydaw::base::Text name;
+        cydaw::base::Text description;
+        cydaw::base::File file; // in the library, when it is there
+        int uses {};            // in the session's graphs
+        bool differs {};        // the library's is not the one used here
+        std::vector<int> inputKinds; // of its sockets (engine::PortKind)
+        std::vector<int> outputKinds;
+    };
+    [[nodiscard]] static cydaw::base::File functionLibraryFolder();
+    [[nodiscard]] std::vector<Function> functions();
+    [[nodiscard]] std::optional<Function> function(const cydaw::base::Text& key);
+    // Cards made one (a device already made: as it is), and kept in the
+    // library. The card in their place; 0 with why not.
+    std::uint64_t createFunction(GraphSlot& slot, const std::vector<std::uint64_t>& nodes, const cydaw::base::Text& name,
+                                 cydaw::base::Text& error);
+    // One put in a graph: the session's own when it is used there, the
+    // library's otherwise. Never inside itself.
+    std::uint64_t insertFunction(GraphSlot& slot, const cydaw::base::Text& key, cydaw::base::Point<float> position,
+                                 cydaw::base::Text& error);
+    cydaw::base::Result saveFunction(const cydaw::base::Text& key);      // the library takes the session's
+    cydaw::base::Result takeLibraryFunction(const cydaw::base::Text& key); // the session takes the library's
+    cydaw::base::Result removeLibraryFunction(const cydaw::base::Text& key);
+    // The function whose cards the workshop shows; empty for anything else.
+    [[nodiscard]] cydaw::base::Text workshopFunction() const;
+    // The card opened there no longer follows the other uses.
+    cydaw::base::Result makeWorkshopFunctionOwn();
+    // Once a frame, before the session's steps are counted: what changed a
+    // function changes its other uses.
+    void followFunctions();
+    // Before a step is taken back: a value still being turned is done.
+    void settleEdits();
+    // The cards of the devices open in the workshop, as the graphs around
+    // them hold them; what changed since is read again there (an undo of the
+    // track, a function taken from the library).
+    using WorkshopContents = std::map<std::uint64_t, std::vector<cydaw::base::Text>>;
+    [[nodiscard]] WorkshopContents workshopContents();
+    void readBackWorkshops(const WorkshopContents& before);
     // Whether a parameter of the track's graph can follow a lane: a card of
     // its chain, a knob inside a module there, or a setting of its
     // instrument's voice (Prisme's, Kick's, a sampler's...).
@@ -1195,6 +1259,7 @@ public:
     // Each tick: a clip with lanes that starts, stops or moves republishes
     // its track's automation.
     void followClipLanes();
+    [[nodiscard]] float panOf(const TrackRef& track) const;
     // Where a clip's lane stands at a place of it (in beats from its start):
     // the first point's value before it, the last one's after it.
     [[nodiscard]] static float masterLaneValueAt(const std::vector<MasterClip::Point>& points, double beats, bool logarithmic);
@@ -1474,6 +1539,7 @@ private:
     struct ModuleEdit {
         cydaw::base::Text key;
         std::unique_ptr<GraphSlot> slot;
+        std::uint64_t node {}; // the card opened, in the graph around it
     };
     struct Workshop {
         std::uint64_t id {};
@@ -1482,6 +1548,7 @@ private:
         std::unique_ptr<GraphSlot> own;
         std::optional<TrackRef> track;
         cydaw::base::Text moduleKey;       // a linked effect: its module in the track's graph
+        std::uint64_t moduleNode {};       // and its card there
         cydaw::base::File file;
         bool unsaved {};
         bool instrument {};
@@ -1495,6 +1562,32 @@ private:
     void forgetDestination(std::uint64_t key);
     std::vector<std::unique_ptr<Workshop>> workshops_;
     Workshop* workshop_ {};
+    // Every graph a function can be used in, wherever it is in the session.
+    void eachGraph(const std::function<void(GraphSlot&)>& visit);
+    struct FunctionsSeen {
+        std::uint64_t serial {};
+        std::map<cydaw::base::Text, cydaw::base::Text> stamps; // by key
+    };
+    std::map<const GraphSlot*, FunctionsSeen> functionsSeen_;
+    std::map<cydaw::base::Text, cydaw::base::Text> functionStamps_; // as used in the session
+    struct FunctionFile {
+        cydaw::base::File file;
+        std::int64_t written {};
+        std::int64_t size {};
+        cydaw::base::Text key;
+        cydaw::base::Text name;
+        cydaw::base::Text description;
+        cydaw::base::Text stamp;
+        cydaw::base::Value document;
+    };
+    std::vector<FunctionFile> functionFiles_;
+    double functionFilesRead_ { -10.0 };
+    // What functions() last answered, and what it was made from.
+    std::vector<Function> functionsListed_;
+    std::uint64_t functionsListedFrom_ {};
+    std::uint64_t functionFilesVersion_ { 1 };
+    void readFunctionFiles(bool now);
+    [[nodiscard]] cydaw::base::Value functionDocument(const cydaw::base::Text& key);
     std::uint64_t nextWorkshopId_ { 1 };
     void openWorkshopTab(Workshop made);
     [[nodiscard]] GraphSlot* rootOf(Workshop& tab);
@@ -1632,6 +1725,7 @@ private:
     cydaw::base::TextList loadWarnings_;
     std::vector<std::string> refusedHosts_;
     std::unique_ptr<MissingFiles> missing_;
+    std::unique_ptr<ExternalSynths> externalSynths_;
     bool allowPluginsOnce_ {};
     // Kept as a setting, one a line; a session that keeps nothing (an
     // automated one) remembers them until it ends.

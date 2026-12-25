@@ -103,7 +103,7 @@ const Table& instrumentTable()
         Table made;
         put(made, "synths", "ambre-synth prism-synth colosse-synth nebuleuse-synth mosaique-synth bronze-synth alliage-synth "
                             "saphir-synth opale-synth onyx-synth jade-synth derive-synth argile-synth quartz-synth tirette-synth "
-                            "poly-sine poly-pluck poly-pad poly-lead poly-keys poly-bass electric-organ ambient-glass percussive-bell");
+                            "external-synth poly-sine poly-pluck poly-pad poly-lead poly-keys poly-bass electric-organ ambient-glass percussive-bell");
         put(made, "drums", "batterie kick-synth silex-synth drum-rack");
         put(made, "samplers", "sampler simple-sampler-instrument nuee-instrument sound-model-synth instrument-layer "
                               "instrument-selector");

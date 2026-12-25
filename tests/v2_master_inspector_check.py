@@ -11,7 +11,7 @@ parser.add_argument('--port',type=int,default=48046)
 args=parser.parse_args()
 args.port = free_port(args.port)
 out=args.output.resolve()/uuid.uuid4().hex;out.mkdir(parents=True,exist_ok=True)
-keys=('cache','devices','pluginExports','presets','mixes','foundry','banks','downloads','companion','aiModels','soundModels','processings')
+keys=('cache','devices','pluginExports','presets','mixes','foundry','banks','downloads','companion','aiModels','soundModels','processings','controllers')
 locations=out/'locations.json';locations.write_text(json.dumps(dict(format='CyDAW Locations',version=1,folders={k:str(out/k) for k in keys})),encoding='utf-8')
 env=dict(os.environ,CYDAW_NO_RECOVERY='1',CYDAW_LOCATIONS_FILE=str(locations),CYDAW_DJ_COLLECTION_FILE=str(out/'dj.json'),CYDAW_DJ_PROCESSING_FILE=str(out/'dj-processing.json'),CYDAW_VIRTUAL_IO_FILE=str(out/'io.json'))
 info=subprocess.STARTUPINFO();info.dwFlags|=subprocess.STARTF_USESHOWWINDOW;info.wShowWindow=0

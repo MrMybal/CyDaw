@@ -8,7 +8,7 @@ kind: guide
 previous: workshop
 next: interface-design
 section: Manuel / Créer des périphériques
-sourceRevision: 9188764fdccc41dc
+sourceRevision: 31f4957bf0bd3992
 ---
 
 ## Vue d’ensemble {#overview}
@@ -39,10 +39,38 @@ Ajouter depuis l'arbre, Tab/recherche ou double-clic. Relier sortie/entrée du b
 | Maj+W, S, A, D / Q | Aligner en haut, en bas, à gauche, à droite / redresser les câbles. |
 | C | Commentaire autour des cartes choisies ; glisser son titre les emporte. |
 | B / S / F2 | Éteindre la carte / l'écouter seule / la renommer. |
+| Ctrl+F | Trouver une carte par son nom, son genre, un réglage, un commentaire ou le nom d'un câble. |
+| P | Garder en vue le signal de la prise ou du câble pointé. |
+| N | Dire un câble par un nom, sans ligne. |
+| A | Ranger les cartes choisies, ou toutes, selon le signal. |
+| Ctrl+Maj+G | Faire une fonction des cartes choisies. |
 
 Le bouton clavier de la barre du graphe rappelle tous ces gestes. Chacun s'annule en un pas avec Ctrl+Z.
 
-Déplacer/zoomer le canevas, cadrer et ranger par les outils. Détails suit la sélection. Entrer dans un graphe imbriqué puis revenir par fil d'Ariane/retour ou Échap. Ctrl+G groupe les cartes ; contrôler les frontières créées.
+Déplacer/zoomer le canevas, cadrer, et ranger avec A les cartes choisies ou tout le graphe. Détails suit la sélection. Entrer dans un graphe imbriqué puis revenir par fil d'Ariane/retour ou Échap. Ctrl+G groupe les cartes ; contrôler les frontières créées.
+
+La recherche (Tab) se fait au clavier seul : les nœuds qui conviennent au câble en main et ceux que vous utilisez le plus viennent d'abord, les flèches parcourent l'arbre, des initiales suffisent (« mr » pour Map Range), Entrée pose le nœud. Dans Ctrl+F, Entrée passe à la carte suivante, Échap ramène où vous étiez, la croix reste sur place.
+
+## Lire un graphe {#reading}
+La couleur d'un en-tête est la famille de la carte ; la forme et la couleur d'une prise sont son genre de signal : ronde pour l'audio (un anneau en stéréo), carrée pour le MIDI, un losange pour une valeur, un triangle pour le transport. Les petites opérations (addition, multiplication, bornes…) sont des cartes compactes qui montrent leur signe.
+
+Une entrée sans câble montre la valeur qu'elle prend : la glisser, ou cliquer pour en écrire une autre. Quand un câble est pointé ou une carte choisie, les câbles qui la concernent ressortent et les autres s'effacent.
+
+Une carte où rien n'arrive le dit juste au-dessus d'elle, comme celle qui ne mène nulle part ; dans une chaîne inachevée, seule la carte où elle commence ou s'arrête le dit. Ni l'une ni l'autre n'est une erreur.
+
+Un long câble peut se dire par un nom (N) : le nom est écrit à ses deux bouts et aucune ligne ne traverse le graphe. Un double-clic sur un nom mène à l'autre bout.
+
+## Voir un signal {#probes}
+Pendant la lecture, laisser le pointeur sur une prise ou un câble : un son montre son niveau et son onde, une valeur son chiffre et ses dernières secondes, le MIDI ses dernières notes. P garde cette lecture en vue à côté de la prise ; la glisser où elle ne gêne pas, P de nouveau ou sa croix pour l'enlever. Les sondes sont gardées avec le périphérique et ne changent rien au son.
+
+Dans un instrument, une carte calculée séparément pour chaque note n'a pas un seul signal à montrer : la sonde le dit. La lire après le mélange des voix.
+
+## Fonctions {#functions}
+Une fonction est un groupe de cartes gardé sous un nom, utilisé où l'on veut, chaque utilisation étant les mêmes cartes. Choisir les cartes et faire Ctrl+Maj+G. La fonction est gardée dans la bibliothèque et se trouve sous Fonctions dans la recherche de nœuds, pour tous les graphes et tous les projets.
+
+Un double-clic l'ouvre sur place ; le fil d'Ariane, ou Échap, ramène. Un bandeau dit combien d'utilisations changent avec elle. **Faire de celle-ci la sienne** détache celle que vous avez ouverte : elle garde ses cartes et ne suit plus les autres. L'onglet E/S nomme ce que la fonction reçoit et donne, ajoute des prises et les met en ordre.
+
+Un projet garde sa propre copie des fonctions qu'il utilise : il s'ouvre et sonne pareil quoi que soit devenue la bibliothèque. Quand les deux diffèrent, choisir entre **Mettre à jour la bibliothèque** et **Reprendre celle de la bibliothèque**.
 
 ## Modifier pendant la lecture {#live}
 Le graphe se modifie sans arrêter le son. Un câble ajouté, coupé ou déplacé passe en fondu de 20 ms ; ce qui n'a pas changé continue, avec ses échos, ses enveloppes et ses notes tenues. Si un changement rend le graphe impossible à jouer, le son d'avant continue : la carte en cause est entourée de rouge et la barre dit pourquoi. Une carte entourée d'orange ne fait pas d'erreur, mais plus rien n'arrive à la sortie.

@@ -1,0 +1,195 @@
+{
+  "format": "CyDAW controller",
+  "version": 1,
+  "name": "16n Faderbank",
+  "description": "Sixteen faders as they are set when built: CC 32 to 47 on channel 1. The volumes of the first sixteen tracks.",
+  "document": {
+    "title": "16n Faderbank wiki, User Guide",
+    "url": "https://github.com/16n-faderbank/16n/wiki/User-Guide"
+  },
+  "ports": [
+    "16n"
+  ],
+  "device": {
+    "controls": [
+      {
+        "id": "fader-1",
+        "name": "Fader 1",
+        "kind": "fader",
+        "address": "cc/1/32",
+        "feedback": ""
+      },
+      {
+        "id": "fader-2",
+        "name": "Fader 2",
+        "kind": "fader",
+        "address": "cc/1/33",
+        "feedback": ""
+      },
+      {
+        "id": "fader-3",
+        "name": "Fader 3",
+        "kind": "fader",
+        "address": "cc/1/34",
+        "feedback": ""
+      },
+      {
+        "id": "fader-4",
+        "name": "Fader 4",
+        "kind": "fader",
+        "address": "cc/1/35",
+        "feedback": ""
+      },
+      {
+        "id": "fader-5",
+        "name": "Fader 5",
+        "kind": "fader",
+        "address": "cc/1/36",
+        "feedback": ""
+      },
+      {
+        "id": "fader-6",
+        "name": "Fader 6",
+        "kind": "fader",
+        "address": "cc/1/37",
+        "feedback": ""
+      },
+      {
+        "id": "fader-7",
+        "name": "Fader 7",
+        "kind": "fader",
+        "address": "cc/1/38",
+        "feedback": ""
+      },
+      {
+        "id": "fader-8",
+        "name": "Fader 8",
+        "kind": "fader",
+        "address": "cc/1/39",
+        "feedback": ""
+      },
+      {
+        "id": "fader-9",
+        "name": "Fader 9",
+        "kind": "fader",
+        "address": "cc/1/40",
+        "feedback": ""
+      },
+      {
+        "id": "fader-10",
+        "name": "Fader 10",
+        "kind": "fader",
+        "address": "cc/1/41",
+        "feedback": ""
+      },
+      {
+        "id": "fader-11",
+        "name": "Fader 11",
+        "kind": "fader",
+        "address": "cc/1/42",
+        "feedback": ""
+      },
+      {
+        "id": "fader-12",
+        "name": "Fader 12",
+        "kind": "fader",
+        "address": "cc/1/43",
+        "feedback": ""
+      },
+      {
+        "id": "fader-13",
+        "name": "Fader 13",
+        "kind": "fader",
+        "address": "cc/1/44",
+        "feedback": ""
+      },
+      {
+        "id": "fader-14",
+        "name": "Fader 14",
+        "kind": "fader",
+        "address": "cc/1/45",
+        "feedback": ""
+      },
+      {
+        "id": "fader-15",
+        "name": "Fader 15",
+        "kind": "fader",
+        "address": "cc/1/46",
+        "feedback": ""
+      },
+      {
+        "id": "fader-16",
+        "name": "Fader 16",
+        "kind": "fader",
+        "address": "cc/1/47",
+        "feedback": ""
+      }
+    ]
+  },
+  "assignments": [
+    {
+      "control": "fader-1",
+      "target": "strip/1/volume"
+    },
+    {
+      "control": "fader-2",
+      "target": "strip/2/volume"
+    },
+    {
+      "control": "fader-3",
+      "target": "strip/3/volume"
+    },
+    {
+      "control": "fader-4",
+      "target": "strip/4/volume"
+    },
+    {
+      "control": "fader-5",
+      "target": "strip/5/volume"
+    },
+    {
+      "control": "fader-6",
+      "target": "strip/6/volume"
+    },
+    {
+      "control": "fader-7",
+      "target": "strip/7/volume"
+    },
+    {
+      "control": "fader-8",
+      "target": "strip/8/volume"
+    },
+    {
+      "control": "fader-9",
+      "target": "strip/9/volume"
+    },
+    {
+      "control": "fader-10",
+      "target": "strip/10/volume"
+    },
+    {
+      "control": "fader-11",
+      "target": "strip/11/volume"
+    },
+    {
+      "control": "fader-12",
+      "target": "strip/12/volume"
+    },
+    {
+      "control": "fader-13",
+      "target": "strip/13/volume"
+    },
+    {
+      "control": "fader-14",
+      "target": "strip/14/volume"
+    },
+    {
+      "control": "fader-15",
+      "target": "strip/15/volume"
+    },
+    {
+      "control": "fader-16",
+      "target": "strip/16/volume"
+    }
+  ]
+}

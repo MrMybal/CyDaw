@@ -2692,6 +2692,45 @@ double presentationParameter(const ModuleInterfaceState &state,
   return found != state.parameters.end() ? found->value : fallback;
 }
 } // namespace
+namespace {
+// How a class's cable is drawn, written only when it is not a plain line.
+void writeCableLook(cydaw::base::Object &value,
+                    const std::vector<base::Point<float>> &points,
+                    const cydaw::base::Text &link) {
+  if (link.isNotEmpty())
+    value.setProperty("link", link);
+  if (points.empty())
+    return;
+  cydaw::base::Array<cydaw::base::Value> route;
+  for (const auto point : points) {
+    auto at = cydaw::base::Object::Ptr(new cydaw::base::Object());
+    at->setProperty(jsonKeys::x, point.x);
+    at->setProperty(jsonKeys::y, point.y);
+    route.add(cydaw::base::Value(at.get()));
+  }
+  value.setProperty(jsonKeys::routing, route);
+}
+void readCableLook(const cydaw::base::Object &value,
+                   std::vector<base::Point<float>> &points,
+                   cydaw::base::Text &link) {
+  link = value.getProperty("link").toString().substring(0, 48);
+  points.clear();
+  if (const auto *route = value.getProperty(jsonKeys::routing).getArray())
+    for (const auto &item : *route)
+      if (const auto *at = item.getDynamicObject(); points.size() < 64 && at)
+        if (const base::Point<float> point{
+                static_cast<float>(
+                    static_cast<double>(at->getProperty(jsonKeys::x))),
+                static_cast<float>(
+                    static_cast<double>(at->getProperty(jsonKeys::y)))};
+            std::isfinite(point.x) && std::isfinite(point.y))
+          points.push_back(point);
+}
+bool notEmptyList(const cydaw::base::Value &value) {
+  const auto *list = value.getArray();
+  return list != nullptr && !list->isEmpty();
+}
+} // namespace
 void GraphDocument::applyTranslatedTitles() {
   // The labels below change, so the cached members fingerprint no longer
   // describes what is on screen.
@@ -2888,6 +2927,8 @@ cydaw::base::Value GraphDocument::serialise() const {
       routingValues.add(cydaw::base::Value(routing.get()));
     }
     value->setProperty(jsonKeys::routing, routingValues);
+    if (connection.link.isNotEmpty())
+      value->setProperty("link", connection.link);
     connectionValues.add(cydaw::base::Value(value.get()));
   }
   root->setProperty(jsonKeys::connections, connectionValues);
@@ -2907,6 +2948,8 @@ cydaw::base::Value GraphDocument::serialise() const {
     commentValues.add(cydaw::base::Value(value.get()));
   }
   root->setProperty(jsonKeys::comments, commentValues);
+  if (const auto probes = serialiseProbes(); notEmptyList(probes))
+    root->setProperty("probes", probes);
 
   cydaw::base::Array<cydaw::base::Value> moduleValues;
   for (const auto &module : savedModules_) {
@@ -3002,9 +3045,14 @@ cydaw::base::Value GraphDocument::serialise() const {
         link->setProperty("mode", static_cast<int>(connection.mode));
         link->setProperty("amount", static_cast<double>(connection.amount));
       }
+      writeCableLook(*link, connection.routingPoints, connection.link);
       links.add(cydaw::base::Value(link.get()));
     }
     moduleValue->setProperty(jsonKeys::connections, links);
+    if (notEmptyList(module.commentsJson))
+      moduleValue->setProperty(jsonKeys::comments, module.commentsJson);
+    if (notEmptyList(module.probesJson))
+      moduleValue->setProperty("probes", module.probesJson);
     moduleValue->setProperty(jsonKeys::interface,
                              serialiseModuleInterface(module.interfaceState));
     // Remember what this class serialises to. A class the editor built
@@ -4989,8 +5037,13 @@ void GraphDocument::restore(const cydaw::base::Value &state) {
             module.connections.back().amount = static_cast<float>(
                 static_cast<double>(link->getProperty("amount")));
           }
+          if (const auto *link = linkValue.getDynamicObject(); link != nullptr)
+            readCableLook(*link, module.connections.back().routingPoints,
+                          module.connections.back().link);
         }
       }
+      module.commentsJson = object->getProperty(jsonKeys::comments);
+      module.probesJson = object->getProperty("probes");
       if (!hasPortMetadata)
         inferModulePorts(module);
       const auto interfaceValue = object->getProperty(jsonKeys::interface);
@@ -5266,6 +5319,8 @@ void GraphDocument::restore(const cydaw::base::Value &state) {
         }
         if (connected && schemaVersion >= 24) {
           auto &restoredConnection = connections_.back();
+          restoredConnection.link =
+              link->getProperty("link").toString().substring(0, 48);
           if (const auto *routing =
                   link->getProperty(jsonKeys::routing).getArray())
             for (const auto &routeValue : *routing)
@@ -5318,6 +5373,7 @@ void GraphDocument::restore(const cydaw::base::Value &state) {
           comments_.push_back(std::move(comment));
           highestCommentId = std::max(highestCommentId, id);
         }
+  restoreProbes(root->getProperty("probes"));
   nextCommentId_ = std::max<std::uint64_t>(
       highestCommentId + 1,
       root->hasProperty(jsonKeys::nextCommentId)
@@ -9585,6 +9641,7 @@ GraphDocument::moduleGraphState(const SavedModule &module) const {
       value->setProperty("mode", static_cast<int>(connection.mode));
       value->setProperty("amount", static_cast<double>(connection.amount));
     }
+    writeCableLook(*value, connection.routingPoints, connection.link);
     links.add(cydaw::base::Value(value.get()));
   }
   root->setProperty(jsonKeys::nodes, nodeValues);
@@ -9624,7 +9681,14 @@ GraphDocument::moduleGraphState(const SavedModule &module) const {
   // Not the parent graph's: its notes and where its view was would show
   // inside the device (and be saved with it to the library).
   root->setProperty(jsonKeys::comments,
-                    cydaw::base::Array<cydaw::base::Value>{});
+                    notEmptyList(module.commentsJson)
+                        ? module.commentsJson
+                        : cydaw::base::Value(
+                              cydaw::base::Array<cydaw::base::Value>{}));
+  if (notEmptyList(module.probesJson))
+    root->setProperty("probes", module.probesJson);
+  else
+    root->removeProperty("probes");
   for (const auto &key :
        {jsonKeys::viewCentreX, jsonKeys::viewCentreY, jsonKeys::viewAnchorNode,
         jsonKeys::viewAnchorDX, jsonKeys::viewAnchorDY})
@@ -9837,6 +9901,17 @@ void GraphDocument::applyModuleGraphState(const cydaw::base::Text &moduleKey,
             parsed.connections[index].amount = static_cast<float>(
                 static_cast<double>(link->getProperty("amount")));
           }
+      if (const auto *values =
+              object->getProperty(jsonKeys::connections).getArray();
+          values != nullptr && static_cast<std::size_t>(values->size()) ==
+                                   parsed.connections.size())
+        for (std::size_t index = 0; index < parsed.connections.size(); ++index)
+          if (const auto *link =
+                  (*values)[static_cast<int>(index)].getDynamicObject())
+            readCableLook(*link, parsed.connections[index].routingPoints,
+                          parsed.connections[index].link);
+      parsed.commentsJson = object->getProperty(jsonKeys::comments);
+      parsed.probesJson = object->getProperty("probes");
       if (!hasPortMetadata)
         inferModulePorts(parsed);
       if (const auto interfaceValue = object->getProperty(jsonKeys::interface);
@@ -9958,6 +10033,7 @@ void GraphDocument::applyModuleGraphState(const cydaw::base::Text &moduleKey,
           links.back().amount = static_cast<float>(
               static_cast<double>(object->getProperty("amount")));
         }
+        readCableLook(*object, links.back().routingPoints, links.back().link);
       }
     }
   }
@@ -9996,6 +10072,8 @@ void GraphDocument::applyModuleGraphState(const cydaw::base::Text &moduleKey,
         module->tags.addIfNotAlreadyThere(cleaned, true);
   module->nodes = std::move(children);
   module->connections = std::move(links);
+  module->commentsJson = root->getProperty(jsonKeys::comments);
+  module->probesJson = root->getProperty("probes");
   if (const auto presentation = root->getProperty(jsonKeys::presentation);
       presentation.getDynamicObject() != nullptr)
     module->interfaceState = restoreModuleInterface(presentation);
@@ -10152,6 +10230,9 @@ void GraphDocument::applyModuleGraphState(const cydaw::base::Text &moduleKey,
           child.interfaceState = reconcileInstance(
               child.id, child.interfaceState, child.interfaceLayoutOverridden);
         }
+  // A socket it no longer has takes its cables with it.
+  if (structureChanged)
+    (void)dropLostCables();
   synchroniseGraphInterface();
   ;
   applyingModuleGraphState_ = false;
@@ -11693,6 +11774,10 @@ template <typename Ports> cydaw::base::Value remotePorts(const Ports &ports) {
     entry->setProperty("type", remotePortTypeName(port.type));
     entry->setProperty("input", port.input);
     entry->setProperty("channels", static_cast<int>(port.channels));
+    // What it takes with no cable in it.
+    if constexpr (requires { port.defaultValue; })
+      if (port.input && port.type == cydaw::graph::PortType::value)
+        entry->setProperty("value", port.defaultValue);
     out.add(cydaw::base::Value(entry));
   }
   return out;
@@ -11894,8 +11979,8 @@ void GraphDocument::notifyLayoutChanged(const char *origin) {
   // What only changes the drawing leaves the sound alone (a group is as its
   // edits were).
   static constexpr std::string_view drawn[] = {
-      "v2-move", "v2-comment", "v2-cable-points", "v2-collapse",
-      "v2-group"};
+      "v2-move",  "v2-comment", "v2-cable-points", "v2-collapse",
+      "v2-group", "v2-probe",   "v2-cable-link"};
   if (std::ranges::find(drawn, std::string_view(origin)) == std::end(drawn))
     ++editorShapeSerial_;
   // Told once, when the group of edits closes.

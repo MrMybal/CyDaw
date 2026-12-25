@@ -162,7 +162,7 @@ pistes. Un extrait tiré d’un master par `sourceJobId` garde sa fréquence.
 | Commande | Usage |
 |---|---|
 | `missing_files` | Sons, plug-ins et serveurs que le projet ne trouve pas : `list`, `retry`, `locate`, `search`, `stop`, `allow_server`, `start` |
-| `arrangement_edit` | Copier, couper, coller, dupliquer, scinder, supprimer ou rogner plusieurs clips audio et MIDI |
+| `arrangement_edit` | Copier, couper, coller, dupliquer, scinder, supprimer, rogner, répéter, étirer, décaler le contenu ou consolider plusieurs clips audio et MIDI |
 | `question` | Lire la question affichée par CyDaw (travail non enregistré) et y répondre |
 | `audio_settings`, `set_audio_device` | Surcharges, carte son débranchée, rendu parallèle (`parallelRendering`), décalage d’enregistrement (`recordingOffsetMs`, de -500 à 500) |
 
