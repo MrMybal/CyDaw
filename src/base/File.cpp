@@ -21,6 +21,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <cydaw/base/Process.h>
+#endif
 #endif
 namespace cydaw::base {
 namespace {
@@ -917,6 +920,14 @@ bool File::moveToTrash() const {
   op.pFrom = from.c_str();
   op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
   return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+#elif defined(__linux__)
+  if (path_.empty() || !exists())
+    return false;
+  // Let GIO keep the original location and restore metadata. Never unlink
+  // the file when the desktop has no trash service for this volume.
+  ChildProcess trash;
+  return trash.start(TextList{"/usr/bin/gio", "trash", "--", getFullPathName()}, 0) &&
+         trash.waitForProcessToFinish(-1) && trash.getExitCode() == 0;
 #else
   return false; // A platform without a trash service must preserve the file.
 #endif

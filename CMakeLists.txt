@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(CyDAW VERSION 0.79.3 LANGUAGES C CXX)
+project(CyDAW VERSION 0.79.4 LANGUAGES C CXX)
 
 # Link-time optimisation is what actually sets the edit-build-run cycle here:
 # measured on this tree, touching an 88-line source file cost 33.7 s, of which

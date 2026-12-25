@@ -2,6 +2,17 @@
 
 [Back to README](README.md) · [Français](VERSION.fr.md)
 
+## 0.79.4 · Alpha · Windows and Linux
+
+- Open clips in separate windows, automate MIDI clips and route a hardware synth’s audio back to its instrument track.
+- Edit a graph during playback. Turn a group of nodes into a reusable function.
+- Find sounds, presets, instruments and models in one library, with 76 new sound effects presets.
+- Open M4A, AAC and WMA files. Offline exports wait for samples to load. This release also improves timing and project recovery.
+- The assistant, CLI and native MCP now share 64 functions in 15 categories. The 14 additions cover MIDI clips and notes, automation, graph editing, device parameters, samplers, master gain, project copies and offline renders. Keep the render job ID to check progress after reconnecting or to cancel the render.
+- The Python MCP bridge now offers 173 commands, including hardware synth control and multi-clip editing.
+
+[Release and downloads](https://github.com/MrMybal/CyDaw/releases/tag/v0.79.4).
+
 ## 0.79.3 · Alpha · Windows and Linux
 
 - CyMCPSDK 0.8.0, with 50 application functions discoverable on demand across 13 categories.

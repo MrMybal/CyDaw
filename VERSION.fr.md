@@ -2,6 +2,17 @@
 
 [Retour au README](README.fr.md) · [English](VERSION.md)
 
+## 0.79.4 · Alpha · Windows et Linux
+
+- Ouvrez les clips dans des fenêtres séparées, automatisez les clips MIDI et ramenez le son d’un synthétiseur matériel sur sa piste instrument.
+- Modifiez un graphe pendant la lecture et transformez un groupe de nœuds en fonction réutilisable.
+- Retrouvez sons, préréglages, instruments et modèles dans une seule bibliothèque, avec 76 nouveaux préréglages de bruitages.
+- Ouvrez les fichiers M4A, AAC et WMA. Les exports hors ligne attendent le chargement des échantillons. Cette version améliore aussi la précision temporelle et la récupération des projets.
+- L’assistant, la ligne de commande et le serveur MCP natif partagent désormais 64 fonctions dans 15 catégories. Les 14 ajouts couvrent les clips et notes MIDI, l’automation, les graphes, les paramètres, les échantillonneurs, le gain du master, les copies de projet et les rendus hors ligne. Conservez l’identifiant du rendu pour en reprendre le suivi après une reconnexion ou l’annuler.
+- La passerelle MCP Python propose désormais 173 commandes, dont le pilotage des synthétiseurs matériels et l’édition de plusieurs clips à la fois.
+
+[Version et téléchargements](https://github.com/MrMybal/CyDaw/releases/tag/v0.79.4).
+
 ## 0.79.3 · Alpha · Windows et Linux
 
 - CyMCPSDK 0.8.0, avec 50 fonctions applicatives découvrables à la demande dans 13 catégories.

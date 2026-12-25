@@ -27,6 +27,7 @@ class PackageTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         for name in ('CMakeLists.txt', 'LICENSE', 'README.md', 'README.fr.md', 'VERSION.md', 'VERSION.fr.md',
                      'docs/V2_TEST_BUILD.md',
+                     'content/controllers/Profiles/mackie-control.json', 'content/controllers/Synths/midi-standard.json',
                      'content/factory/catalogue.json', 'build/CyDAW 2.exe', 'build/CyDAWPluginWorker.exe',
                      'build/fonts/Roboto-Medium.ttf', 'build/fonts/Cousine-Regular.ttf',
                      'build/i18n/en.json', 'build/Licenses/FFmpeg/LICENSE-LGPL-3.0.txt',
@@ -72,6 +73,8 @@ class PackageTests(unittest.TestCase):
             self.assertTrue(any(n.endswith('/avcodec-1.dll') for n in names))
             self.assertTrue(any(n.endswith('/Licenses/FFmpeg/sources/ffmpeg.tar.gz') for n in names))
             self.assertTrue(any(n.endswith('/ControlPlugins/Gamepads.cyctl') for n in names))
+            self.assertTrue(any(n.endswith('/Controllers/Profiles/mackie-control.json') for n in names))
+            self.assertTrue(any(n.endswith('/Controllers/Synths/midi-standard.json') for n in names))
             self.assertTrue(any(n.endswith('/Licenses/CyUI/LICENSE') for n in names))
             self.assertTrue(any(n.endswith('/Licenses/CyModelHub/LICENSE-MIT') for n in names))
             self.assertTrue(any(n.endswith('/Licenses/CyUI/third_party/jetbrains-mono/OFL.txt') for n in names))

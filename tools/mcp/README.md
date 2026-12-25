@@ -23,8 +23,8 @@ Le test `cydaw2_assistant` vérifie aussi l’annonce et `probe_local_mcp` ;
 `tests/v2_assistant_check.py` accepte `--hub <CyMCPHubMcp.exe>` pour vérifier
 la détection par scan dans une configuration isolée.
 
-Le serveur natif expose désormais les cinq outils du ToolGateway : découverte,
-schémas à la demande, appel et ressources. `view:"categories"` expose les comptes
+Le serveur natif propose 64 fonctions dans 15 catégories. Les cinq outils de la passerelle standard couvrent la découverte,
+les schémas à la demande, les appels, la lecture et le filtrage des ressources. `view:"categories"` expose les comptes
 et `category` limite la recherche. Les fonctions métier utilisent des préfixes
 (`tracks.list_tracks`, `session.set_tempo`, `workshop.control`, etc.).
 `cydawctl call/describe` accepte encore les noms historiques.
@@ -161,6 +161,7 @@ pistes. Un extrait tiré d’un master par `sourceJobId` garde sa fréquence.
 
 | Commande | Usage |
 |---|---|
+| `external_synth` | Choisir le port et le canal MIDI, régler le retour audio et la latence du synthétiseur matériel |
 | `missing_files` | Sons, plug-ins et serveurs que le projet ne trouve pas : `list`, `retry`, `locate`, `search`, `stop`, `allow_server`, `start` |
 | `arrangement_edit` | Copier, couper, coller, dupliquer, scinder, supprimer, rogner, répéter, étirer, décaler le contenu ou consolider plusieurs clips audio et MIDI |
 | `question` | Lire la question affichée par CyDaw (travail non enregistré) et y répondre |
@@ -204,6 +205,8 @@ et la courbe après réouverture.
 
 ## Outils
 
+La passerelle Python propose 173 commandes. Le tableau présente les usages courants.
+
 | Outil | Rôle |
 |---|---|
 | `launch` | Lance CyDAW s'il est fermé |
@@ -223,6 +226,7 @@ et la courbe après réouverture.
 | `export_mix` | Export WAV du master (attend la fin par défaut) |
 | `new_project`, `quit` | Projet vide ; fermer le DAW |
 | `remove_track` | Supprime une piste MIDI (les pistes audio ne se suppriment pas dans l'application) |
+| `graph_edit` | Inspecter et recâbler un graphe pendant la lecture, ou gérer ses fonctions réutilisables |
 | `get_track_graph`, `remove_device` | Lire le graphe d'une piste, retirer un nœud |
 | `update_notes`, `remove_notes`, `set_midi_clip`, `remove_clip` | Éditer les notes et les clips |
 | `list_audio_clips`, `add_audio_clip`, `move_audio_clip`, `duplicate_audio_clip` | Clips audio dans l'arrangement |

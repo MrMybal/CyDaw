@@ -39,6 +39,7 @@ def release(engine, build, output, engine_archive, engine_source, previous=None)
         shutil.copy2(build/'AssistantGuide.md',payload/'AssistantGuide.md')
         for name in ('fonts','i18n','tools','Licenses','JSFX','Documentation','ControlPlugins'):
             if (build/name).is_dir():shutil.copytree(build/name,payload/name,ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
+        shutil.copytree(ROOT/'content/controllers',payload/'Controllers')
         factory=ROOT/'content/factory'
         if not (factory/'catalogue.json').is_file():raise ValueError('Missing factory catalogue')
         shutil.copytree(factory,payload/'Factory',ignore=shutil.ignore_patterns('*.flac','*.wav','Sound Models'))

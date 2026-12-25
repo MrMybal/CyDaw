@@ -7,7 +7,7 @@ kind: guide
 previous: sync
 next:
 section: Manuel / Connexions et assistance
-sourceRevision: 4712db96d1e49ab5
+sourceRevision: 142271f15f169a0f
 ---
 
 ## Ouvrir l’assistant {#overview}
@@ -49,7 +49,7 @@ Sans `--port`, le CLI peut afficher les schémas et interroger le catalogue d’
 
 Fournir les arguments en JSON, avec `-` pour l’entrée standard ou `@CHEMIN` pour un fichier JSON UTF-8. Les résultats sont écrits sur stdout et les erreurs sur stderr avec un code de sortie non nul. `--version` indique la version et la révision source du SDK.
 
-Le chat, le CLI et le serveur MCP utilisent le même catalogue. MCP expose cinq outils de passerelle : recherche, schéma, appel, lecture de ressources et grep natif. Commencer par `cy_tools_search`, charger le schéma nécessaire avec `cy_tools_describe`, puis appeler la fonction avec `cy_tools_call`. `{"view":"categories"}` donne les nombres de fonctions et `{"category":"tracks"}` limite la recherche à une catégorie. Les noms portent des préfixes, par exemple `tracks.list_tracks`, `session.set_tempo` et `workshop.control`. La console accepte encore les anciens noms avec `call` et `describe`. Un profil contrôlé permet les consultations comme `{"action":"status"}` lorsque les modifications sont désactivées. Ouvrir un espace de travail ou sélectionner un onglet compte comme une modification.
+Le chat, le CLI et le serveur MCP natif partagent 64 fonctions réparties en 15 catégories. Les cinq outils de la passerelle standard permettent de rechercher, décrire et appeler les fonctions, de lire les ressources et de filtrer les résultats. Commencer par `cy_tools_search`, charger le schéma nécessaire avec `cy_tools_describe`, puis appeler la fonction avec `cy_tools_call`. `{"view":"categories"}` donne les nombres de fonctions et `{"category":"tracks"}` limite la recherche à une catégorie. Les noms portent des préfixes, par exemple `tracks.list_tracks`, `session.set_tempo` et `workshop.control`. La console accepte encore les anciens noms avec `call` et `describe`. Un profil contrôlé permet les consultations comme `{"action":"status"}` lorsque les modifications sont désactivées. Ouvrir un espace de travail ou sélectionner un onglet compte comme une modification.
 
 Pour un résultat volumineux, fournir `grep:{text,limit:2,context_lines:1}` à `cy_tools_call`. Poursuivre avec `cy_resources_grep`, le `resource.uri` et le `nextCursor` retournés, en conservant les options de recherche. L’application conserve le résultat : ne pas réexécuter la commande pour obtenir une autre page.
 
@@ -85,9 +85,11 @@ L’application écoute sur `127.0.0.1` ; `--control-port=N` change le port et `
 ## Agir sur une session {#workflow}
 Commencer par consulter le projet, le mode actif et le transport. Demander au client de créer ou sélectionner une piste, d’ajouter un instrument ou un effet, puis d’ajuster le paramètre voulu. Employer les identifiants de piste/nœud renvoyés plutôt que de confondre position visuelle et identité. Confirmer la destination du rendu avant `export_mix`.
 
+Utiliser `graph.graph_edit` pour inspecter ou recâbler un graphe pendant la lecture. Pour exporter un mixage, appeler `render.render_arrangement` une seule fois et conserver le `jobId` renvoyé. Après une reconnexion, le transmettre à `render.render_status` pour suivre le rendu ou à `render.cancel_render` pour l’arrêter.
+
 `render_arrangement` écrit par défaut un WAV à 48 kHz et 24 bits. L’extension de `path` choisit entre WAV, FLAC, AIFF et OGG. `sampleRate` va de 44100 à 192000. `bitsPerSample` accepte 16, 24 ou, en WAV seulement, 32 (virgule flottante). Pour un fichier par piste, utiliser `stems: true` avec un dossier existant et `format`. `render_status` confirme le format, la fréquence et la résolution une fois les fichiers vérifiés.
 
-`foundry` et `cinema` refusent `close` pour une session non enregistrée. L’enregistrer d’abord, ou passer `discard: true` pour abandonner les modifications. La passerelle Python propose aussi `missing_files` pour retrouver les sons et plug-ins manquants d’un projet, `arrangement_edit` pour copier, coller, scinder ou rogner plusieurs clips, et `question` pour lire la confirmation affichée et y répondre.
+`foundry` et `cinema` refusent `close` pour une session non enregistrée. L’enregistrer d’abord, ou passer `discard: true` pour abandonner les modifications. La passerelle Python possède son propre catalogue de 173 commandes. Utiliser `external_synth` pour configurer la sortie MIDI et le retour audio d’un synthétiseur matériel. La passerelle propose aussi `missing_files` pour retrouver les sons et plug-ins manquants d’un projet, `arrangement_edit` pour copier, coller, scinder ou rogner plusieurs clips, et `question` pour lire la confirmation affichée et y répondre.
 
 Par exemple, demander au chat de lister les bus et sous-pistes de la session Cinéma ouverte. La commande CLI équivalente en lecture seule est `cinema` avec `action: status`. Utiliser `dj`, `foundry` ou `workshop` avec la même action pour consulter ces espaces. Pour lire le graphe du périphérique actif de l’Atelier, utiliser `get_track_graph` avec `track: workshop`.
 

@@ -7,7 +7,7 @@ kind: guide
 previous: sync
 next:
 section: Manual / Connections and assistance
-revision: 4712db96d1e49ab5
+revision: 142271f15f169a0f
 ---
 
 ## Open the assistant {#overview}
@@ -49,7 +49,7 @@ Without `--port`, the CLI can show schemas and query the factory effect catalogu
 
 Pass inline JSON, `-` for standard input, or `@PATH` for a UTF-8 JSON file. Results go to stdout. Errors go to stderr with a nonzero exit code. `--version` shows the SDK version and source revision.
 
-The chat, CLI and MCP server use the same catalogue. MCP exposes five gateway tools: search, describe, call, resource read and native grep. Search first with `cy_tools_search`, then load the required schema with `cy_tools_describe` and invoke it with `cy_tools_call`. Use `{"view":"categories"}` for function counts or `{"category":"tracks"}` to search one category. Functions have prefixes such as `tracks.list_tracks`, `session.set_tempo` and `workshop.control`. The console still accepts earlier names with `call` and `describe`. Under a controlled profile, a pure read such as `{"action":"status"}` remains available with session edits disabled. Opening a workspace or selecting a tab counts as an edit.
+The chat, CLI and native MCP server share 64 functions in 15 categories. The standard gateway offers five tools to search, describe and call functions, read resources and filter results. Search first with `cy_tools_search`, then load the required schema with `cy_tools_describe` and invoke it with `cy_tools_call`. Use `{"view":"categories"}` for function counts or `{"category":"tracks"}` to search one category. Functions have prefixes such as `tracks.list_tracks`, `session.set_tempo` and `workshop.control`. The console still accepts earlier names with `call` and `describe`. Under a controlled profile, a pure read such as `{"action":"status"}` remains available with session edits disabled. Opening a workspace or selecting a tab counts as an edit.
 
 For large command results, pass `grep:{text,limit:2,context_lines:1}` in `cy_tools_call`. Continue reading with `cy_resources_grep`, the returned `resource.uri` and `nextCursor`, preserving the search options. The application retains the result; do not execute the command again for another page.
 
@@ -85,9 +85,11 @@ The application listens on `127.0.0.1`; `--control-port=N` changes the port and 
 ## Operate a session {#workflow}
 Start by checking the project, active workspace and transport. Ask the client to create or select a track, add an instrument or effect, then adjust the intended parameter. Use the returned track/node IDs rather than assuming a track’s visual position is its identity. Confirm a render’s destination before calling `export_mix`.
 
+Use `graph.graph_edit` to inspect or rewire a graph during playback. To export a mix, call `render.render_arrangement` once and keep the returned `jobId`. After reconnecting, pass it to `render.render_status` to check progress or to `render.cancel_render` to stop the job.
+
 `render_arrangement` writes a 48 kHz, 24-bit WAV by default. The extension of `path` selects WAV, FLAC, AIFF or OGG. `sampleRate` ranges from 44100 to 192000. `bitsPerSample` accepts 16, 24 or, in a WAV only, 32 (floating point). For one file per track, use `stems: true` with an existing folder and `format`. `render_status` confirms the format, rate and resolution once the files are verified.
 
-`foundry` and `cinema` refuse to `close` a session that is not saved. Save it first, or pass `discard: true` to lose the changes. The Python bridge also offers `missing_files` to find a project’s missing sounds and plug-ins, `arrangement_edit` to copy, paste, split or trim several clips, and `question` to read and answer the confirmation on screen.
+`foundry` and `cinema` refuse to `close` a session that is not saved. Save it first, or pass `discard: true` to lose the changes. The Python bridge has its own catalogue of 173 commands. Use `external_synth` to configure the MIDI output and audio return of a hardware synth. The bridge also offers `missing_files` to find a project’s missing sounds and plug-ins, `arrangement_edit` to copy, paste, split or trim several clips, and `question` to read and answer the confirmation on screen.
 
 For example, ask the chat to list the buses and subtracks in the open Cinema session. The equivalent read-only CLI call is `cinema` with `action: status`. Use `dj`, `foundry` or `workshop` with the same action to inspect those workspaces. To inspect the active Workshop device graph, use `get_track_graph` with `track: workshop`.
 

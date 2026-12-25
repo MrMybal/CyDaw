@@ -26,7 +26,7 @@ import sys
 import time
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
-SERVER_INFO = {"name": "cydaw", "version": "0.77.0"}
+SERVER_INFO = {"name": "cydaw", "version": "0.79.4"}
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("CYDAW_CONTROL_PORT", "47820"))
 HERE = os.path.dirname(os.path.abspath(__file__))

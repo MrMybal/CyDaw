@@ -100,6 +100,7 @@ def package(build, output, alpha=False):
             if source.is_dir():
                 shutil.copytree(source, stage / folder, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
         shutil.copytree(build / 'Documentation', stage / 'Documentation')
+        shutil.copytree(ROOT / 'content/controllers', stage / 'Controllers')
         (stage / 'templates').mkdir()
         factory = ROOT / 'content/factory'
         if (factory / 'catalogue.json').is_file():

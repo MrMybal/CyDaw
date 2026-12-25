@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.79.4] - 2026-12-25
+<!-- cyinstaller: severity=recommended -->
+
+- Edit clips in their own windows, automate MIDI clips and connect hardware synthesizers with an audio return.
+- Edit graphs during playback and reuse groups of nodes as functions.
+- Browse sounds, presets, instruments and models together. Try 76 new sound effects presets.
+- Open M4A, AAC and WMA files. Offline exports now wait for their samples to load.
+- Add 14 native MCP functions for MIDI, automation, graphs, sampling, project copies and offline render control.
+- Improve song timing, project recovery and performance.
+
 ## [0.79.3] - 2026-12-05
 <!-- cyinstaller: severity=recommended -->
 
