@@ -6,6 +6,7 @@
 #include <cydaw/audio/SampleBuffer.h>
 #include <cydaw/base/File.h>
 #include <cydaw/base/Value.h>
+#include <cydaw/midi/Controllers.h>
 #include <cydaw/midi/EventBuffer.h>
 #include <limits>
 namespace cydaw::plugins {
@@ -104,6 +105,20 @@ class NativeHostedPlugin {
   std::array<std::bitset<128>, 16> heldNotes_;
   std::array<std::bitset<128>, 16> pedalNotes_;
   std::bitset<16> pedals_;
+  // Of each channel, the controllers, bend and pressure the plug-in takes
+  // (midi::controllers' numbers), and whether it was found out since its
+  // description last changed.
+  std::array<std::bitset<midi::controllers::count>, 16> controllersTaken_;
+  bool controllersKnown_{};
+  void learnControllers();
+
+public:
+  bool takesController(int channel, int what) const {
+    return channel >= 1 && channel <= 16 && midi::controllers::exists(what) &&
+           controllersTaken_[std::size_t(channel - 1)].test(std::size_t(what));
+  }
+
+private:
   bool streamReady_{};
   cyaudio::PluginTransport streamTransport_;
   std::atomic<std::uint64_t> streamMissed_{};

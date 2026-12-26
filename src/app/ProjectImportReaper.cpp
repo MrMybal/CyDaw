@@ -318,6 +318,8 @@ private:
             out_.warnings.add("Track \"" + track.name + "\": a MIDI item counts in seconds, not beats; its timing may move.");
         std::vector<ImportedNote> notes;
         std::map<std::pair<int, int>, std::vector<std::pair<double, float>>> held; // (channel, key): starts
+        std::vector<ImportedController> moved; // the first channel's that has each
+        std::map<int, int> movedOn;            // (what: that channel)
         auto ticks = 0.0;
         for (const auto& entry : source.entries) {
             if (entry.block != nullptr) {
@@ -350,6 +352,15 @@ private:
                 const auto [start, velocity] = starts.front();
                 starts.erase(starts.begin());
                 notes.push_back({ key, start, std::max(1.0e-3, beat - start), velocity });
+            } else {
+                const std::uint8_t bytes[] { static_cast<std::uint8_t>(status), static_cast<std::uint8_t>(key), static_cast<std::uint8_t>(value) };
+                const auto change = midi::controllers::movedBy(bytes, 3);
+                if (change.what < 0 || midi::controllers::isPartOfAnother(change.what) || movedOn.try_emplace(change.what, channel).first->second != channel)
+                    continue;
+                auto place = std::find_if(moved.begin(), moved.end(), [&change](const auto& known) { return known.what == change.what; });
+                if (place == moved.end())
+                    place = moved.insert(moved.end(), ImportedController { change.what, {} });
+                place->values.push_back({ beat, midi::controllers::fromMessage(change.what, change.value) });
             }
         }
         // Notes still held at the end end there.
@@ -376,6 +387,7 @@ private:
         const auto content = contentBeats > offsetBeats ? contentBeats - offsetBeats : clip.lengthBeats;
         repeatContent(content, clip.lengthBeats, looping, [&](const double from, const double to, const double at) {
             placeNotes(shifted, from, to, at, clip.notes);
+            placeControllers(moved, offsetBeats + from, offsetBeats + to, at, clip.controllers);
         });
         track.midiClips.push_back(std::move(clip));
         track.midi = true;

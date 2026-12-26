@@ -482,7 +482,10 @@ std::vector<AutomationPoint> pointsBetween(std::vector<AutomationPoint> points, 
         return out;
     }
     const auto valueAt = [&](const double time) { return static_cast<float>(engine::curveValueAt(points, knotOf, time, logarithmic)); };
-    const auto smooth = [](const AutomationPoint& point) { return static_cast<int>(point.curve) >= static_cast<int>(engine::CurveShape::spline); };
+    using Shape = AudioTrackController::AutomationCurve;
+    const auto smooth = [](const AutomationPoint& point) {
+        return point.curve == Shape::spline || point.curve == Shape::tangent || point.curve == Shape::tangents;
+    };
     const auto anySmooth = std::ranges::any_of(points, smooth);
     // Each stretch between points, cut to the window: straight and bent ones
     // cut exactly, the others followed by short straight ones.
@@ -523,8 +526,11 @@ std::vector<AutomationPoint> pointsBetween(std::vector<AutomationPoint> points, 
         const auto cut = a > point.timeSeconds + here || b < next - here;
         const auto span = next - point.timeSeconds;
         const auto bend = point.curve == AudioTrackController::AutomationCurve::bezier ? std::clamp(point.curveAmount, -1.0f, 1.0f) : 0.0f;
-        const auto exact = !anySmooth && (!cut || std::abs(bend) <= 0.5f);
+        const auto held = point.curve == Shape::hold;
+        const auto exact = held || (!anySmooth && (!cut || std::abs(bend) <= 0.5f));
         push(a, a <= point.timeSeconds + here ? &point : nullptr, a <= point.timeSeconds + here && !smooth(point) ? point.valueDb : valueAt(a));
+        if (held)
+            out.back().curve = Shape::hold;
         if (exact) {
             if (cut && bend != 0.0f && span > here) {
                 // A part of a parabola is one.

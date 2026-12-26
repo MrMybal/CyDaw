@@ -189,6 +189,27 @@ def scenario(plugin, project, multiple):
     print(f"{plugin.suffix} clip levels after reopening {loud}", flush=True)
 
 
+def controlled(plugin, folder):
+    # The wheel drawn in a clip reaches the plug-in; one it does not take
+    # (a VST3's CC 7) stops nothing.
+    name = "Wheel"
+    command("new_project")
+    command("set_tempo", bpm=120)
+    command("add_midi_track", name=name)
+    command("add_plugin", track=name, file=str(plugin.resolve()))
+    command("add_notes", track=name, notes=[dict(note=62, start=0, length=4, velocity=0.9)])
+    command("clip_lanes", track=name, lanes={"cc.1": [[0, 127, 5], [2, 32, 5]], "cc.7": [[0, 100], [4, 20]]})
+    path = folder / f"wheel{plugin.suffix}.wav"
+    command("render_arrangement", path=str(path), **{"from": 0, "to": 1.9})
+    with wave.open(str(path), "rb") as wav:
+        size = wav.getnchannels() * wav.getsampwidth()
+        data = wav.readframes(wav.getnframes())
+    left = [abs(int.from_bytes(data[at:at + wav.getsampwidth()], "little", signed=True)) for at in range(0, len(data), size)]
+    before, after = max(left[int(0.3 * 48000):int(0.9 * 48000)]), max(left[int(1.2 * 48000):int(1.8 * 48000)])
+    assert before > 0 and abs(after / before - 32 / 127) < 0.02, (before, after)
+    print(f"{plugin.suffix} follows a clip's modulation wheel ({after / before:.3f} of its level at 32)", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", required=True)
@@ -210,8 +231,10 @@ def main():
         process = session.launch(args.exe, folder / "virtual-io.json")
         try:
             scenario(args.clap, folder / "clap.cydaw", True)
+            controlled(args.clap, folder)
             if args.vst3:
                 scenario(args.vst3, folder / "vst3.cydaw", False)
+                controlled(args.vst3, folder)
             if args.arrangement:
                 arrangement(folder)
         finally:

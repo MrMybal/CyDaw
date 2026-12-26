@@ -3,6 +3,7 @@
 #include <cydaw/base/Text.h>
 #pragma once
 
+#include <cydaw/midi/Controllers.h>
 
 #include <vector>
 
@@ -19,6 +20,14 @@ struct ImportedNote {
     float velocity { 0.8f };
 };
 
+// What a clip sends beside its notes: a controller, the bend or the pressure
+// (cydaw/midi/Controllers.h's numbers), each value it takes at its beat of
+// the clip.
+struct ImportedController {
+    int what {};
+    std::vector<midi::controllers::Sample> values;
+};
+
 struct ImportedMidiClip {
     cydaw::base::Text name;
     double startBeats {};   // in the arrangement; a launcher clip sits at scene * 16
@@ -28,6 +37,7 @@ struct ImportedMidiClip {
     std::uint32_t colour {};
     int launcherScene { -1 };  // -1: arrangement; otherwise the launcher slot
     std::vector<ImportedNote> notes;
+    std::vector<ImportedController> controllers;
 };
 
 struct ImportedAudioClip {

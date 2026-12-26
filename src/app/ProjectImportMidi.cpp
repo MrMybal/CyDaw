@@ -16,7 +16,8 @@
 // and the others): a standard MIDI file of its parts, and its tracks bounced
 // to audio files ("stems") in the same folder. A track per MIDI track with
 // notes (its name, its tempo and signature from the file; channel 10 a drum
-// kit), and a track per audio file beside it, from the start.
+// kit; the controllers of its channel), and a track per audio file beside it,
+// from the start.
 
 namespace cydaw::app::project_import {
 namespace {
@@ -64,6 +65,7 @@ public:
                 byChannel[int(note.channel)].push_back({int(note.key),start,std::max(1.0e-3,end-start),float(note.velocity)/127.f});
                 last=std::max(last,end);
             }
+            const auto moved = cydaw::midi::movedControllers(midi.tracks[index]);
             for (auto& [channel, notes] : byChannel) {
                 ImportedTrack track;
                 track.midi = true;
@@ -80,6 +82,9 @@ public:
                 clip.name = track.name;
                 clip.lengthBeats = std::max(1.0, std::ceil(last / 4.0) * 4.0);
                 clip.notes = std::move(notes);
+                for (const auto& one : moved)
+                    if (int(one.channel) == channel)
+                        clip.controllers.push_back(controllerOf(one, perQuarter));
                 track.midiClips.push_back(std::move(clip));
                 out_.tracks.push_back(std::move(track));
             }

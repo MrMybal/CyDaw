@@ -226,6 +226,12 @@ private:
                 cyaudio::MidiFile smf;
                 if (cydaw::midi::loadStandardFile(file,smf).wasOk()) {
                     const auto perQuarter = std::max<int>(1,static_cast<std::int16_t>(smf.division));
+                    std::vector<ImportedController> moved;
+                    for (const auto& events : smf.tracks)
+                        for (const auto& one : cydaw::midi::movedControllers(events))
+                            if (std::none_of(moved.begin(), moved.end(), [&one](const auto& known) { return known.what == one.what; }))
+                                moved.push_back(controllerOf(one, perQuarter));
+                    placeControllers(moved, offset, offset + clip.lengthBeats, 0.0, clip.controllers);
                     for (const auto& events : smf.tracks)
                         for (const auto& note : cydaw::midi::pairedNotes(events)) {
                             if (!note.end) continue;

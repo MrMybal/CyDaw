@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <utility>
+#include <vector>
 
 namespace cydaw::engine {
 
@@ -22,9 +24,11 @@ enum class CurveShape : int {
     // length on each side.
     tangent = 3,
     // A Bezier point with a handle on each side, each free.
-    tangents = 4
+    tangents = 4,
+    // Its value until the next point, then that one's at once: a step.
+    hold = 5
 };
-inline constexpr int curveShapeCount = 5;
+inline constexpr int curveShapeCount = 6;
 
 [[nodiscard]] inline constexpr int clampedCurveShape(const int shape) noexcept
 {
@@ -65,6 +69,7 @@ struct Segment {
     Vec b0, b1, b2, b3;
     bool straight {};
     bool bent {};
+    bool held {};
     float bend {};
 };
 
@@ -130,6 +135,7 @@ template <typename KnotAt>
     segment.straight = segment.b1.t == segment.b0.t && segment.b1.v == segment.b0.v && segment.b2.t == segment.b3.t
                        && segment.b2.v == segment.b3.v;
     segment.bent = static_cast<CurveShape>(clampedCurveShape(first.shape)) == CurveShape::bend;
+    segment.held = static_cast<CurveShape>(clampedCurveShape(first.shape)) == CurveShape::hold;
     segment.bend = std::clamp(first.bend, -1.0f, 1.0f);
     if (!segment.straight) {
         // Handles longer than the segment are shortened together, so the
@@ -159,6 +165,8 @@ template <typename KnotAt>
     const auto span = segment.b3.t - segment.b0.t;
     if (span <= 1.0e-12)
         return segment.b3.v;
+    if (segment.held)
+        return time < segment.b3.t ? segment.b0.v : segment.b3.v;
     auto u = std::clamp((time - segment.b0.t) / span, 0.0, 1.0);
     if (segment.straight) {
         if (segment.bent)
@@ -244,6 +252,38 @@ template <typename Points, typename ToKnot>
 {
     return curveValueAt(
         points.size(), [&](const std::size_t index) { return toKnot(points[index]); }, time, logarithmic, hint);
+}
+
+// Which of the places from `first` to `last`, in time order, a broken line
+// needs to pass within `tolerance` of every one (Douglas and Peucker's): the
+// first and the last always, each marked in `kept`. A value's error counts,
+// not a time's.
+template <typename TimeAt, typename ValueAt>
+void markLineThrough(const std::size_t first, const std::size_t last, TimeAt&& timeAt, ValueAt&& valueAt, const double tolerance,
+                     std::vector<char>& kept)
+{
+    std::vector<std::pair<std::size_t, std::size_t>> waiting { { first, last } };
+    kept[first] = kept[last] = 1;
+    while (!waiting.empty()) {
+        const auto [from, to] = waiting.back();
+        waiting.pop_back();
+        const auto span = timeAt(to) - timeAt(from);
+        auto worst = tolerance;
+        auto turn = from;
+        for (auto index = from + 1; index < to; ++index) {
+            const auto part = span > 0.0 ? (timeAt(index) - timeAt(from)) / span : 0.0;
+            const auto error = std::abs(valueAt(from) + (valueAt(to) - valueAt(from)) * part - valueAt(index));
+            if (error > worst) {
+                worst = error;
+                turn = index;
+            }
+        }
+        if (turn == from)
+            continue;
+        kept[turn] = 1;
+        waiting.emplace_back(from, turn);
+        waiting.emplace_back(turn, to);
+    }
 }
 
 // The automatic handles of a point turned into a Bezier one: along the line

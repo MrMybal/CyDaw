@@ -2,6 +2,8 @@
 
 Fichier › **Importer un projet…** (ou la commande `import_project {file}`) ouvre le projet d'un autre logiciel dans une session neuve. CyDAW reprend le tempo, la signature, les pistes et leur mixage (volume, pan, muet, solo, couleur), les clips audio et MIDI avec leurs notes. Il reprend aussi les instruments : les instruments propres au logiciel deviennent leur équivalent CyDAW, et les plugins restent comme cartes « plugin manquant ». Un résumé indique ce qui n'a pas été repris (fichiers audio introuvables, automation, envois…).
 
+Les contrôleurs MIDI des clips (CC, pédales, pitch bend, pression) sont repris de Reaper, d'Ardour et des fichiers MIDI ; ce sont ensuite des couloirs du clip (voir [V2_INTERFACE.md](V2_INTERFACE.md)).
+
 ## Ce qui est lu
 
 | Logiciel | Fichier à choisir | Lecture |

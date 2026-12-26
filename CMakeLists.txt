@@ -494,6 +494,7 @@ if(CYDAW_BUILD_TESTS)
         "${CYDAW_CYAUDIOCORE_SOURCE_DIR}/third_party/clap/include")
     set_target_properties(cydaw_plugin_sleep_fixture PROPERTIES PREFIX "" SUFFIX ".clap")
     add_library(cydaw_hosted_instrument_fixture MODULE tests/HostedInstrumentFixture.cpp)
+    target_compile_features(cydaw_hosted_instrument_fixture PRIVATE cxx_std_20)
     target_include_directories(cydaw_hosted_instrument_fixture SYSTEM PRIVATE
         "${CYDAW_CYAUDIOCORE_SOURCE_DIR}/third_party/clap/include")
     set_target_properties(cydaw_hosted_instrument_fixture PROPERTIES PREFIX "" SUFFIX ".clap")
@@ -507,6 +508,16 @@ if(CYDAW_BUILD_TESTS)
     target_link_libraries(cydaw_native_hosted_plugin_tests PRIVATE cydaw_plugin_host)
     add_test(NAME cydaw_native_hosted_plugin_tests COMMAND cydaw_native_hosted_plugin_tests)
     cydaw_configure_test(cydaw_native_hosted_plugin_tests 30)
+    # A VST3 that takes some controllers and not others.
+    add_library(cydaw_controlled_vst3_fixture MODULE tests/ControlledVst3Fixture.cpp)
+    target_compile_features(cydaw_controlled_vst3_fixture PRIVATE cxx_std_20)
+    target_include_directories(cydaw_controlled_vst3_fixture SYSTEM PRIVATE
+        "${CYDAW_CYAUDIOCORE_SOURCE_DIR}/third_party/vst3")
+    set_target_properties(cydaw_controlled_vst3_fixture PROPERTIES PREFIX "" SUFFIX ".vst3")
+    add_dependencies(cydaw_native_hosted_plugin_tests cydaw_controlled_vst3_fixture)
+    add_test(NAME cydaw_hosted_controllers_tests COMMAND cydaw_native_hosted_plugin_tests
+        --vst3 $<TARGET_FILE:cydaw_controlled_vst3_fixture>)
+    cydaw_configure_test(cydaw_hosted_controllers_tests 60)
     add_executable(cydaw_native_device_manager_tests tests/NativeDeviceManagerTests.cpp)
     target_link_libraries(cydaw_native_device_manager_tests PRIVATE cydaw_native_device_ports)
     add_test(NAME cydaw_native_device_manager_tests COMMAND cydaw_native_device_manager_tests)
@@ -605,6 +616,15 @@ if(CYDAW_BUILD_TESTS)
     endif()
     add_test(NAME cydaw_dj_cue_tests COMMAND cydaw_dj_cue_tests)
     cydaw_configure_test(cydaw_dj_cue_tests 60)
+    # A clip's MIDI controllers: curves from messages and back.
+    add_executable(cydaw_clip_controllers_tests tests/ClipControllersTests.cpp src/app/ClipControllers.cpp src/app/ClipWindow.cpp)
+    target_include_directories(cydaw_clip_controllers_tests PRIVATE src/app)
+    target_link_libraries(cydaw_clip_controllers_tests PRIVATE CyDAW::Core cydaw_audio_files cydaw_native_device_ports)
+    if(MSVC)
+        target_compile_options(cydaw_clip_controllers_tests PRIVATE /utf-8 /EHsc)
+    endif()
+    add_test(NAME cydaw_clip_controllers_tests COMMAND cydaw_clip_controllers_tests)
+    cydaw_configure_test(cydaw_clip_controllers_tests 60)
     if(WIN32)
         find_package(Python3 COMPONENTS Interpreter QUIET)
         if(Python3_Interpreter_FOUND)
@@ -994,6 +1014,8 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                 src/v2/PresetMenu.h
                 # The engine and the services the interface drives.
                 src/app/AudioTrackController.cpp
+                src/app/ClipControllers.cpp
+                src/app/ClipControllers.h
                 src/app/ClipWindow.cpp
                 src/app/ClipWindow.h
                 src/app/DjEngine.cpp
@@ -1319,7 +1341,7 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                         add_test(NAME cydaw2_hosted_instrument_check
                                  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_hosted_instrument_check.py"
                                          --exe "$<TARGET_FILE:CyDAW2>" --clap "$<TARGET_FILE:cydaw_hosted_instrument_fixture>"
-                                         --arrangement)
+                                         --vst3 "$<TARGET_FILE:cydaw_controlled_vst3_fixture>" --arrangement)
                         set_tests_properties(cydaw2_hosted_instrument_check PROPERTIES TIMEOUT 180)
                     endif()
                     # Sound banks downloaded from a local server into folders of
@@ -1405,6 +1427,12 @@ if(CYDAW_BUILD_DESKTOP AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_clip_window_check.py"
                                      --port 47990 --exe "$<TARGET_FILE:CyDAW2>")
                     set_tests_properties(cydaw2_clip_window_check PROPERTIES TIMEOUT 300)
+                    # A clip's MIDI controllers: played to an instrument and to
+                    # a port, recorded, in MIDI files. Hidden, simulated ports.
+                    add_test(NAME cydaw2_clip_controllers_check
+                             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_clip_controllers_check.py"
+                                     --port 47996 --exe "$<TARGET_FILE:CyDAW2>")
+                    set_tests_properties(cydaw2_clip_controllers_check PROPERTIES TIMEOUT 300)
                     # Pression, Fournaise, Écho Bande: presets, sound, a project.
                     add_test(NAME cydaw2_mix_effects_check
                              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/v2_mix_effects_check.py"

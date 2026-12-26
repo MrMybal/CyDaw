@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <set>
 #include <vector>
@@ -24,7 +25,11 @@
 //   lane's range, times in seconds); a right click: the menu.
 //   Each point has a shape (engine::CurveShape): straight, bent, a
 //   B-spline's (the curve passes near it, smooth), a Bezier one with one
-//   tangent, or with one on each side. The curve drawn is the engine's.
+//   tangent, or with one on each side, a step's (held until the next). The
+//   curve drawn is the engine's.
+//   Freehand: with the pencil on, or Ctrl+Shift held, a drag draws the
+//   curve; let go, it is the few points it needs. With the pencil, Shift
+//   draws steps on the grid.
 //   The bar: one point picked, its shape, time, value (and bend or handles)
 //   typed or dragged; several, their shape, moved together, scaled, spread
 //   at random, tilted, flipped, put on the grid (Bitwig's multi-edit).
@@ -60,6 +65,10 @@ struct Lane {
     ImU32 colour {};
     // The curve filled under (the master's clips).
     bool filled {};
+    // A new point's shape (engine::CurveShape); a pedal's: down or up, a
+    // value put or dragged goes to one of them.
+    int newShape {};
+    bool onOff {};
 };
 
 // Where the editor's timeline is.
@@ -77,6 +86,8 @@ struct View {
     // when the lane is under it; the editor then has no item of its own.
     bool hostInput {};
     bool hostHovered {};
+    // A drag draws the curve rather than picking points.
+    bool pencil {};
     // The host's own items at the end of the right click's menu.
     std::function<void()> menu;
 };
@@ -110,7 +121,7 @@ public:
     [[nodiscard]] bool focused() const noexcept { return focused_; }
     void setFocused(bool focused) noexcept { focused_ = focused; }
     // In the middle of a gesture: the host leaves the pointer to it.
-    [[nodiscard]] bool busy() const noexcept { return pressed_ || dragging_ || framing_ || bending_ || handleSide_ != 0; }
+    [[nodiscard]] bool busy() const noexcept { return pressed_ || dragging_ || framing_ || bending_ || drawing_ || handleSide_ != 0; }
 
     // The lane's value at a time, as the engine plays it.
     [[nodiscard]] static double valueAt(const std::vector<Point>& points, const Lane& lane, double time);
@@ -129,6 +140,11 @@ private:
     [[nodiscard]] static double scaleSpan(const Lane& lane);
     // The points as shown: with the gesture under way.
     [[nodiscard]] std::vector<Point> shownPoints(const std::vector<Point>& points, const Lane& lane) const;
+    // With what is drawn by hand in the place of what was there; around it
+    // the curve is as it was.
+    [[nodiscard]] std::vector<Point> withStroke(const std::vector<Point>& points, const Lane& lane) const;
+    // A value where the pointer is, as the lane takes it.
+    [[nodiscard]] static double valuePut(const Lane& lane, double part);
     bool copy(const std::vector<Point>& points, const Lane& lane, const View& view);
     bool paste(std::vector<Point>& points, const Lane& lane, const View& view, double at);
     bool removeSelected(std::vector<Point>& points);
@@ -163,6 +179,14 @@ private:
     float bendNow_ {};
     float bendDirection_ { 1.0f };
     float bendY_ {};
+    // A curve drawn by hand: at each time the pointer went over, its part of
+    // the lane's height; in steps on the grid or as it goes.
+    bool drawing_ {};
+    bool stepped_ {};
+    std::map<double, double> stroke_;
+    double strokeTime_ {};
+    // How far its line may pass from the hand: a pixel, of the lane's height.
+    double strokeClose_ = 0.006;
     // A handle dragged: its point, its side (1 after, -1 before), as it is.
     std::uint64_t handlePoint_ {};
     int handleSide_ {};

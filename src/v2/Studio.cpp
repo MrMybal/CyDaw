@@ -13,6 +13,7 @@
 #include <cydaw/base/File.h>
 #include <cydaw/integration/CyAudioCoreAudioFormats.h>
 #include "Studio.h"
+#include "ClipControllers.h"
 #include "ClipWindow.h"
 #include "OfflineRender.h"
 #include <cydaw/base/DispatchPause.h>
@@ -3482,25 +3483,21 @@ void Studio::publishParameterAutomation(const TrackRef& track)
             const auto played = engine_.playedMidiClip(track.midiId);
             if (const auto* clips = engine_.midiClipsView(track.midiId))
                 for (const auto& clip : *clips) {
+                    // (Its controllers are its instrument's: the engine has them.)
                     if (played && played->clipId == clip.id)
                         for (const auto& [name, points] : clip.lanes)
-                            playing[name] = app::AudioTrackController::inSeconds(points, 60.0 / std::max(20.0, played->bpm));
+                            if (!app::clip_controllers::sentBy(name))
+                                playing[name] = app::AudioTrackController::inSeconds(points, 60.0 / std::max(20.0, played->bpm));
                     if (clip.launcherScene >= 0)
                         continue;
                     const auto start = engine_.timeAtBeat(clip.startBeats);
                     const auto end = engine_.timeAtBeat(clip.startBeats + clip.lengthBeats);
                     for (const auto& [name, points] : clip.lanes) {
-                        if (points.empty())
+                        if (points.empty() || app::clip_controllers::sentBy(name))
                             continue;
-                        auto heard = app::clip_window::pointsHeard(points, clip.loop(), logarithmicParameter(track, name));
-                        for (auto& point : heard) {
-                            const auto beat = clip.startBeats + point.timeSeconds;
-                            const auto time = engine_.timeAtBeat(beat);
-                            const auto beatSeconds = engine_.timeAtBeat(beat + 1.0) - time;
-                            point.timeSeconds = time - start;
-                            point.handles.inTime = static_cast<float>(point.handles.inTime * beatSeconds);
-                            point.handles.outTime = static_cast<float>(point.handles.outTime * beatSeconds);
-                        }
+                        auto heard = engine_.midiLaneHeard(clip, points, logarithmicParameter(track, name));
+                        for (auto& point : heard)
+                            point.timeSeconds -= start;
                         byLane[name].push_back({ start, end, std::move(heard) });
                     }
                 }
@@ -7627,6 +7624,13 @@ bool Studio::importStep(ImportBuild& build)
                     const auto held = engine_.beginMidiEdit(id, clipId);
                     for (const auto& note : clip.notes)
                         (void) engine_.addMidiNote(id, clipId, note.note, note.startBeats, note.lengthBeats, note.velocity);
+                    std::map<cydaw::base::Text, std::vector<AutomationPoint>> lanes;
+                    for (const auto& moved : clip.controllers)
+                        lanes[app::clip_controllers::laneFor(moved.what)]
+                            = app::clip_controllers::fromRest(moved.what, app::clip_controllers::curveThrough(
+                                moved.what, moved.values, 0.05 * std::max(20.0, project.tempo) / 60.0));
+                    if (!lanes.empty())
+                        (void) engine_.setMidiClipLanes(id, clipId, std::move(lanes));
                     if (held)
                         engine_.dropMidiEdit();
                 }

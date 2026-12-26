@@ -11,6 +11,8 @@ const clap_plugin_descriptor_t descriptor { CLAP_VERSION, "org.cydaw.instrument-
 struct Instrument {
     clap_plugin_t api {};
     int key { -1 };
+    // The modulation wheel's: all of it until it moves.
+    float level { 1.0f };
 
     static Instrument& get(const clap_plugin_t* plugin)
     {
@@ -44,10 +46,15 @@ struct Instrument {
                         active = reinterpret_cast<const clap_event_note_t*>(header)->key;
                     if (header->type == CLAP_EVENT_NOTE_OFF || header->type == CLAP_EVENT_NOTE_CHOKE)
                         active = -1;
+                    if (header->type == CLAP_EVENT_MIDI) {
+                        const auto* data = reinterpret_cast<const clap_event_midi_t*>(header)->data;
+                        if (data[0] == 0xb0 && data[1] == 1)
+                            get(p).level = static_cast<float>(data[2]) / 127.0f;
+                    }
                 }
                 for (auto bus = 0u; bus < block->audio_outputs_count; ++bus) {
                     auto& output = block->audio_outputs[bus];
-                    const auto sample = active < 0 ? 0.0f : ((frame & 1 ? -1.0f : 1.0f) * (bus == 0 ? 0.4f : 0.1f));
+                    const auto sample = active < 0 ? 0.0f : ((frame & 1 ? -1.0f : 1.0f) * (bus == 0 ? 0.4f : 0.1f)) * get(p).level;
                     for (auto channel = 0u; channel < output.channel_count; ++channel)
                         output.data32[channel][frame] = sample;
                 }
@@ -76,7 +83,8 @@ struct Instrument {
                     if (!input || port != 0)
                         return false;
                     *result = {};
-                    result->supported_dialects = result->preferred_dialect = CLAP_NOTE_DIALECT_CLAP;
+                    result->supported_dialects = CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI;
+                    result->preferred_dialect = CLAP_NOTE_DIALECT_CLAP;
                     std::snprintf(result->name, sizeof(result->name), "Keyboard");
                     return true;
                 }

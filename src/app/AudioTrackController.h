@@ -1,7 +1,9 @@
 #include <cydaw/audio/SampleBuffer.h>
 #include <cydaw/base/Utilities.h>
 #include <cydaw/integration/CyAudioCoreDeviceManager.h>
+#include <cydaw/midi/Controllers.h>
 #include <cydaw/midi/Devices.h>
+#include <cydaw/midi/LiveChannels.h>
 #include <cydaw/midi/LiveInput.h>
 #include <cydaw/audio/Devices.h>
 #include <cydaw/audio/Sources.h>
@@ -887,13 +889,15 @@ public:
     }
 
     // A point's shape, as engine::CurveShape: straight, bent (bezier, by
-    // curveAmount), a B-spline's, a Bezier point with one tangent or two.
+    // curveAmount), a B-spline's, a Bezier point with one tangent or two, a
+    // step (its value held until the next).
     enum class AutomationCurve : int {
         linear = 0,
         bezier = 1,
         spline = 2,
         tangent = 3,
-        tangents = 4
+        tangents = 4,
+        hold = 5
     };
 
     struct AutomationPoint {
@@ -931,7 +935,9 @@ public:
         int launcherScene { -1 };
         // Its automation of the track's values, played with it, as an audio
         // clip's (AudioClip::lanes): "volume" in dB over the fader, "pan"
-        // -1..1, a device's knob by its binding in its own units. Its points'
+        // -1..1, a device's knob by its binding in its own units; and what
+        // its instrument gets beside the notes, its MIDI controllers
+        // (ClipControllers.h): "cc.1", "pitchbend", "pressure". Its points'
         // times, and their handles', are in the clip's beats.
         std::map<cydaw::base::Text, std::vector<AutomationPoint>> lanes;
 
@@ -1854,6 +1860,10 @@ public:
     // A clip's automation lanes (MidiClip::lanes, in beats), one undo step.
     [[nodiscard]] bool setMidiClipLanes(std::uint64_t trackId, std::uint64_t clipId,
                                         std::map<cydaw::base::Text, std::vector<AutomationPoint>> lanes);
+    // A lane of a clip of the arrangement as it is heard there, its loop's
+    // turns written out, in the song's seconds.
+    [[nodiscard]] std::vector<AutomationPoint> midiLaneHeard(const MidiClip& clip, const std::vector<AutomationPoint>& points,
+                                                             bool logarithmic = false) const;
     // What a MIDI track's clips drive of it, as setTrackClipAutomation, in
     // seconds. (The volume of a clip played alone or launched is its own
     // lane's: the engine takes it with the clip.)
@@ -1959,9 +1969,9 @@ public:
     [[nodiscard]] bool isMidiRecording() const noexcept;
     [[nodiscard]] int droppedMidiRecordingEvents() const noexcept;
     [[nodiscard]] std::size_t midiRecordingNoteCount() const noexcept;
-    // A note the live track hears: kept, while it records, where it was
-    // played on what was heard. Any thread.
-    void recordLiveNote(const cydaw::midi::Message& message) noexcept;
+    // A note or a controller the live track hears: kept, while it records,
+    // where it was played on what was heard. Any thread.
+    void recordLive(const cydaw::midi::Message& message) noexcept;
     void setMidiTrackMixer(std::uint64_t trackId,
                            float gainDb,
                            float pan,
@@ -2640,6 +2650,19 @@ private:
         std::uint8_t noteNumber {};
         std::uint8_t channel { 1 };
         bool noteOn {};
+        // A controller moved instead of a key (midi::controllers' numbers),
+        // and where to; -1: a key.
+        std::int16_t controller { -1 };
+        std::int16_t value {};
+    };
+    // A controller moved while it records: the lane as it was, and what has
+    // come since `from` (in the clip's beats), the hand's until the end.
+    struct RecordedController {
+        std::vector<AutomationPoint> before;
+        double from {};
+        std::vector<AutomationPoint> settled;
+        std::vector<cydaw::midi::controllers::Sample> samples;
+        bool fresh {}; // since the lane was last written
     };
     struct ActiveMidiRecordingNote {
         std::uint64_t noteId {};
@@ -2703,6 +2726,11 @@ private:
         std::uint64_t clipId) const;
     [[nodiscard]] bool restoreMidiEditState(const MidiEditState& state);
     void prepareMidiMutation(std::uint64_t trackId, std::uint64_t clipId);
+    // A controller's value at a beat of the clip recorded; its lane written
+    // up to `to`; everything recorded written and given back to the clip.
+    void recordController(MidiPlaybackTrack& track, MidiClip& clip, int what, double beat, int value);
+    void writeRecordedController(MidiClip& clip, int what, RecordedController& recorded, double to);
+    void endRecordedControllers(MidiPlaybackTrack& track, MidiClip& clip, double to);
     [[nodiscard]] bool closeRecordedMidiNote(int channel,
                                              int noteNumber,
         double timelineSeconds);
@@ -2878,6 +2906,9 @@ private:
         midiRecordingEvents_;
     // Several inputs may play at once.
     cydaw::base::SpinLock midiRecordingLock_;
+    // Which of the channels played are the clip's own (under that lock).
+    cydaw::midi::LiveChannels midiRecordingChannels_;
+    std::map<int, RecordedController> recordedControllers_;
     std::atomic<double> midiRecordingLate_ {};
     double recordingOffsetMs_ {};
     std::array<ActiveMidiRecordingNote, 16 * 128>

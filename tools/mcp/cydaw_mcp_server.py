@@ -1492,7 +1492,11 @@ TOOLS = [
                         "scene (un clip du lanceur), clipId ou clip (nom d'un clip MIDI) ; lanes {nom: "
                         "[[secondes du clip, ou temps pour un clip MIDI, valeur], ...]} les pose couloir par couloir (une liste "
                         "vide en retire un). Noms : volume (dB sur le fader), pan (-1..1), le binding "
-                        "d'un potard de carte. Sans lanes : les lit. event (id d'un son du clip) : les "
+                        "d'un potard de carte ; dans un clip MIDI aussi les controleurs envoyes a l'instrument "
+                        "avec ses notes : cc.0 a cc.119 (0..127 ; cc.1 modulation, cc.11 expression, cc.64 pedale de "
+                        "sustain), pressure (0..127), pitchbend (-1..1). Un point peut porter sa forme : [temps, valeur, forme, "
+                        "courbure] (0 droit, 1 courbe de -1 a 1, 2 B-spline, 3 et 4 Bezier, 5 palier : sa valeur "
+                        "tenue jusqu'au point suivant, toujours pour une pedale). Sans lanes : les lit. event (id d'un son du clip) : les "
                         "couloirs propres a ce son, en ses secondes : volume (dB), pan (-1..1), pitch "
                         "(demi-tons ; sans effet en repitch et raw)."),
         "inputSchema": {"type": "object",
@@ -1658,7 +1662,7 @@ TOOLS = [
     {
         "name": "record",
         "description": ("Enregistrement : mode midi (dans le clip courant de la "
-                        "piste MIDI selectionnee) ou audio (vers file, sur les "
+                        "piste MIDI selectionnee ; notes, molette, pedales, pitch bend) ou audio (vers file, sur les "
                         "pistes armees) ; action start ou stop."),
         "inputSchema": {"type": "object",
                         "properties": {"mode": {"type": "string",
@@ -2256,14 +2260,14 @@ TOOLS = [
     },
     {
         "name": "import_midi",
-        "description": "Importe un fichier MIDI en pistes MIDI.",
+        "description": "Importe un fichier MIDI en pistes MIDI : notes, controleurs, pitch bend et pression (clip_lanes).",
         "inputSchema": {"type": "object",
                         "properties": {"file": {"type": "string"}},
                         "required": ["file"]},
     },
     {
         "name": "export_midi",
-        "description": "Exporte un clip d'une piste MIDI vers un fichier .mid.",
+        "description": "Exporte un clip d'une piste MIDI vers un fichier .mid : ses notes et ses controleurs.",
         "inputSchema": {"type": "object",
                         "properties": {"track": TRACK, "clip": {"type": "string"},
                                        "file": {"type": "string"}},

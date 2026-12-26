@@ -5,10 +5,12 @@
 
 #include "ProjectImport.h"
 
+#include <cydaw/midi/StandardMidiFile.h>
 
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <utility>
 
 // What every project reader shares (ProjectImport*.cpp): levels, paths,
 // colours, a clip's content repeated over its length.
@@ -116,6 +118,43 @@ inline void placeNotes(const std::vector<ImportedNote>& notes, const double from
         placed.startBeats = note.startBeats - from + at;
         placed.lengthBeats = std::max(1.0e-3, std::min(note.lengthBeats, to - note.startBeats));
         into.push_back(placed);
+    }
+}
+
+// What a MIDI file's track sends beside its notes, in beats.
+[[nodiscard]] inline ImportedController controllerOf(const cydaw::midi::FileController& moved, const int ticksPerQuarter)
+{
+    ImportedController out { moved.what, {} };
+    out.values.reserve(moved.values.size());
+    for (const auto& value : moved.values)
+        out.values.push_back({ static_cast<double>(value.tick) / ticksPerQuarter, midi::controllers::fromMessage(moved.what, value.value) });
+    return out;
+}
+
+// The controllers of the same stretch, moved with it; each begins where it
+// was by then.
+inline void placeControllers(const std::vector<ImportedController>& moved, const double from, const double to, const double at,
+                             std::vector<ImportedController>& into)
+{
+    constexpr std::size_t mostValues = 1'000'000;
+    for (const auto& one : moved) {
+        auto place = std::find_if(into.begin(), into.end(), [&one](const auto& known) { return known.what == one.what; });
+        if (place == into.end())
+            place = into.insert(into.end(), ImportedController { one.what, {} });
+        const midi::controllers::Sample* before = nullptr;
+        for (const auto& sample : one.values) {
+            if (place->values.size() >= mostValues || sample.time >= to - 1.0e-9)
+                break;
+            if (sample.time <= from + 1.0e-9) {
+                before = &sample;
+                continue;
+            }
+            if (before != nullptr)
+                place->values.push_back({ at, std::exchange(before, nullptr)->value });
+            place->values.push_back({ sample.time - from + at, sample.value });
+        }
+        if (before != nullptr)
+            place->values.push_back({ at, before->value });
     }
 }
 

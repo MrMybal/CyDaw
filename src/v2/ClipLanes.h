@@ -24,6 +24,10 @@ namespace clip_lanes {
 [[nodiscard]] cydaw::base::Text barsBeats(double beats, int numerator, bool withBeat);
 [[nodiscard]] cydaw::base::Text panText(double value);
 [[nodiscard]] cydaw::base::Text labelOf(const std::vector<Studio::MasterLaneChoice>& choices, const cydaw::base::Text& name);
+// What a clip sends its instrument beside its notes, by its number
+// (midi::controllers'): "Expression (CC 11)", or as the instrument's own map
+// calls it.
+[[nodiscard]] cydaw::base::Text controllerName(const std::vector<Studio::MasterLaneChoice>& choices, int what);
 // A lane's name in `width`: the setting's own ("Cutoff") when its card's does
 // not fit before it.
 [[nodiscard]] cydaw::base::Text fitted(const cydaw::base::Text& label, float width);
@@ -76,6 +80,12 @@ private:
     bool setPoints(const TrackRef& track, const MidiClip& clip, const cydaw::base::Text& name, const std::vector<curves::Point>& points);
     [[nodiscard]] curves::Lane laneOf(const std::vector<Studio::MasterLaneChoice>& choices, const cydaw::base::Text& name,
                                       const Timeline& timeline) const;
+    // The menu of what a lane can be: the track's values, the instrument's
+    // MIDI controllers, the cards' knobs. What was picked, if anything; with
+    // `adding`, a row already there cannot be.
+    [[nodiscard]] static std::optional<cydaw::base::Text> choose(const std::vector<Studio::MasterLaneChoice>& choices, const MidiClip& clip,
+                                                                 const std::vector<cydaw::base::Text>& shown, const cydaw::base::Text& current,
+                                                                 bool adding);
 
     Studio& studio_;
     UiState& state_;

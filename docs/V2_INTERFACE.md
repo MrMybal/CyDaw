@@ -428,6 +428,46 @@ basson, flûtes à bec, ocarina, cuivres, violon, violoncelle et contrebasse à 
 Legato avec un glide court (`tools/factory_content/factory_voicing.py`, champ `voicing` du catalogue). Prisme
 garde son propre réglage (GLOBAL).
 
+## Contrôleurs MIDI d'un clip
+
+Un clip MIDI envoie à l'instrument de sa piste, avec ses notes, des **contrôleurs** : modulation (CC 1),
+expression (CC 11), pédale de sustain (CC 64), tout CC de 0 à 119, le pitch bend et la pression du canal. Ce
+sont des couloirs du clip : bouton **Automation** de l'éditeur, puis le nom du couloir (ou « + ») →
+« Contrôleurs MIDI, envoyés à l'instrument » (les plus courants d'abord, « Tous les CC » pour les autres ; un
+SFZ donne les siens par leur nom). Ils suivent le clip partout où il va : coupé, copié, bouclé, annulé, lancé,
+enregistré.
+
+- **Dessiner** : double-clic pour un point, ou à main levée avec le **crayon** à côté du bouton (sans lui,
+  Ctrl+Maj+glisser) ; Maj avec le crayon : en marches sur la grille. Ce qui est dessiné devient les quelques
+  points qu'il faut, à moins de 1 % près. Une pédale, un pitch bend ou une pression sont au repos jusqu'à leur
+  premier point.
+- **Palier** : une forme de point de plus (barre du point, clic droit), pour toutes les courbes de CyDAW : la
+  valeur tenue jusqu'au point suivant. Les pédales (CC 64 à 69) n'ont que celle-là : enfoncées ou levées.
+- **Enregistrer** : l'enregistrement MIDI garde la molette, l'expression, les pédales, le pitch bend et la
+  pression, réduits à une courbe de peu de points, en une seule étape d'annulation avec les notes. Sans
+  superposition, la prise remplace les contrôleurs du clip ; avec, chacun n'est remplacé que là où la main l'a
+  bougé (pendant ce temps-là, la courbe lui laisse la main). Un clavier MPE garde ses expressions par note ;
+  les moitiés de messages longs (banque, RPN, NRPN) ne sont pas gardées.
+- **Fichiers MIDI** : les contrôleurs, le pitch bend et la pression sont lus et écrits avec les notes, dans les
+  imports de projets aussi (Reaper, Ardour, MIDI).
+- **Entre deux clips**, un contrôleur reste où le dernier l'a laissé ; une pédale se lève, le pitch bend et la
+  pression reviennent à zéro, comme à l'arrêt et quand on se déplace. Partir du milieu d'un clip envoie d'abord
+  les valeurs qu'ils y ont.
+- **À qui** : les plug-ins, un synthé matériel (carte External Synth, au plus une valeur toutes les 256 trames),
+  l'échantillonneur et les synthés de CyDAW. Un VST3 ou un LV2 ne reçoit que les contrôleurs qu'il a prévus :
+  CyDAW le lui demande à son chargement (des blocs d'essai refusés avant d'arriver au plug-in,
+  `NativeHostedPlugin::learnControllers`) ; s'il n'a pas de pédale de sustain, CyDAW tient les notes pour lui.
+  Pour les instruments de CyDAW, CC 11 est le niveau de l'instrument (courbe General MIDI, glissée sur
+  5 ms) sauf si son SFZ ou un modulateur Expression le lit ; CC 1 et les autres font ce que le SFZ ou les
+  modulateurs en font ; CC 7 et CC 10 n'agissent que sur les plug-ins, les synthés matériels et les SFZ qui les
+  lisent (le volume et le panoramique de la piste ont leurs propres couloirs).
+
+Moteur : `include/cydaw/midi/Controllers.h` (ce qu'un message bouge), `src/app/ClipControllers.*` (messages ↔
+courbe) ; le lecteur de la piste regarde les courbes toutes les 64 trames et à chaque point, et n'envoie que ce
+qui change (`MidiSynthEngine::addControllers`). Couloirs : `cc.0` à `cc.119` et `pressure` (0 à 127),
+`pitchbend` (−1 à 1). Port de contrôle : `clip_lanes`, un point s'y écrit `[temps, valeur]` ou
+`[temps, valeur, forme, courbure]` (5 : palier).
+
 ## Édition audio
 
 Le son d'un clip se travaille dans son éditeur : sélection et éditions destructives gardées dans un
@@ -1044,7 +1084,8 @@ transparent, la gate se ferme…).
   bande des hauteurs (haut/bas : défiler ; gauche : rangées plus hautes ; double-clic : taille normale).
   Modes Hauteur / Volume : voir « Expressions par note ». **Automation** : les couloirs du clip sous les
   vélocités (`MidiClip::lanes`, en temps ; `src/v2/ClipLanes.*`), joués avec sa boucle, dans
-  l'arrangement et le lanceur. Port de contrôle : `clip_lanes {track, clipId | clip | scene, lanes}`.
+  l'arrangement et le lanceur : une valeur de la piste, un potard de carte ou un **contrôleur MIDI** (voir
+  « Contrôleurs MIDI d'un clip »). Port de contrôle : `clip_lanes {track, clipId | clip | scene, lanes}`.
   Les notes hors des bords d'un clip de l'arrangement sont grisées et ne jouent pas.
 - **Clip audio** : la source entière d'abord, puis la même bande à saisir au-dessus de ses secondes
   (Ctrl+molette zoome au pointeur, molette déplace).

@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <cydaw/midi/Controllers.h>
 #include <cydaw/midi/StandardMidiFile.h>
 namespace cydaw::midi {
 base::Result loadStandardFile(const base::File &file,
@@ -76,6 +77,29 @@ pairedNotes(std::span<const cyaudio::MidiFileEvent> track) {
       result.push_back(
           {event.tick, {}, message.channel(), message.note(), event.data[2]});
     }
+  }
+  return result;
+}
+std::vector<FileController>
+movedControllers(std::span<const cyaudio::MidiFileEvent> track) {
+  std::vector<FileController> result;
+  std::array<std::array<int, controllers::count>, 16> places;
+  for (auto &channel : places)
+    channel.fill(-1);
+  for (const auto &event : track) {
+    if (event.kind != cyaudio::MidiFileEventKind::message)
+      continue;
+    const auto moved =
+        controllers::movedBy(event.data.data(), int(event.data.size()));
+    if (moved.what < 0 || controllers::isPartOfAnother(moved.what))
+      continue;
+    auto &place =
+        places[std::size_t(moved.channel - 1)][std::size_t(moved.what)];
+    if (place < 0) {
+      place = int(result.size());
+      result.push_back({unsigned(moved.channel), moved.what, {}});
+    }
+    result[std::size_t(place)].values.push_back({event.tick, moved.value});
   }
   return result;
 }

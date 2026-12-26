@@ -244,6 +244,18 @@ void pictureNotes(ImDrawList* list, const ImVec2 min, const ImVec2 max, const Im
                             colour, thick * 0.3f);
 }
 
+// A curve drawn by hand, the pencil at its end.
+void picturePencil(ImDrawList* list, const ImVec2 min, const ImVec2 max, const ImU32 colour)
+{
+    const auto w = max.x - min.x;
+    const auto h = max.y - min.y;
+    const auto at = [&](const float x, const float y) { return ImVec2(min.x + w * x, min.y + h * y); };
+    list->AddBezierCubic(at(0.0f, 0.72f), at(0.18f, 0.3f), at(0.28f, 1.15f), at(0.5f, 0.84f), theme::alpha(colour, 0.6f), std::max(1.2f, h * 0.1f), 14);
+    const ImVec2 body[] = { at(0.58f, 0.62f), at(0.88f, 0.02f), at(1.04f, 0.14f), at(0.74f, 0.74f) };
+    list->AddConvexPolyFilled(body, 4, colour);
+    list->AddTriangleFilled(at(0.56f, 0.68f), at(0.72f, 0.8f), at(0.5f, 0.96f), colour);
+}
+
 void picturePitch(ImDrawList* list, const ImVec2 min, const ImVec2 max, const ImU32 colour)
 {
     const auto w = max.x - min.x;
@@ -643,8 +655,17 @@ void ClipEditorView::drawMidiToolbar(const TrackRef& track, const MidiClip& clip
     (void) ui::toggle(MidiClipLanes::automated(clip) ? L("Automation \xe2\x97\x8f###midiLanes", "Automation \xe2\x97\x8f###midiLanes")
                                                      : L("Automation###midiLanes", "Automation###midiLanes"),
                       &state_.midiClipLanes, p.modulation, ImVec2(0.0f, 0.0f),
-                      L("Les courbes d'automation du clip, sous ses notes : volume, panoramique, potards de la piste (\xe2\x97\x8f : il en a)",
-                        "The clip's automation curves, under its notes: volume, pan, the track's knobs (\xe2\x97\x8f: it has some)"));
+                      L("Les courbes du clip, sous ses notes : contrôleurs MIDI (modulation, expression, pédale…), volume, panoramique, potards de "
+                        "la piste (\xe2\x97\x8f : il en a)",
+                        "The clip's curves, under its notes: MIDI controllers (modulation, expression, pedal…), volume, pan, the track's knobs "
+                        "(\xe2\x97\x8f: it has some)"));
+    if (state_.midiClipLanes) {
+        ImGui::SameLine(0.0f, dp(2.0f));
+        (void) ui::pictureToggle("##curvePencil", &state_.curvePencil, p.modulation, picturePencil,
+                                 L("Crayon : glisser dans une courbe la dessine à main levée (Maj : en marches sur la grille)",
+                                   "Pencil: a drag in a curve draws it freehand (Shift: in steps on the grid)"),
+                                 ImGui::GetFrameHeight(), ImGui::GetFrameHeight());
+    }
 
     ui::toolbarSeparator();
     ImGui::BeginDisabled(selection_.empty());

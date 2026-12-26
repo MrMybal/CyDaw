@@ -297,6 +297,8 @@ struct UiState {
     // 0: as tall as it needs).
     bool midiClipLanes { true };
     float midiClipLanesHeight {};
+    // The pencil: a drag in those curves draws them.
+    bool curvePencil {};
     // What the launcher shows, from its options' column (as Bitwig's): the
     // clips, then over each strip the devices, the sends, the inputs and
     // outputs.

@@ -17,6 +17,7 @@
 // published to the engine after every edit; what the interface shows goes
 // through RemoteUi.
 #include "RemoteCommands.h"
+#include "../app/ClipControllers.h"
 #include "../app/ClipWindow.h"
 #include "GraphRemote.h"
 #include "MissingFiles.h"
@@ -942,15 +943,22 @@ private:
                 return static_cast<Engine::StretchMode>(mode);
         return fallback;
     }
-    // A lane's points given as [[time, value], ...].
+    // A lane's points given as [[time, value], ...], each with its shape after
+    // its value when it is not straight (as describeShape numbers them), and
+    // its bend.
     static std::vector<Engine::AutomationPoint> lanePoints(const cydaw::base::Value& given)
     {
         std::vector<Engine::AutomationPoint> points;
         std::uint64_t id = 1;
         if (const auto* list = given.getArray())
             for (const auto& pair : *list)
-                if (const auto* values = pair.getArray(); values != nullptr && values->size() >= 2)
+                if (const auto* values = pair.getArray(); values != nullptr && values->size() >= 2) {
                     points.push_back({ id++, static_cast<double>((*values)[0]), static_cast<float>(static_cast<double>((*values)[1])) });
+                    if (values->size() >= 3)
+                        points.back().curve = static_cast<Engine::AutomationCurve>(engine::clampedCurveShape(static_cast<int>((*values)[2])));
+                    if (values->size() >= 4)
+                        points.back().curveAmount = cydaw::base::limit(-1.0f, 1.0f, static_cast<float>(static_cast<double>((*values)[3])));
+                }
         return points;
     }
     // Lanes as {name: [[seconds, value], ...]}.
@@ -959,8 +967,14 @@ private:
         auto shown = object();
         for (const auto& [name, points] : lanes) {
             cydaw::base::Array<cydaw::base::Value> list;
-            for (const auto& point : points)
-                list.add(cydaw::base::Array<cydaw::base::Value> { point.timeSeconds, static_cast<double>(point.valueDb) });
+            for (const auto& point : points) {
+                cydaw::base::Array<cydaw::base::Value> given { point.timeSeconds, static_cast<double>(point.valueDb) };
+                if (point.curve != Engine::AutomationCurve::linear) {
+                    given.add(static_cast<int>(point.curve));
+                    given.add(static_cast<double>(point.curveAmount));
+                }
+                list.add(given);
+            }
             set(shown, name.toRawUTF8(), list);
         }
         return shown;
@@ -983,7 +997,8 @@ private:
     }
 
     // A point's shape when it has one: shape (0 straight, 1 bent, 2 a
-    // B-spline's, 3 a Bezier one with one tangent, 4 with two), bend, and
+    // B-spline's, 3 a Bezier one with one tangent, 4 with two, 5 a step: its
+    // value held until the next), bend, and
     // handles [inTime, inValue, outTime, outValue].
     static void describeShape(cydaw::base::Value& entry, const Studio::AutomationPoint& point)
     {
@@ -6401,7 +6416,10 @@ cydaw::base::Value Commands::onClipLanes()
     // audio_events / list_audio_clips give them): that sound's own lanes
     // ("volume" dB, "pan" -1..1, "pitch" semitones), in its own seconds.
     // On a MIDI track {clip | clipId | scene}: a MIDI clip's lanes, in beats
-    // of its content.
+    // of its content; there "cc.0" to "cc.119" (0..127), "pressure" (0..127)
+    // and "pitchbend" (-1..1) too, what the clip sends its instrument beside
+    // its notes. A pedal's points (cc.64 to cc.69) are steps; a pedal, a bend
+    // or a pressure is at rest until its first point.
     std::optional<RemoteTrack> track;
     if (auto error = trackOrFail(track); !error.isVoid())
         return error;
@@ -6424,10 +6442,23 @@ cydaw::base::Value Commands::onClipLanes()
             const auto choices = studio_.clipLaneChoices(track->ref());
             for (const auto& property : given->getProperties()) {
                 const auto lane = property.name.toString();
-                if (std::none_of(choices.begin(), choices.end(), [&lane](const auto& choice) { return choice.binding == lane; }))
-                    return fail("no value a curve can move is named \"" + lane + "\" on that track: volume, pan, or a key of "
-                                "list_parameters (an instrument's inner voice cards have none)");
-                if (auto points = lanePoints(property.value); points.empty())
+                const auto sent = app::clip_controllers::sentBy(lane);
+                if (!sent && std::none_of(choices.begin(), choices.end(), [&lane](const auto& choice) { return choice.binding == lane; }))
+                    return fail("no value a curve can move is named \"" + lane + "\" on that track: volume, pan, cc.0 to cc.119, pitchbend, "
+                                "pressure, or a key of list_parameters (an instrument's inner voice cards have none)");
+                auto points = lanePoints(property.value);
+                if (sent) {
+                    std::ranges::stable_sort(points, {}, &Engine::AutomationPoint::timeSeconds);
+                    points = app::clip_controllers::fromRest(*sent, std::move(points));
+                    for (auto& point : points) {
+                        point.valueDb = static_cast<float>(
+                            midi::controllers::fromMessage(*sent, midi::controllers::toMessage(*sent, point.valueDb)));
+                        // (A pedal is down or up, nothing between.)
+                        if (midi::controllers::isSwitch(*sent))
+                            point.curve = Engine::AutomationCurve::hold;
+                    }
+                }
+                if (points.empty())
                     lanes.erase(lane);
                 else
                     lanes[lane] = std::move(points);

@@ -15,7 +15,9 @@
 #include <cydaw/base/Text.h>
 #include <cydaw/integration/CyAudioCoreAudioFormats.h>
 #include "MidiEffectsHost.h"
+#include <cydaw/engine/Modulators.h>
 #include "AudioTrackController.h"
+#include "ClipControllers.h"
 #include "ClipWindow.h"
 #include "OfflineRender.h"
 #include "PlanSynthesiser.h"
@@ -44,6 +46,8 @@
 #include <unordered_set>
 
 namespace cydaw::app {
+
+namespace controllers = cydaw::midi::controllers;
 
 namespace {
 constexpr double transportHorizonSeconds = 24.0 * 60.0 * 60.0;
@@ -4184,6 +4188,10 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
     };
     struct Part {
         std::shared_ptr<const std::vector<ScheduledNote>> notes { std::make_shared<const std::vector<ScheduledNote>>() }; // by their start
+        // What its clips send beside the notes (null: nothing), and how many
+        // channels its notes are on.
+        std::shared_ptr<const clip_controllers::Lanes> controllers;
+        int channels { 1 };
         Range range;
         std::uint64_t number {};
     };
@@ -4310,6 +4318,7 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
             takeOrders();
             playNotes(midi, output.numSamples);
             midi.clear();
+            sentControllers.fill(-1);
             return;
         }
         // Reset old voices before accepting the first new key on this block.
@@ -4321,6 +4330,7 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
                 held.reset();
             liveSustain.reset();
             heldCount = 0;
+            settleControllers(midi, 0);
         }
         takeOrders();
         // The notes heard live, apart from the clips', for the lights.
@@ -4434,6 +4444,7 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
             } else {
                 renderVoices(published.get(), *output.buffer, midi, output.startSample, output.numSamples);
                 renderPads(published.get(), midi, output, timeline.start, song.moving() ? song.start : -1.0);
+                followExpression(published.get(), midi, output);
             }
             // What the notes say, for the modulators (as the voices heard them).
             followNotes(midi);
@@ -4631,6 +4642,7 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
             }
             if (std::exchange(letGo, false)) {
                 release(midi, done);
+                settleControllers(midi, done);
                 chase = true;
             }
             if (!running || quiet()) {
@@ -4660,6 +4672,7 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
             if (frame >= end) {
                 // A clip that plays once is over.
                 release(midi, done);
+                settleControllers(midi, done);
                 running = false;
                 control.ended();
                 continue;
@@ -4667,6 +4680,9 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
             count = static_cast<int>(std::min<std::int64_t>(count, end - frame));
             if (part->number != std::exchange(partNumber, part->number))
                 reconcile(*part, midi, done, rate);
+            // (Before the notes: one that begins where a controller moves is
+            // played with it there.)
+            addControllers(*part, midi, done, count, rate);
             addNotes(*part, midi, done, count, rate);
             frame += count;
             done += count;
@@ -4705,6 +4721,122 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
     }
     void forget(const std::size_t index) noexcept { heldNotes[index] = heldNotes[--heldCount]; }
 
+    // ---- Its clips' controllers (the audio thread) ----
+    void sendController(const int what, const int value, cydaw::midi::EventBuffer& midi, const int at) noexcept
+    {
+        sentControllers[static_cast<std::size_t>(what)] = value;
+        // The pedal held on the keyboard stays down.
+        if (what == controllers::sustain && value < 64 && liveSustain.test(0))
+            return;
+        // On the first channel, every note's; a pedal on those of the notes
+        // that have one of their own too.
+        const auto channels = controllers::isSwitch(what) ? controllerChannels : 1;
+        for (int channel = 1; channel <= channels; ++channel)
+            midi.addEvent(controllers::messageFor(what, channel, value), at);
+    }
+    // What its clips no longer hold goes back to its rest: a pedal comes up,
+    // a bend goes to the middle. All of them, or those `part` has not.
+    void settleControllers(cydaw::midi::EventBuffer& midi, const int at, const Part* part = nullptr) noexcept
+    {
+        for (int what = 0; what < controllers::count; ++what) {
+            auto& sent = sentControllers[static_cast<std::size_t>(what)];
+            if (sent < 0
+                || (part != nullptr && part->controllers != nullptr
+                    && std::ranges::any_of(*part->controllers, [what](const auto& lane) { return lane.what == what; })))
+                continue;
+            if (const auto rest = controllers::restOf(what); rest >= 0 && sent != rest)
+                sendController(what, rest, midi, at);
+            sent = -1;
+        }
+        if (part == nullptr)
+            controllerChannels = 1;
+    }
+    // Those of the part over `count` frames from `frame`: what changes, every
+    // 64 frames of the timeline and where a curve turns; to a port, whose
+    // cable carries a thousand messages a second, every 256.
+    void addControllers(const Part& part, cydaw::midi::EventBuffer& midi, const int offset, const int count, const double rate) noexcept
+    {
+        if (part.controllers == nullptr)
+            return;
+        if (part.channels > controllerChannels) {
+            controllerChannels = part.channels;
+            for (int what = 0; what < controllers::count; ++what)
+                if (controllers::isSwitch(what))
+                    sentControllers[static_cast<std::size_t>(what)] = -1;
+        }
+        const auto from = frame;
+        const auto to = frame + count;
+        for (const auto& lane : *part.controllers) {
+            const auto place = static_cast<std::size_t>(lane.what);
+            // Moved by hand while it records: the hand has it.
+            if ((handControllers[place / 64].load(std::memory_order_relaxed) >> (place % 64) & 1u) != 0) {
+                sentControllers[place] = -1;
+                continue;
+            }
+            const auto look = [&](const std::int64_t at) {
+                // (In the middle of the frame: a step at its very time is taken.)
+                const auto value = clip_controllers::valueAt(lane, (static_cast<double>(at) + 0.5) / rate);
+                if (value >= 0 && value != sentControllers[place])
+                    sendController(lane.what, value, midi, offset + static_cast<int>(at - from));
+            };
+            if (chase)
+                look(from);
+            const std::int64_t tick = external.load(std::memory_order_relaxed) ? 256 : 64;
+            for (auto at = from; at < to; ++at) {
+                at = std::min((at + tick - 1) / tick * tick, clip_controllers::nextTurn(lane, at, rate));
+                if (at < to)
+                    look(at);
+            }
+        }
+    }
+    // The expression controller (CC 11, on the first channel: the others' is
+    // their notes' own gain): how loud the instrument is, on General MIDI's
+    // curve. Something that reads it, its SFZ, a modulator, does with it what
+    // it says instead.
+    void followExpression(const cydaw::engine::PolySynthGraphPlan* plan, const cydaw::midi::EventBuffer& midi,
+                          const cydaw::audio::AudioSourceChannelInfo& output) noexcept
+    {
+        const auto taken = expressionRead.load(std::memory_order_relaxed)
+                           || (plan != nullptr && plan->sampler != nullptr
+                               && std::ranges::any_of(plan->sampler->controls,
+                                                      [](const auto& control) { return control.controller == controllers::expression; }));
+        const auto glide = static_cast<float>(1.0 - std::exp(-1.0 / (0.005 * std::max(1.0, synthesiser.getSampleRate()))));
+        auto done = 0;
+        const auto carryTo = [&](const int end) {
+            if (expressionNow == expressionWanted && expressionNow == 1.0f) {
+                done = std::max(done, end);
+                return;
+            }
+            for (; done < end; ++done) {
+                expressionNow += (expressionWanted - expressionNow) * glide;
+                if (std::abs(expressionWanted - expressionNow) < 1.0e-5f)
+                    expressionNow = expressionWanted;
+                for (auto channel = 0; channel < output.buffer->getNumChannels(); ++channel)
+                    output.buffer->getWritePointer(channel, output.startSample)[done] *= expressionNow;
+            }
+        };
+        for (const auto metadata : midi) {
+            if (metadata.numBytes < 3 || metadata.data[0] != 0xb0 || (metadata.data[1] != controllers::expression && metadata.data[1] != 121))
+                continue;
+            carryTo(std::min(metadata.samplePosition, output.numSamples));
+            const auto part = metadata.data[1] == 121 ? 1.0f : static_cast<float>(metadata.data[2]) / 127.0f;
+            expressionWanted = part * part;
+        }
+        if (taken)
+            expressionWanted = 1.0f;
+        carryTo(output.numSamples);
+    }
+    // Whether one of its modulators reads the expression controller.
+    void findExpressionReader(const cydaw::engine::NativeDspGraph& graph) noexcept
+    {
+        expressionRead.store(std::ranges::any_of(graph.nodes, [](const auto& node) {
+                                 return node.kind == cydaw::engine::NativeDspNodeKind::modExpression
+                                        && std::lround(node.parameters.effect1) == static_cast<long>(cydaw::engine::modulator::ExpressionSource::controller)
+                                        && std::lround(node.parameters.effect2) == controllers::expression;
+                             }),
+                             std::memory_order_relaxed);
+    }
+
     // The notes changed under it (an edit): what sounds and is still there
     // goes on, the rest is let go.
     void reconcile(const Part& part, cydaw::midi::EventBuffer& midi, const int at, const double rate) noexcept
@@ -4731,6 +4863,7 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
                 forget(index);
             }
         }
+        settleControllers(midi, at, &part);
         chase = true;
         edited = true;
     }
@@ -4931,14 +5064,17 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
             return node.kind == cydaw::engine::NativeDspNodeKind::externalSynth;
         });
         const auto result = hosted || plays ? effects.setGraph(hostEffects(graph)) : effects.setGraph(graph);
-        if (result.wasOk())
+        if (result.wasOk()) {
             external.store(plays, std::memory_order_release);
+            findExpressionReader(graph);
+        }
         return result;
     }
 
     cydaw::base::Result updateEffectParameters(
         const cydaw::engine::NativeDspGraph& graph)
     {
+        findExpressionReader(graph);
         return hosted || external.load(std::memory_order_relaxed) ? effects.updateParameters(hostEffects(graph))
                                                                   : effects.updateParameters(graph);
     }
@@ -4954,10 +5090,14 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
 
     // ---- What it plays (the control thread) ----
     // The part it plays, or will once its order is due, as it is now.
-    void setPart(std::shared_ptr<const std::vector<ScheduledNote>> notes, const Range& range)
+    void setPart(std::shared_ptr<const std::vector<ScheduledNote>> notes, const Range& range,
+                 std::shared_ptr<const clip_controllers::Lanes> sent = nullptr)
     {
         auto next = std::make_shared<Part>();
         next->notes = std::move(notes);
+        for (const auto& note : *next->notes)
+            next->channels = std::max(next->channels, note.channel);
+        next->controllers = std::move(sent);
         next->range = range;
         next->number = ++partCount;
         parts[wanted].store(std::move(next));
@@ -4967,7 +5107,7 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
     {
         const auto current = parts[wanted].current();
         if (!(current->range == range))
-            setPart(current->notes, range);
+            setPart(current->notes, range, current->controllers);
     }
     // What setPart gives next is another part, not an edit of this one: it
     // takes its place when its order says.
@@ -5525,6 +5665,22 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
     double partBeat {}; // of the part played, as it was written
     std::array<HeldNote, 256> heldNotes {};
     std::size_t heldCount {};
+    // The last value its clips sent of each controller, -1: none that is
+    // known to hold; the channels a pedal goes to.
+    std::array<int, controllers::count> sentControllers = [] {
+        std::array<int, controllers::count> none {};
+        none.fill(-1);
+        return none;
+    }();
+    int controllerChannels { 1 };
+    // Those the hand moves while they are recorded, a bit each (the control
+    // thread's to say).
+    std::array<std::atomic<std::uint64_t>, 3> handControllers {};
+    // CC 11 as a level: where it is, where it goes; whether something else
+    // reads it.
+    float expressionNow { 1.0f };
+    float expressionWanted { 1.0f };
+    std::atomic<bool> expressionRead {};
     int effectFrames { 512 };
     // Where the block it has just played lies, and the blocks before.
     cydaw::audio::BlockTimeline timeline;
@@ -6397,7 +6553,7 @@ void AudioTrackController::controllerMidiMessage(const cydaw::midi::Message& mes
 {
     if(message.isNoteOn())key_latency::queued(message.getNoteNumber());
     midiInCount_.fetch_add(1,std::memory_order_relaxed);
-    recordLiveNote(message);
+    recordLive(message);
     midiCollector_.addMessageToQueue(message);
 }
 
@@ -6421,7 +6577,7 @@ void AudioTrackController::computerKeyboardNote(const int note, const float velo
 void AudioTrackController::screenKeyboardNote(const int note, const float velocity, const bool on)
 {
     const auto key = cydaw::base::limit(0, 127, note);
-    recordLiveNote(on ? cydaw::midi::Message::noteOn(1, key, cydaw::base::limit(0.0f, 1.0f, velocity))
+    recordLive(on ? cydaw::midi::Message::noteOn(1, key, cydaw::base::limit(0.0f, 1.0f, velocity))
                       : cydaw::midi::Message::noteOff(1, key));
     if (on)
         midiKeyboardState_.noteOn(1, cydaw::base::limit(0, 127, note), cydaw::base::limit(0.0f, 1.0f, velocity));
@@ -6466,7 +6622,7 @@ void AudioTrackController::GatedMidiInput::handleIncomingMidiMessage(cydaw::midi
     }
     if (route != nullptr && !route->all && std::find(route->devices.begin(), route->devices.end(), identifier) == route->devices.end())
         return;
-    owner_.recordLiveNote(message);
+    owner_.recordLive(message);
     owner_.midiCollector_.addMessageToQueue(message);
 }
 
@@ -12640,6 +12796,7 @@ cydaw::base::Result AudioTrackController::importMidiFile(
         cydaw::base::Text name;
         std::vector<MidiNote> notes;
         double requiredEndBeats {};
+        std::map<cydaw::base::Text, std::vector<AutomationPoint>> lanes;
     };
     constexpr std::size_t maximumImportedNotes = 1'000'000;
     constexpr std::size_t maximumImportedTracks = 256;
@@ -12672,7 +12829,7 @@ cydaw::base::Result AudioTrackController::importMidiFile(
                         tr("error.midiImportTooLarge"));
                 groupIndex = static_cast<int>(groups.size());
                 groups.push_back(
-                    { int(trackIndex), channel, sourceName, {}, 0.0 });
+                    { int(trackIndex), channel, sourceName, {}, 0.0, {} });
             }
             auto startBeats = timestampToBeats(
                 double(note.tick));
@@ -12698,6 +12855,26 @@ cydaw::base::Result AudioTrackController::importMidiFile(
     }
     if (groups.empty())
         return cydaw::base::Result::fail(tr("error.midiImportEmpty"));
+
+    // Its controllers, bends and pressures, with the notes of their channel:
+    // those of the same track, or, in a track without any, wherever that
+    // channel has some.
+    for (std::size_t trackIndex = 0; trackIndex < midiFile.tracks.size(); ++trackIndex)
+        for (const auto& moved : cydaw::midi::movedControllers(midiFile.tracks[trackIndex])) {
+            std::vector<controllers::Sample> samples;
+            samples.reserve(moved.values.size());
+            for (const auto& value : moved.values)
+                samples.push_back({ std::min(maximumImportedBeat, timestampToBeats(double(value.tick))),
+                                    controllers::fromMessage(moved.what, value.value) });
+            const auto points = clip_controllers::fromRest(moved.what, clip_controllers::curveThrough(moved.what, samples, 0.05 * importedTempo / 60.0));
+            const auto name = clip_controllers::laneFor(moved.what);
+            const auto own = std::ranges::any_of(groups, [&](const auto& group) {
+                return group.sourceTrack == int(trackIndex) && group.channel == int(moved.channel);
+            });
+            for (auto& group : groups)
+                if (group.channel == int(moved.channel) && (!own || group.sourceTrack == int(trackIndex)))
+                    group.lanes.try_emplace(name, points);
+        }
 
     static constexpr std::array<std::uint32_t, 8> colours {
         0xff4fd3ae, 0xffff8a00, 0xff8e9dff, 0xffff657a,
@@ -12729,6 +12906,8 @@ cydaw::base::Result AudioTrackController::importMidiFile(
             { clipId, fileBaseName, 0.0, clipLength, false,
               colours[summary.trackIds.size() % colours.size()],
               std::move(group.notes) });
+        numberLanes(group.lanes);
+        track->clips.back().lanes = std::move(group.lanes);
         mixerSource_.addInputSource(&track->latencySource, false);
         midiTracks_.push_back(std::move(track));
         summary.trackIds.push_back(trackId);
@@ -12754,7 +12933,8 @@ cydaw::base::Result AudioTrackController::exportMidiClipToFile(
                                         : nullptr;
     if (track == nullptr || clip == nullptr)
         return cydaw::base::Result::fail(tr("error.midiExportNoClip"));
-    if (clip->notes.empty())
+    if (clip->notes.empty()
+        && std::ranges::none_of(clip->lanes, [](const auto& lane) { return clip_controllers::sentBy(lane.first).has_value(); }))
         return cydaw::base::Result::fail(tr("error.midiExportEmpty"));
     if (file == cydaw::base::File {})
         return cydaw::base::Result::fail(tr("error.midiExportCreate"));
@@ -12772,8 +12952,21 @@ cydaw::base::Result AudioTrackController::exportMidiClipToFile(
     auto latestEndBeats=0.;
     const auto addMessage=[&](double beat,cyaudio::ShortMidiMessage message){events.push_back({static_cast<std::uint64_t>(std::llround(beat*ticksPerQuarterNote)),cyaudio::MidiFileEventKind::message,0,{message.bytes().begin(),message.bytes().end()}});};
     // A clip of the arrangement as it is heard, its loop's turns written out.
-    const auto written=clip->launcherScene<0?clip_window::consolidated(*clip,60./std::clamp(tempoBpm_,20.,400.)).notes:clip->notes;
-    for(const auto& note:written){
+    const auto written=clip->launcherScene<0?clip_window::consolidated(*clip,60./std::clamp(tempoBpm_,20.,400.)):*clip;
+    // Its controllers before its notes: those of a same time are there when
+    // the note begins. A pedal still down at the end comes up there.
+    for(const auto& [name,points]:written.lanes)
+        if(const auto what=clip_controllers::sentBy(name);what&&!points.empty()){
+            const auto send=[&](const double beat,const int value){
+                const auto message=controllers::messageFor(*what,1,value);
+                events.push_back({static_cast<std::uint64_t>(std::llround(beat*ticksPerQuarterNote)),cyaudio::MidiFileEventKind::message,0,
+                                  {message.getRawData(),message.getRawData()+message.getRawDataSize()}});
+            };
+            const auto sent=clip_controllers::messagesOf(*what,points,clip->lengthBeats,1./96.);
+            for(const auto& one:sent)send(one.time,one.value);
+            if(const auto rest=controllers::restOf(*what);rest>=0&&!sent.empty()&&sent.back().value!=rest)send(clip->lengthBeats,rest);
+        }
+    for(const auto& note:written.notes){
         const auto start=std::max(0.,note.startBeats);
         const auto end=std::max(start+.03125,note.startBeats+note.durationBeats);
         addMessage(start,cyaudio::midiNoteOn(1,std::clamp(note.noteNumber,0,127),unsigned(std::lround(std::clamp(note.velocity,.01f,1.f)*127.f))));
@@ -12930,6 +13123,11 @@ cydaw::base::Result AudioTrackController::startMidiRecording(
     while (midiRecordingEvents_.tryPop(stale)) {}
     activeMidiRecordingNotes_.fill({});
     droppedMidiRecordingEvents_.store(0, std::memory_order_release);
+    recordedControllers_.clear();
+    {
+        const cydaw::base::SpinLock::ScopedLockType hold(midiRecordingLock_);
+        midiRecordingChannels_ = {};
+    }
     if (auto* const device = deviceManager_.getCurrentAudioDevice(); device != nullptr && device->getCurrentSampleRate() > 0.0)
         midiRecordingLate_.store(recordingLatencySamples(false) / device->getCurrentSampleRate(), std::memory_order_relaxed);
     midiRecordingTrackId_ = trackId;
@@ -12937,9 +13135,12 @@ cydaw::base::Result AudioTrackController::startMidiRecording(
     midiRecordQuantization_ = quantization;
     midiRecordingNoteCount_ = 0;
     midiEditBatch_ = captureMidiEditState(trackId, clipId);
-    if (!overdub && !clip->notes.empty()) {
-        clip->notes.clear();
-        publishMidiSequence(*track);
+    if (!overdub) {
+        const auto sent = std::erase_if(clip->lanes, [](const auto& lane) { return clip_controllers::sentBy(lane.first).has_value(); });
+        if (sent > 0 || !clip->notes.empty()) {
+            clip->notes.clear();
+            publishMidiSequence(*track);
+        }
     }
     midiRecordingActive_.store(true, std::memory_order_release);
     // The keyboard plays the track recorded while it records.
@@ -12948,9 +13149,12 @@ cydaw::base::Result AudioTrackController::startMidiRecording(
     return cydaw::base::Result::ok();
 }
 
-void AudioTrackController::recordLiveNote(const cydaw::midi::Message& message) noexcept
+void AudioTrackController::recordLive(const cydaw::midi::Message& message) noexcept
 {
-    if (!message.isNoteOnOrOff() || !midiRecordingActive_.load(std::memory_order_acquire))
+    if (!midiRecordingActive_.load(std::memory_order_acquire))
+        return;
+    const auto moved = message.isNoteOnOrOff() ? controllers::Moved {} : controllers::movedBy(message.getRawData(), message.getRawDataSize());
+    if (!message.isNoteOnOrOff() && (moved.what < 0 || controllers::isPartOfAnother(moved.what)))
         return;
     {
         // The simulator plays in its place.
@@ -12963,9 +13167,15 @@ void AudioTrackController::recordLiveNote(const cydaw::midi::Message& message) n
         cydaw::base::limit(0.01f, 1.0f, message.getFloatVelocity()),
         static_cast<std::uint8_t>(cydaw::base::limit(0, 127, message.getNoteNumber())),
         static_cast<std::uint8_t>(cydaw::base::limit(1, 16, message.getChannel())),
-        message.isNoteOn()
+        message.isNoteOn(),
+        static_cast<std::int16_t>(moved.what),
+        static_cast<std::int16_t>(moved.value)
     };
     const cydaw::base::SpinLock::ScopedLockType hold(midiRecordingLock_);
+    // What a keyboard with a channel for each note says of one of them is not
+    // the clip's.
+    if (midiRecordingChannels_.heard(message.getRawData(), message.getRawDataSize()) != 0 && moved.what >= 0)
+        return;
     if (!midiRecordingEvents_.tryPush(event))
         droppedMidiRecordingEvents_.fetch_add(1, std::memory_order_relaxed);
 }
@@ -12984,6 +13194,13 @@ bool AudioTrackController::pollMidiRecording()
     auto changed = false;
     MidiRecordingEvent event;
     while (midiRecordingEvents_.tryPop(event)) {
+        if (event.controller >= 0) {
+            if (const auto beat = beatAtTime(event.timelineSeconds) - clip->startBeats; beat >= -0.125) {
+                recordController(*track, *clip, event.controller, std::max(0.0, beat), event.value);
+                changed = true;
+            }
+            continue;
+        }
         const auto channel = cydaw::base::limit(1, 16,
                                           static_cast<int>(event.channel));
         const auto noteNumber = cydaw::base::limit(
@@ -13019,6 +13236,9 @@ bool AudioTrackController::pollMidiRecording()
         }
     }
 
+    for (auto& [what, recorded] : recordedControllers_)
+        if (std::exchange(recorded.fresh, false))
+            writeRecordedController(*clip, what, recorded, recorded.samples.back().time);
     if (midiRecordingActive_.load(std::memory_order_acquire)
         && isPlaying()) {
         const auto now = masterOutput_.songAt(cydaw::midi::monotonicNanoseconds(), midiRecordingLate_.load(std::memory_order_relaxed));
@@ -13057,6 +13277,59 @@ bool AudioTrackController::pollMidiRecording()
     return changed;
 }
 
+void AudioTrackController::recordController(MidiPlaybackTrack& track, MidiClip& clip, const int what, const double beat, const int value)
+{
+    // Gone back in the song: what it recorded is the clip's, and is heard;
+    // the hand begins again where it moves next.
+    if (const auto known = recordedControllers_.find(what); known != recordedControllers_.end() && beat < known->second.samples.back().time - 0.01)
+        endRecordedControllers(track, clip, known->second.samples.back().time);
+    const auto [entry, begins] = recordedControllers_.try_emplace(what);
+    auto& recorded = entry->second;
+    if (begins) {
+        recorded.from = beat;
+        if (const auto lane = clip.lanes.find(clip_controllers::laneFor(what)); lane != clip.lanes.end())
+            recorded.before = lane->second;
+        const auto place = static_cast<std::size_t>(what);
+        track.synth.handControllers[place / 64].fetch_or(std::uint64_t { 1 } << (place % 64), std::memory_order_relaxed);
+    }
+    recorded.samples.push_back({ std::max(beat, begins ? beat : recorded.samples.back().time), controllers::fromMessage(what, value) });
+    recorded.fresh = true;
+    // What is long past does not change any more: only the end is looked at
+    // again at each picture.
+    constexpr std::size_t settles = 512;
+    if (recorded.samples.size() > 2 * settles && !controllers::isSwitch(what)) {
+        auto points = clip_controllers::curveThrough(what, { recorded.samples.begin(), recorded.samples.begin() + settles + 1 },
+                                                     0.05 * tempoBpm_ / 60.0);
+        points.pop_back();
+        recorded.settled.insert(recorded.settled.end(), points.begin(), points.end());
+        recorded.samples.erase(recorded.samples.begin(), recorded.samples.begin() + settles);
+    }
+}
+
+void AudioTrackController::writeRecordedController(MidiClip& clip, const int what, RecordedController& recorded, const double to)
+{
+    auto points = recorded.settled;
+    // Fifty milliseconds between two values: a hand that moves.
+    const auto last = clip_controllers::curveThrough(what, recorded.samples, 0.05 * tempoBpm_ / 60.0);
+    points.insert(points.end(), last.begin(), last.end());
+    growForNote(clip, 0.0, recorded.samples.back().time);
+    clip.lanes[clip_controllers::laneFor(what)]
+        = clip_controllers::fromRest(what, clip_controllers::replaced(recorded.before, recorded.from, to, std::move(points)));
+    numberLanes(clip.lanes);
+}
+
+void AudioTrackController::endRecordedControllers(MidiPlaybackTrack& track, MidiClip& clip, const double to)
+{
+    if (recordedControllers_.empty())
+        return;
+    for (auto& [what, recorded] : recordedControllers_)
+        writeRecordedController(clip, what, recorded, std::max(to, recorded.samples.back().time));
+    recordedControllers_.clear();
+    publishMidiSequence(track);
+    for (auto& held : track.synth.handControllers)
+        held.store(0, std::memory_order_relaxed);
+}
+
 void AudioTrackController::stopMidiRecording(const bool commit)
 {
     if (midiRecordingTrackId_ == 0 || midiRecordingClipId_ == 0)
@@ -13073,6 +13346,10 @@ void AudioTrackController::stopMidiRecording(const bool commit)
                                      stopTime);
     }
     activeMidiRecordingNotes_.fill({});
+    if (auto* track = findMidiTrack(midiRecordingTrackId_); track != nullptr)
+        if (auto* clip = findMidiClip(*track, midiRecordingClipId_); clip != nullptr)
+            endRecordedControllers(*track, *clip, beatAtTime(stopTime) - clip->startBeats);
+    recordedControllers_.clear();
     if (commit)
         (void) endMidiEdit();
     else
@@ -16393,8 +16670,20 @@ bool AudioTrackController::setMidiClipLanes(const std::uint64_t trackId, const s
     if (clip_window::sameLanes(clip->lanes, lanes))
         return true;
     prepareMidiMutation(trackId, clipId);
+    // Its controllers go to the instrument with the notes; the others drive
+    // the track.
+    const auto controllersIn = [](const auto& all) {
+        std::remove_cvref_t<decltype(all)> sent;
+        for (const auto& [name, points] : all)
+            if (clip_controllers::sentBy(name))
+                sent.emplace(name, points);
+        return sent;
+    };
+    const auto resend = !clip_window::sameLanes(controllersIn(clip->lanes), controllersIn(lanes));
     clip->lanes = std::move(lanes);
-    if (playedMidiClip(*track) == clip)
+    if (resend)
+        publishMidiSequence(*track);
+    else if (playedMidiClip(*track) == clip)
         publishMidiClipAutomation(*track, *clip);
     return true;
 }
@@ -16578,6 +16867,40 @@ void assignExpressionChannels(Notes& notes)
     }
 }
 
+std::vector<AudioTrackController::AutomationPoint> AudioTrackController::midiLaneHeard(
+    const MidiClip& clip, const std::vector<AutomationPoint>& points, const bool logarithmic) const
+{
+    auto heard = clip_window::pointsHeard(points, clip.loop(), logarithmic);
+    for (auto& point : heard) {
+        const auto beat = clip.startBeats + point.timeSeconds;
+        point.timeSeconds = timeAtBeat(beat);
+        const auto beatSeconds = timeAtBeat(beat + 1.0) - point.timeSeconds;
+        point.handles.inTime = static_cast<float>(point.handles.inTime * beatSeconds);
+        point.handles.outTime = static_cast<float>(point.handles.outTime * beatSeconds);
+    }
+    return heard;
+}
+
+namespace {
+
+// Which lane of `lanes` sends that controller, made when none does yet.
+clip_controllers::Lane& laneSending(clip_controllers::Lanes& lanes, const int what)
+{
+    const auto found = std::ranges::find(lanes, what, &clip_controllers::Lane::what);
+    return found != lanes.end() ? *found : lanes.emplace_back(clip_controllers::Lane { what, {} });
+}
+
+std::shared_ptr<const clip_controllers::Lanes> controllersOf(clip_controllers::Lanes lanes)
+{
+    if (lanes.empty())
+        return nullptr;
+    for (auto& lane : lanes)
+        std::ranges::stable_sort(lane.spans, {}, &clip_controllers::Span::start);
+    return std::make_shared<const clip_controllers::Lanes>(std::move(lanes));
+}
+
+} // namespace
+
 void AudioTrackController::publishMidiSequence(MidiPlaybackTrack& track)
 {
     if (midiBatchDepth_ > 0) {
@@ -16611,9 +16934,15 @@ void AudioTrackController::publishMidiSequence(MidiPlaybackTrack& track)
             noteCount += clip.notes.size();
     scheduled->reserve(noteCount);
     double lengthSeconds = 0.0;
+    clip_controllers::Lanes sent;
     for (const auto& clip : track.clips) {
         if (clip.launcherScene >= 0)
             continue;
+        for (const auto& [name, points] : clip.lanes)
+            if (const auto what = clip_controllers::sentBy(name); what && !points.empty())
+                if (auto heard = midiLaneHeard(clip, points); !heard.empty())
+                    laneSending(sent, *what).spans.push_back(
+                        { timeAtBeat(clip.startBeats), timeAtBeat(clip.startBeats + clip.lengthBeats), std::move(heard) });
         // Its loop's turns included. (One note's curves serve all of them.)
         // One that the left edge cuts: the curves of what is left of it.
         const MidiNote* of = nullptr;
@@ -16635,7 +16964,7 @@ void AudioTrackController::publishMidiSequence(MidiPlaybackTrack& track)
     });
     assignExpressionChannels(*scheduled);
     track.contentSeconds = lengthSeconds;
-    track.synth.setPart(std::move(scheduled), { .song = true });
+    track.synth.setPart(std::move(scheduled), { .song = true }, controllersOf(std::move(sent)));
     refreshTransportRanges();
 }
 
@@ -16736,9 +17065,15 @@ void AudioTrackController::publishMidiClipPart(
                   return first.startSeconds < second.startSeconds;
               });
     assignExpressionChannels(*scheduled);
+    // Its lanes over all the time it plays.
+    clip_controllers::Lanes sent;
+    for (const auto& [name, points] : clip.lanes)
+        if (const auto what = clip_controllers::sentBy(name); what && !points.empty())
+            laneSending(sent, *what).spans.push_back({ -1.0e6, 1.0e6, inSeconds(points, secondsPerBeat) });
     track.synth.setPart(std::move(scheduled), { .endSeconds = range.end, .loopStartSeconds = range.loopStart,
                                                 .loopEndSeconds = range.loopEnd, .looping = clip.looping,
-                                                .beatSeconds = secondsPerBeat });
+                                                .beatSeconds = secondsPerBeat },
+                        controllersOf(std::move(sent)));
     if (track.launched.clipId == clip.id) {
         track.launched.startSeconds = range.start;
         track.launched.endSeconds = range.end;

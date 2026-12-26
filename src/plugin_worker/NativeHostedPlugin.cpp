@@ -6,6 +6,7 @@
 #include <cydaw/base/DispatchPause.h>
 #include <cydaw/base/LegacyPluginState.h>
 #include <filesystem>
+#include <span>
 #include <stdexcept>
 #include <thread>
 namespace cydaw::plugins {
@@ -129,6 +130,7 @@ bool NativeHostedPlugin::load(const base::File &file, const base::Text &id,
 }
 void NativeHostedPlugin::refreshDescription() {
   const auto &d = *plugin_.description();
+  controllersKnown_ = false;
   description.name = base::Text(d.plugin.name);
   description.descriptiveName = base::Text(d.plugin.id);
   description.manufacturerName = base::Text(d.plugin.vendor);
@@ -181,6 +183,98 @@ void NativeHostedPlugin::syncValues() {
     p->textValue_ = std::numeric_limits<double>::quiet_NaN();
   }
 }
+// A VST3 has each controller move one of its parameters, or none. Which ones
+// is known to the library alone, which refuses a whole block for one
+// controller that moves none, and says nothing beforehand. So it is asked in
+// blocks it refuses anyway, their last event being for a parameter that does
+// not exist: the plug-in hears of none of them, and the reason given tells
+// whether what came before was taken.
+void NativeHostedPlugin::learnControllers() {
+  for (auto &taken : controllersTaken_)
+    taken.reset();
+  controllersKnown_ = true;
+  const auto *layout = plugin_.description();
+  // (A CLAP says itself whether it takes MIDI.)
+  if (!layout || layout->noteInputs.empty() ||
+      layout->plugin.format == PluginFormat::clap)
+    return;
+  PluginEvent nobody;
+  nobody.kind = PluginEventKind::gestureBegin;
+  nobody.id = 0xfffffffeu;
+  while (std::any_of(layout->parameters.begin(), layout->parameters.end(),
+                     [&](const auto &p) { return p.id == nobody.id; }))
+    --nobody.id;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  auto answers = true;
+  // Whether the plug-in takes all of these.
+  const auto takes = [&](const int channel, const auto &wanted) {
+    if (!answers)
+      return false;
+    events_.reset();
+    for (const int what : wanted) {
+      const auto message = midi::controllers::messageFor(what, channel + 1, 0);
+      PluginEvent event;
+      event.kind = PluginEventKind::midi1;
+      event.port = 0;
+      event.bytes = {message.getRawData(), std::size_t(message.getRawDataSize())};
+      (void)events_.add(event);
+    }
+    (void)events_.add(nobody);
+    PluginProcess<float> process{inputs_, outputs_, options_.maximumFrames, &events_, &result_, nullptr};
+    std::uint64_t ticket{};
+    auto status = plugin_.submit(process, ticket);
+    if (status == Status::ok)
+      while ((status = plugin_.collect(process, ticket)) == Status::would_block) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+          (void)plugin_.discard(ticket);
+          break;
+        }
+        std::this_thread::yield();
+      }
+    // Anything else said than one of the two reasons: nothing can be learnt.
+    answers = status == Status::invalid_argument || status == Status::unsupported_format;
+    return status == Status::invalid_argument;
+  };
+  std::vector<int> all;
+  for (int what = 0; what < midi::controllers::count; ++what)
+    if (midi::controllers::exists(what))
+      all.push_back(what);
+  // The first channel's, all at once, then by tens, then one by one.
+  auto &first = controllersTaken_[0];
+  const auto keep = [&first](const auto &taken) {
+    for (const int what : taken)
+      first.set(std::size_t(what));
+  };
+  if (takes(0, all))
+    keep(all);
+  else
+    for (std::size_t begin = 0; begin < all.size(); begin += 10) {
+      const std::span ten{all.data() + begin, std::min<std::size_t>(10, all.size() - begin)};
+      if (takes(0, ten))
+        keep(ten);
+      else
+        for (const int what : ten)
+          if (takes(0, std::span{&what, 1}))
+            first.set(std::size_t(what));
+    }
+  // The others' the same; else, among many, those a note with a channel of
+  // its own sends.
+  std::erase_if(all, [&first](const int what) { return !first.test(std::size_t(what)); });
+  auto some = all;
+  if (some.size() > 12)
+    some = {midi::controllers::pitchBend, midi::controllers::pressure, 74, 11, 43, 1, 64};
+  for (int channel = 1; channel < 16 && !all.empty(); ++channel) {
+    if (takes(channel, all)) {
+      controllersTaken_[channel] = first;
+      continue;
+    }
+    for (const int what : some)
+      if (first.test(std::size_t(what)) && takes(channel, std::span{&what, 1}))
+        controllersTaken_[channel].set(std::size_t(what));
+  }
+  events_.reset();
+  result_.reset();
+}
 void NativeHostedPlugin::prepareToPlay(double rate, int frames) {
   base::ScopedEventDispatchPause pause;
   releaseResources();
@@ -225,6 +319,8 @@ void NativeHostedPlugin::prepareToPlay(double rate, int frames) {
                 0.f);
   }
   latency_ = int(plugin_.timing().latencyFrames);
+  if (!controllersKnown_)
+    learnControllers();
 }
 void NativeHostedPlugin::releaseResources() {
   base::ScopedEventDispatchPause pause;
@@ -273,7 +369,13 @@ void NativeHostedPlugin::submitBlock(audio::SampleBuffer<float> &buffer,
         p->sent = value;
     }
   }
+  const auto *layout = plugin_.description();
+  const bool isClap = layout && layout->plugin.format == PluginFormat::clap;
   for (const auto m : midi) {
+    if (const auto moved = midi::controllers::movedBy(m.data, m.numBytes);
+        moved.what >= 0 && !isClap &&
+        !controllersTaken_[moved.channel - 1].test(std::size_t(moved.what)))
+      continue;
     PluginEvent event;
     event.kind =
         m.numBytes > 3 ? PluginEventKind::sysex : PluginEventKind::midi1;
@@ -453,6 +555,8 @@ bool NativeHostedPlugin::processRealtime(audio::SampleBuffer<float> &buffer,
       const auto note = message.numBytes == 3 && (status == 0x80 || status == 0x90);
       const auto channel = message.data[0] & 15;
       const auto panic = message.numBytes == 3 && status == 0xb0 && (message.data[1] == 120 || message.data[1] == 123);
+      const auto moved = midi::controllers::movedBy(message.data, message.numBytes);
+      const auto taken = moved.what >= 0 && controllersTaken_[channel].test(std::size_t(moved.what));
       auto& held = heldNotes_[channel];
       auto& sustained = pedalNotes_[channel];
       const auto release = [&](const std::bitset<128>& keys, const bool choke) {
@@ -471,7 +575,8 @@ bool NativeHostedPlugin::processRealtime(audio::SampleBuffer<float> &buffer,
         sustained.reset();
         pedals_.reset(channel);
       }
-      if (nativeNotes && !acceptsMidi && message.numBytes == 3 && status == 0xb0 && message.data[1] == 64) {
+      // (Its notes are held here for a plug-in that has no pedal.)
+      if (nativeNotes && !acceptsMidi && !taken && moved.what == midi::controllers::sustain) {
         const bool down = message.data[2] >= 64;
         if (!down && pedals_.test(channel)) {
           release(sustained, false);
@@ -500,10 +605,9 @@ bool NativeHostedPlugin::processRealtime(audio::SampleBuffer<float> &buffer,
         event.value = double(message.data[2]) / 127.0;
         if (events_.add(event) == Status::ok)
           held.set(key, down);
-      } else if (acceptsMidi || (!isClap && (status == 0xa0 || message.data[0] == 0xf0))) {
-        // An unmapped VST3 CC fails the entire Core process block. The
-        // public host API has no CC assignment query, so only send events
-        // with a guaranteed VST3 translation here.
+      } else if (acceptsMidi || taken || (!isClap && (status == 0xa0 || message.data[0] == 0xf0))) {
+        // (A controller the plug-in does not take would have the whole block
+        // refused: learnControllers.)
         event.kind = message.data[0] == 0xf0 ? PluginEventKind::sysex : PluginEventKind::midi1;
         event.bytes = {message.data, std::size_t(message.numBytes)};
         (void)events_.add(event);

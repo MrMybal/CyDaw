@@ -121,7 +121,18 @@ void pictureTangents(ImDrawList* list, const ImVec2 min, const ImVec2 max, const
     dot(list, centre, min, max, colour, 1.2f);
 }
 
-constexpr ui::Picture shapePictures[] = { pictureStraight, pictureBent, pictureSpline, pictureTangent, pictureTangents };
+// A step: a value, then another at once.
+void pictureHold(ImDrawList* list, const ImVec2 min, const ImVec2 max, const ImU32 colour)
+{
+    const ImVec2 points[] = { inBox(min, max, 0.0f, 0.85f), inBox(min, max, 0.5f, 0.85f), inBox(min, max, 0.5f, 0.12f),
+                              inBox(min, max, 1.0f, 0.12f) };
+    list->AddPolyline(points, 4, colour, strokeOf(min, max));
+    dot(list, points[0], min, max, colour);
+    dot(list, points[2], min, max, colour);
+}
+
+constexpr ui::Picture shapePictures[] = { pictureStraight, pictureBent, pictureSpline, pictureTangent, pictureTangents, pictureHold };
+static_assert(std::size(shapePictures) == engine::curveShapeCount);
 
 } // namespace
 
@@ -142,6 +153,8 @@ const char* Editor::shapeName(const int shape)
         return L("Bézier", "Bezier");
     case CurveShape::tangents:
         return L("Bézier libre", "Free Bezier");
+    case CurveShape::hold:
+        return L("Palier", "Step");
     default:
         return L("Droit", "Straight");
     }
@@ -186,6 +199,11 @@ double Editor::valueOf(const Lane& lane, const double part)
     const auto minimum = lane.minimum;
     const auto maximum = std::max(lane.minimum + 1.0e-9, lane.maximum);
     return cyui::Axis{{minimum, maximum}, onLogScale(lane)}.value(n);
+}
+
+double Editor::valuePut(const Lane& lane, const double part)
+{
+    return valueOf(lane, lane.onOff ? std::round(std::clamp(part, 0.0, 1.0)) : part);
 }
 
 double Editor::valueAt(const std::vector<Point>& points, const Lane& lane, const double time)
@@ -280,14 +298,63 @@ bool Editor::setShape(std::vector<Point>& points, const Lane& lane, const int sh
     return changed;
 }
 
+std::vector<Point> Editor::withStroke(const std::vector<Point>& points, const Lane& lane) const
+{
+    if (stroke_.empty())
+        return points;
+    constexpr auto here = 1.0e-9;
+    const auto close = strokeClose_; // of the lane's height
+    constexpr auto hold = static_cast<int>(CurveShape::hold);
+    const auto from = stroke_.begin()->first;
+    const auto to = stroke_.rbegin()->first;
+    auto id = freshId(points);
+    std::vector<Point> out;
+    std::vector<Point> after;
+    // What is in force at a time (its shape goes on past what is drawn).
+    const Point* over = nullptr;
+    for (const auto& point : points) {
+        if (point.time < from - here)
+            out.push_back(point);
+        else if (point.time > to + here)
+            after.push_back(point);
+        if (point.time <= to + here)
+            over = &point;
+    }
+    const std::vector<std::pair<double, double>> drawn(stroke_.begin(), stroke_.end());
+    std::vector<char> kept(drawn.size());
+    if (stepped_) {
+        for (std::size_t index = 0; index < drawn.size(); ++index)
+            kept[index] = index == 0 || valuePut(lane, drawn[index].second) != valuePut(lane, drawn[index - 1].second);
+    } else {
+        engine::markLineThrough(
+            0, drawn.size() - 1, [&drawn](const std::size_t index) { return drawn[index].first; },
+            [&drawn](const std::size_t index) { return drawn[index].second; }, close, kept);
+    }
+    // (One click: a point on the curve, nothing to keep around it.)
+    const auto line = drawn.size() > 1;
+    if (line && !out.empty() && out.back().shape != hold)
+        if (const auto was = valueAt(points, lane, from); std::abs(partOf(lane, was) - drawn.front().second) > close)
+            out.push_back({ id++, from, was });
+    for (std::size_t index = 0; index < drawn.size(); ++index)
+        if (kept[index] != 0)
+            out.push_back({ id++, drawn[index].first, valuePut(lane, drawn[index].second), stepped_ ? hold : lane.newShape });
+    if (line && !stepped_ && !after.empty())
+        if (const auto was = valueAt(points, lane, to); std::abs(partOf(lane, was) - drawn.back().second) > close)
+            out.push_back({ id++, to, was, over != nullptr && over->shape == hold ? hold : 0 });
+    out.insert(out.end(), after.begin(), after.end());
+    return out;
+}
+
 std::vector<Point> Editor::shownPoints(const std::vector<Point>& points, const Lane& lane) const
 {
+    if (drawing_)
+        return withStroke(points, lane);
     if (dragging_ && moved_) {
         auto shown = before_;
         for (auto& point : shown)
             if (selected_.contains(point.id)) {
                 point.time += dragTime_;
-                point.value = valueOf(lane, partOf(lane, point.value) + dragPart_);
+                point.value = valuePut(lane, partOf(lane, point.value) + dragPart_);
             }
         sortByTime(shown);
         return shown;
@@ -339,8 +406,16 @@ bool Editor::draw(const char* id, const ImVec2 min, const ImVec2 max, std::vecto
         std::vector<ImVec2> line;
         const auto step = dp(2.0f);
         line.reserve(static_cast<std::size_t>((max.x - min.x) / step) + 2);
+        std::size_t turn = 1;
         for (auto x = min.x; x < max.x + step; x += step) {
             const auto at = std::min(x, max.x);
+            // A step is upright, where its next point is.
+            for (; turn < shown.size() && view.xOf(shown[turn].time) <= at; ++turn)
+                if (const auto there = view.xOf(shown[turn].time);
+                    shown[turn - 1].shape == static_cast<int>(CurveShape::hold) && there >= min.x) {
+                    line.emplace_back(there, yOf(shown[turn - 1].value));
+                    line.emplace_back(there, yOf(shown[turn].value));
+                }
             line.emplace_back(at, yOf(valueAt(shown, lane, view.timeAt(at))));
         }
         if (lane.filled)
@@ -431,14 +506,25 @@ bool Editor::draw(const char* id, const ImVec2 min, const ImVec2 max, std::vecto
     const auto here = view.timeAt(mouse.x);
     const auto clampTime = [&view](const double time) { return std::clamp(time, view.minimumTime, view.maximumTime); };
     auto changed = false;
-    if (laneHovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && !hoveredHandle) {
+    const auto draws = view.pencil || (!view.hostInput && io.KeyCtrl && io.KeyShift);
+    if (draws && activated) {
+        focused_ = true;
+        drawing_ = true;
+        selected_.clear();
+        // (Ctrl+Shift, or the pencil and Shift: which of the two is held.)
+        stepped_ = lane.onOff || (io.KeyShift && !io.KeyCtrl);
+        stroke_.clear();
+        strokeClose_ = std::clamp(1.05 / std::max(1.0, static_cast<double>(tall)), 0.006, 0.05);
+        strokeTime_ = clampTime(stepped_ ? view.snap(here) : here);
+        stroke_[strokeTime_] = partAt(mouse.y);
+    } else if (!drawing_ && laneHovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && !hoveredHandle && !view.pencil) {
         if (hovered) {
             // A double click on a point removes it.
             std::erase_if(points, [&](const Point& point) { return point.id == *hovered; });
             selected_.erase(*hovered);
         } else {
             // A point where the double click is.
-            const Point point { freshId(points), clampTime(view.snap(here)), valueOf(lane, partAt(mouse.y)) };
+            const Point point { freshId(points), clampTime(view.snap(here)), valuePut(lane, partAt(mouse.y)), lane.newShape };
             points.push_back(point);
             selected_ = { point.id };
         }
@@ -499,6 +585,17 @@ bool Editor::draw(const char* id, const ImVec2 min, const ImVec2 max, std::vecto
                 selected_.clear();
         }
     }
+    if (active && drawing_) {
+        // What it goes over again gives way.
+        const auto time = clampTime(stepped_ ? view.snap(here) : here);
+        const auto low = std::min(time, strokeTime_);
+        const auto high = std::max(time, strokeTime_);
+        std::erase_if(stroke_, [&](const auto& drawn) { return drawn.first > low && drawn.first < high; });
+        stroke_[time] = partAt(mouse.y);
+        strokeTime_ = time;
+        ui::tooltip((lane.formatValue ? lane.formatValue(valuePut(lane, partAt(mouse.y))) : cydaw::base::Text(valuePut(lane, partAt(mouse.y)), 3))
+                        .toRawUTF8());
+    }
     if (active && dragging_) {
         dragTime_ = clampTime(view.snap(grabTime_ + (here - dragFrom_))) - grabTime_;
         dragPart_ = partAt(mouse.y) - grabPart_;
@@ -526,10 +623,12 @@ bool Editor::draw(const char* id, const ImVec2 min, const ImVec2 max, std::vecto
                 }
             }
     if (deactivated) {
-        if ((dragging_ && moved_) || bending_ || handleSide_ != 0) {
+        if (drawing_ || (dragging_ && moved_) || bending_ || handleSide_ != 0) {
             points = shownPoints(points, lane);
             changed = true;
         }
+        drawing_ = false;
+        stroke_.clear();
         dragging_ = false;
         moved_ = false;
         bending_ = false;
@@ -605,12 +704,23 @@ bool Editor::draw(const char* id, const ImVec2 min, const ImVec2 max, std::vecto
                     ui::tooltip(text.toRawUTF8());
                 }
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        } else if (!dragging_ && !framing_ && !bending_ && handleSide_ == 0) {
-            ui::tooltip(L("Double-clic : un point (sur un point : le retirer) · clic : le choisir (Ctrl : un de plus) · glisser dans le vide : encadrer · "
-                          "glisser : déplacer les points choisis (Alt : sans aimant) · Alt+glisser entre deux points : courber · Suppr · Ctrl+C / Ctrl+V · "
-                          "clic droit : forme, menu",
-                          "Double click: a point (on a point: remove it) · click: pick it (Ctrl: one more) · drag in the empty lane: frame · drag: move "
-                          "the picked points (Alt: no snap) · Alt+drag between two points: bend · Delete · Ctrl+C / Ctrl+V · right click: shape, menu"));
+        } else if (view.pencil && !drawing_) {
+            ui::tooltip(L("Crayon : glisser pour dessiner la courbe (Maj : en marches sur la grille) · clic : un point · clic droit : menu",
+                          "Pencil: drag to draw the curve (Shift: in steps on the grid) · click: a point · right click: menu"));
+        } else if (!drawing_ && !dragging_ && !framing_ && !bending_ && handleSide_ == 0) {
+            ui::tooltip(view.hostInput
+                            ? L("Double-clic : un point (sur un point : le retirer) · clic : le choisir (Ctrl : un de plus) · glisser dans le vide : "
+                                "encadrer · glisser : déplacer les points choisis (Alt : sans aimant) · Alt+glisser entre deux points : courber · Suppr · "
+                                "Ctrl+C / Ctrl+V · clic droit : forme, menu",
+                                "Double click: a point (on a point: remove it) · click: pick it (Ctrl: one more) · drag in the empty lane: frame · drag: "
+                                "move the picked points (Alt: no snap) · Alt+drag between two points: bend · Delete · Ctrl+C / Ctrl+V · right click: "
+                                "shape, menu")
+                            : L("Double-clic : un point (sur un point : le retirer) · clic : le choisir (Ctrl : un de plus) · glisser dans le vide : "
+                                "encadrer · Ctrl+Maj+glisser : dessiner à main levée · glisser : déplacer les points choisis (Alt : sans aimant) · "
+                                "Alt+glisser entre deux points : courber · Suppr · Ctrl+C / Ctrl+V · clic droit : forme, menu",
+                                "Double click: a point (on a point: remove it) · click: pick it (Ctrl: one more) · drag in the empty lane: frame · "
+                                "Ctrl+Shift+drag: draw freehand · drag: move the picked points (Alt: no snap) · Alt+drag between two points: bend · "
+                                "Delete · Ctrl+C / Ctrl+V · right click: shape, menu"));
         }
     }
     if (dragging_ && moved_)
@@ -667,7 +777,9 @@ bool Editor::shapeButtons(std::vector<Point>& points, const Lane& lane)
           "B-Spline: the curve passes near the point, smooth, pulled by it and its neighbours" },
         { "Bézier : une tangente, deux poignées alignées de même longueur", "Bezier: one tangent, two handles in a line, the same length" },
         { "Bézier libre : une poignée libre de chaque côté", "Free Bezier: a free handle on each side" },
+        { "Palier : sa valeur jusqu'au point suivant, puis d'un coup celle-là", "Step: its value until the next point, then that one's at once" },
     };
+    static_assert(std::size(tips) == engine::curveShapeCount);
     for (auto shape = 0; shape < engine::curveShapeCount; ++shape) {
         ImGui::SameLine(0.0f, shape == 0 ? dp(4.0f) : dp(2.0f));
         auto on = !mixed && shared && *shared == shape;

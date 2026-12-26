@@ -97,7 +97,9 @@ Un instrument SFZ joue **comme il bouge** :
 - les contrôleurs viennent de la **carte** (`sampler.ccN`, −1 : la valeur de départ de la carte
   d'échantillons) et du **MIDI de la piste** : le synthétiseur (`PlanSynthesiser`) les tient dans
   `SamplerPlaying` (partagé par les voix), suit la carte à chaque bloc (un contrôleur que la carte ou
-  l'automation bouge reprend sa valeur, les autres restent où le MIDI les a mis ; CC 121 les remet tous) ;
+  l'automation bouge reprend sa valeur, les autres restent où le MIDI les a mis ; CC 121 les remet tous) ; le
+  MIDI vient du clavier et des couloirs `cc.N` des clips (V2_INTERFACE.md, « Contrôleurs MIDI d'un clip ») ;
+  un CC 11 que la carte ne lit pas est le niveau de l'instrument ;
 - une touche de **keyswitch** (`sw_lokey`..`sw_hikey`, les `sw_last`) ne joue rien : elle choisit
   l'articulation des notes suivantes (sinon celle de la carte, sinon `sw_default`) ;
 - **déclencheurs** : `first` (une touche seule), `legato` (jouée par-dessus une autre), `release` (une touche

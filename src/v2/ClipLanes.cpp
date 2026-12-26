@@ -1,5 +1,6 @@
 #include "ClipLanes.h"
 
+#include "ClipControllers.h"
 #include "Theme.h"
 #include "Widgets.h"
 
@@ -11,8 +12,76 @@ namespace cydaw::v2 {
 
 using ui::dp;
 using ui::L;
+namespace controllers = midi::controllers;
 
 namespace clip_lanes {
+namespace {
+
+// What the MIDI standard calls them; null: a number is all it has.
+const char* standardName(const int what)
+{
+    switch (what) {
+    case 0: return L("Banque", "Bank");
+    case 1: return "Modulation";
+    case 2: return L("Souffle", "Breath");
+    case 4: return L("Pédale de contrôle", "Foot controller");
+    case 5: return L("Durée du portamento", "Portamento time");
+    case 7: return L("Volume MIDI", "MIDI volume");
+    case 8: return "Balance";
+    case 10: return L("Panoramique MIDI", "MIDI pan");
+    case 11: return "Expression";
+    case 64: return "Sustain";
+    case 65: return "Portamento";
+    case 66: return "Sostenuto";
+    case 67: return "Una corda";
+    case 68: return "Legato";
+    case 69: return "Hold 2";
+    case 71: return L("Résonance", "Resonance");
+    case 72: return L("Relâchement", "Release");
+    case 73: return L("Attaque", "Attack");
+    case 74: return L("Brillance", "Brightness");
+    case 75: return L("Déclin", "Decay");
+    case 76: return L("Vitesse du vibrato", "Vibrato rate");
+    case 77: return L("Profondeur du vibrato", "Vibrato depth");
+    case 78: return L("Retard du vibrato", "Vibrato delay");
+    case 91: return L("Réverbération", "Reverb");
+    case 92: return "Tremolo";
+    case 93: return "Chorus";
+    case 94: return L("Désaccord", "Detune");
+    case 95: return "Phaser";
+    case controllers::pitchBend: return "Pitch bend";
+    case controllers::pressure: return "Aftertouch";
+    default: return nullptr;
+    }
+}
+
+// Where each is when nothing has moved it yet.
+double usualValue(const int what)
+{
+    switch (what) {
+    case 7: return 100.0;
+    case 11: return 127.0;
+    case 8:
+    case 10: return 64.0;
+    default: return what >= 71 && what <= 78 ? 64.0 : 0.0;
+    }
+}
+
+} // namespace
+
+cydaw::base::Text controllerName(const std::vector<Studio::MasterLaneChoice>& choices, const int what)
+{
+    const auto* name = standardName(what);
+    if (what >= controllers::numbered)
+        return cydaw::base::Text::fromUTF8(name);
+    const auto number = "CC " + cydaw::base::Text(what);
+    // An SFZ names those it reads.
+    const auto knob = "sampler.cc" + cydaw::base::Text(what);
+    for (const auto& choice : choices)
+        if (choice.binding.endsWith(knob))
+            return choice.label.fromLastOccurrenceOf(cydaw::base::Text::fromUTF8(" \xc2\xb7 "), false, false).trim() + " (" + number + ")";
+    return name != nullptr ? cydaw::base::Text::fromUTF8(name) + " (" + number + ")" : number;
+}
 
 cydaw::base::Text barsBeats(const double beats, const int numerator, const bool withBeat)
 {
@@ -34,6 +103,8 @@ cydaw::base::Text panText(const double value)
 
 cydaw::base::Text labelOf(const std::vector<Studio::MasterLaneChoice>& choices, const cydaw::base::Text& name)
 {
+    if (const auto what = app::clip_controllers::sentBy(name))
+        return controllerName(choices, *what);
     for (const auto& choice : choices)
         if (choice.binding == name)
             return choice.label;
@@ -42,8 +113,13 @@ cydaw::base::Text labelOf(const std::vector<Studio::MasterLaneChoice>& choices, 
 
 cydaw::base::Text fitted(const cydaw::base::Text& label, const float width)
 {
+    if (ImGui::CalcTextSize(label.toRawUTF8()).x <= width)
+        return label;
+    // ("Modulation (CC 1)": without its number.)
+    if (const auto named = label.upToLastOccurrenceOf(" (CC ", false, false); named.isNotEmpty() && label.endsWithChar(U')') && named != label)
+        return named;
     const auto own = label.fromLastOccurrenceOf(cydaw::base::Text::fromUTF8(" \xc2\xb7 "), false, false).trim();
-    return own.isEmpty() || ImGui::CalcTextSize(label.toRawUTF8()).x <= width ? label : own;
+    return own.isEmpty() ? label : own;
 }
 
 curves::Lane describe(const std::vector<Studio::MasterLaneChoice>& choices, const cydaw::base::Text& name)
@@ -58,6 +134,29 @@ curves::Lane describe(const std::vector<Studio::MasterLaneChoice>& choices, cons
     lane.logarithmic = choice != nullptr && choice->logarithmic && lane.minimum > 0.0;
     lane.fallback = choice != nullptr ? choice->value : lane.minimum;
     lane.colour = theme::palette().modulation;
+    if (const auto what = app::clip_controllers::sentBy(name)) {
+        lane.colour = theme::palette().accent;
+        lane.fallback = usualValue(*what);
+        if (*what == controllers::pitchBend) {
+            lane.minimum = -1.0;
+            lane.formatValue = [](const double value) {
+                char text[32];
+                std::snprintf(text, sizeof(text), "%+.0f %%", value * 100.0);
+                return cydaw::base::Text::fromUTF8(text);
+            };
+            return lane;
+        }
+        lane.filled = true;
+        lane.maximum = 127.0;
+        lane.onOff = controllers::isSwitch(*what);
+        if (lane.onOff)
+            lane.newShape = static_cast<int>(engine::CurveShape::hold);
+        lane.formatValue = [pedal = lane.onOff](const double value) {
+            const auto number = cydaw::base::Text(static_cast<int>(std::lround(value)));
+            return pedal ? number + (value >= 64.0 ? L(" (enfoncée)", " (down)") : L(" (levée)", " (up)")) : number;
+        };
+        return lane;
+    }
     if (name == Studio::clipPanLane) {
         lane.formatValue = panText;
         return lane;
@@ -120,6 +219,15 @@ bool MidiClipLanes::setPoints(const TrackRef& track, const MidiClip& clip, const
             lane.push_back({ point.id, point.time, static_cast<float>(point.value),
                              static_cast<app::AudioTrackController::AutomationCurve>(engine::clampedCurveShape(point.shape)), point.bend,
                              point.handles });
+        if (const auto what = app::clip_controllers::sentBy(name)) {
+            // The first point of a pedal: it is up until there.
+            if (!clip.lanes.contains(name))
+                lane = app::clip_controllers::fromRest(*what, std::move(lane));
+            // It has no way between its values.
+            if (controllers::isSwitch(*what))
+                for (auto& point : lane)
+                    point.curve = app::AudioTrackController::AutomationCurve::hold;
+        }
     }
     if (!studio_.engine().setMidiClipLanes(track.midiId, clip.id, std::move(lanes)))
         return false;
@@ -154,6 +262,42 @@ bool MidiClipLanes::drawBar(const TrackRef& track, const MidiClip& clip, const T
     if (found->second.drawBar(points, laneOf(choices, focused_, timeline), timeline.gridStep))
         (void) setPoints(track, clip, focused_, points);
     return true;
+}
+
+std::optional<cydaw::base::Text> MidiClipLanes::choose(const std::vector<Studio::MasterLaneChoice>& choices, const MidiClip& clip,
+                                                       const std::vector<cydaw::base::Text>& shown, const cydaw::base::Text& current,
+                                                       const bool adding)
+{
+    std::optional<cydaw::base::Text> picked;
+    const auto item = [&](const cydaw::base::Text& name, const cydaw::base::Text& label) {
+        const auto points = clip.lanes.find(name);
+        const auto text = points != clip.lanes.end() && !points->second.empty() ? label + cydaw::base::Text::fromUTF8("  \xe2\x97\x8f") : label;
+        const auto there = std::find(shown.begin(), shown.end(), name) != shown.end();
+        if (ImGui::MenuItem((text + "##" + name).toRawUTF8(), nullptr, adding ? there : name == current, !adding || !there))
+            picked = name;
+    };
+    const auto sends = [&](const int what) { item(app::clip_controllers::laneFor(what), clip_lanes::controllerName(choices, what)); };
+    // (Its volume and its pan come first.)
+    ImGui::TextDisabled("%s", L("La piste", "The track"));
+    for (std::size_t index = 0; index < std::min<std::size_t>(2, choices.size()); ++index)
+        item(choices[index].binding, choices[index].label);
+    ImGui::Separator();
+    ImGui::TextDisabled("%s", L("Contrôleurs MIDI, envoyés à l'instrument", "MIDI controllers, sent to the instrument"));
+    for (const auto what : { controllers::modulation, controllers::expression, controllers::sustain, 2, 7, 10, 66, 67, controllers::pitchBend,
+                             controllers::pressure })
+        sends(what);
+    if (ImGui::BeginMenu(L("Tous les CC", "All CCs"))) {
+        for (auto what = 0; what < controllers::numbered; ++what)
+            sends(what);
+        ImGui::EndMenu();
+    }
+    ImGui::Separator();
+    ImGui::TextDisabled("%s", L("Les potards des cartes", "The cards' knobs"));
+    for (std::size_t index = 2; index < choices.size(); ++index)
+        item(choices[index].binding, choices[index].label);
+    if (choices.size() <= 2)
+        ImGui::TextDisabled("%s", L("(les potards des cartes de la piste viennent ici)", "(the knobs of the track's cards come here)"));
+    return picked;
 }
 
 void MidiClipLanes::draw(const TrackRef& track, const MidiClip& clip, const Timeline& timeline, const ImVec2 headerMin, const ImVec2 laneMin,
@@ -194,32 +338,34 @@ void MidiClipLanes::draw(const TrackRef& track, const MidiClip& clip, const Time
         const auto called = clip_lanes::fitted(clip_lanes::labelOf(choices, name), headerWidth - dp(hasPoints(name) ? 28.0f : 14.0f));
         if (ImGui::BeginCombo("##laneParameter", marked(called, name).toRawUTF8(),
                               ImGuiComboFlags_HeightLarge | ImGuiComboFlags_NoArrowButton)) {
-            for (const auto& option : choices)
-                if (ImGui::Selectable((marked(option.label, option.binding) + "##" + option.binding).toRawUTF8(), option.binding == name))
-                    changeRow = std::make_pair(row, option.binding);
-            if (choices.size() <= 2)
-                ImGui::TextDisabled("%s", L("(les potards des cartes de la piste viennent ici)", "(the knobs of the track's cards come here)"));
+            if (const auto picked = choose(choices, clip, shown, name, false))
+                changeRow = std::make_pair(row, *picked);
             ImGui::EndCombo();
         }
         ui::tooltip((clip_lanes::labelOf(choices, name) + "\n"
-                     + ui::Ls("La valeur de la piste que ce couloir automatise dans le clip : sa courbe suit le clip et se répète avec lui",
-                              "The track's value this lane automates in the clip: its curve goes with the clip and repeats with it"))
+                     + (app::clip_controllers::sentBy(name)
+                            ? ui::Ls("Ce que le clip envoie à l'instrument de la piste avec ses notes : cliquez pour un autre contrôleur, ou une "
+                                     "valeur de la piste",
+                                     "What the clip sends the track's instrument with its notes: click for another controller, or a value of the "
+                                     "track")
+                            : ui::Ls("La valeur de la piste que ce couloir automatise dans le clip : sa courbe suit le clip et se répète avec lui. "
+                                     "Cliquez pour une autre, ou un contrôleur MIDI",
+                                     "The track's value this lane automates in the clip: its curve goes with the clip and repeats with it. Click for "
+                                     "another one, or a MIDI controller")))
                         .toRawUTF8());
         if (rowHeight >= dp(38.0f)) {
             ImGui::SetCursorScreenPos(ImVec2(headerMin.x + dp(3.0f), ImGui::GetCursorScreenPos().y));
             if (ImGui::SmallButton("+"))
                 ImGui::OpenPopup("##addLaneRow");
-            ui::tooltip(L("Un autre couloir d'automation", "Another automation lane"));
+            ui::tooltip(L("Un autre couloir : une valeur de la piste, un contrôleur MIDI, un potard",
+                          "Another lane: a value of the track, a MIDI controller, a knob"));
             ImGui::SameLine(0.0f, dp(2.0f));
             if (ImGui::SmallButton(cydaw::base::Text::fromUTF8("\xc3\x97").toRawUTF8()))
                 removeRow = row;
             ui::tooltip(L("Retirer ce couloir (ses points avec ; Ctrl+Z les rend)", "Remove this lane (its points too; Ctrl+Z gives them back)"));
             if (ImGui::BeginPopup("##addLaneRow")) {
-                for (const auto& option : choices) {
-                    const auto here = std::find(shown.begin(), shown.end(), option.binding) != shown.end();
-                    if (ImGui::MenuItem((option.label + "##" + option.binding).toRawUTF8(), nullptr, here, !here))
-                        addRow = option.binding;
-                }
+                if (const auto picked = choose(choices, clip, shown, {}, true))
+                    addRow = *picked;
                 ImGui::EndPopup();
             }
         }
@@ -248,6 +394,7 @@ void MidiClipLanes::draw(const TrackRef& track, const MidiClip& clip, const Time
         view.snap = timeline.snap;
         view.cursor = cursor_;
         view.secondsPerUnit = timeline.beatSeconds;
+        view.pencil = state_.curvePencil;
         if (launched)
             view.minimumTime = 0.0;
         auto& editor = editors_[name];
@@ -256,7 +403,9 @@ void MidiClipLanes::draw(const TrackRef& track, const MidiClip& clip, const Time
             (void) setPoints(track, clip, name, points);
         if (points.empty() && !ImGui::IsItemHovered() && rowHeight >= dp(30.0f))
             ui::centredText(list, min, max, p.textFaint,
-                            L("Double-clic : un point d'automation, joué avec le clip", "Double click: an automation point, played with the clip"));
+                            state_.curvePencil ? L("Glisser : dessiner la courbe, jouée avec le clip", "Drag: draw the curve, played with the clip")
+                                               : L("Double-clic : un point · Ctrl+Maj+glisser : dessiner à main levée",
+                                                   "Double click: a point · Ctrl+Shift+drag: draw freehand"));
         // One lane takes the keys at a time: the one last clicked.
         if (editor.focused() && (!wasFocused || focused_ != name)) {
             for (auto& [other, otherEditor] : editors_)
