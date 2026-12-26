@@ -617,7 +617,7 @@ SampleCatalog::~SampleCatalog()
 {
     stopTimer();
     library_.removeListener(this);
-    pool_.removeAllJobs(true, 10'000);
+    pool_.removeAllJobs(true, -1);
 }
 
 void SampleCatalog::addOnChange(const void* owner, std::function<void()> callback)

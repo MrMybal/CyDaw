@@ -413,6 +413,8 @@ void ImGuiHost::createNativeWindow()
     // the person's own setting), not ImGui's stricter 0.3 s: a calm double
     // click otherwise reads as two clicks.
     io.MouseDoubleClickTime = std::clamp(static_cast<float>(GetDoubleClickTime()) / 1000.0f, 0.2f, 0.9f);
+    // (Dear ImGui wants it longer, and asserts it; Windows' default is as long.)
+    io.MouseSingleClickDelay = io.MouseDoubleClickTime + 0.1f;
     io.MouseDoubleClickMaxDist = std::max(6.0f, static_cast<float>(GetSystemMetrics(SM_CXDOUBLECLK)));
 
     native_->dpi = ImGui_ImplWin32_GetDpiScaleForHwnd(native_->hwnd);

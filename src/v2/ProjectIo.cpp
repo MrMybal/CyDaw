@@ -1,6 +1,7 @@
 #include <cydaw/base/Utilities.h>
 #include <cydaw/base/LegacyPluginState.h>
 #include <cydaw/base/File.h>
+#include <cydaw/midi/Devices.h>
 #include "ExternalSynths.h"
 #include "Studio.h"
 #include "ClipWindow.h"
@@ -1653,6 +1654,9 @@ void restoreMidiClip(Engine& engine, const std::uint64_t trackId, const cydaw::b
                                                                                  : -1);
     if (clipId == 0)
         return;
+    // (No step to undo: Ctrl+Z after a deleted track came back would take
+    // its notes away one by one.)
+    const auto held = engine.beginMidiEdit(trackId, clipId);
     if (const auto* notes = clip.getProperty(keys::notes).getArray())
         for (const auto& noteValue : *notes)
             if (const auto* note = noteValue.getDynamicObject())
@@ -1692,6 +1696,8 @@ void restoreMidiClip(Engine& engine, const std::uint64_t trackId, const cydaw::b
     const auto savedEnd = numberOr(clip, keys::loopEndBeats, 0.0);
     const auto loopEnd = savedEnd > loopStart ? savedEnd : playEnd;
     (void) engine.setMidiClipTimelineBounds(trackId, clipId, length, playStart, playEnd, loopStart, loopEnd, looping);
+    if (held)
+        engine.dropMidiEdit();
 }
 
 // Returns the armed track's id, 0 when none is.
@@ -1712,10 +1718,13 @@ std::uint64_t restoreMidiTrack(Studio& studio, const cydaw::base::Object& saved,
         for (const auto& clip : first)
             (void) engine.removeMidiClip(trackId, clip.id);
     }
+    // Its notes published once they are all there.
+    engine.beginMidiBatch();
     if (const auto* clips = saved.getProperty(keys::clips).getArray())
         for (const auto& clipValue : *clips)
             if (const auto* clip = clipValue.getDynamicObject())
                 restoreMidiClip(engine, trackId, *clip);
+    engine.endMidiBatch();
     engine.setMidiTrackMixer(trackId, toFloat(saved.getProperty(keys::gainDb)), toFloat(saved.getProperty(keys::pan)),
                              static_cast<bool>(saved.getProperty(keys::mute)), static_cast<bool>(saved.getProperty(keys::solo)));
     // What it hears (kept as it was before it was saved: every keyboard
@@ -1723,11 +1732,11 @@ std::uint64_t restoreMidiTrack(Studio& studio, const cydaw::base::Object& saved,
     if (const auto* inputs = saved.getProperty("midiInputs").getArray()) {
         std::vector<cydaw::base::Text> heard;
         for (const auto& input : *inputs)
-            heard.push_back(input.toString());
+            heard.push_back(cydaw::midi::portIdentifier(input.toString()));
         engine.setMidiTrackInputs(trackId, std::move(heard));
     }
     if (const auto output = saved.getProperty("midiOutput").toString(); output.isNotEmpty())
-        engine.setMidiTrackOutput(trackId, output);
+        engine.setMidiTrackOutput(trackId, cydaw::midi::portIdentifier(output));
     // The hardware synth it plays (its External Synth card).
     studio.externalSynths().restore(trackId, saved.getProperty("externalSynth"));
     if (auto points = readGainPoints(saved.getProperty(keys::gainAutomation)); !points.empty())

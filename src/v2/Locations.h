@@ -73,6 +73,10 @@ void load();
 void setSaving(bool saving);
 // Chosen ({}: back to the default), nothing moved; saved at once.
 void set(Location location, const cydaw::base::File& folder);
+// What the lists made from these folders depend on: moves with each folder
+// changed, and with each file of the person's written there (written()).
+[[nodiscard]] int revision() noexcept;
+void written() noexcept;
 
 // What CyDAW put in a folder of this kind: what a move takes along, never
 // anything else the folder may hold. Empty for the kinds nothing is moved

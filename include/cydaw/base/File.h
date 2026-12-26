@@ -410,6 +410,8 @@ public:
   bool hasWriteAccess() const;
   int getVolumeSerialNumber() const;
   bool hasIdenticalContentTo(const File &) const;
+  // To the recycle bin, or nothing: false, and the file still there, where
+  // there is no bin for it (a network share, one too large for it).
   bool moveToTrash() const;
   int getNumberOfChildFiles(int what, const Text &wildcard = "*") const {
     return findChildFiles(what, false, wildcard).size();

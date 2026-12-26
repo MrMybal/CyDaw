@@ -26,11 +26,12 @@ public:
     };
 
     PluginScan() : cydaw::base::Thread("CyDAW plug-in list") {}
-    ~PluginScan() override { stopThread(5'000); }
+    ~PluginScan() override { stopThread(-1); }
 
-    // The standard folders and these; nothing while one runs.
+    // The standard folders and these; while one runs, it is not done() at its
+    // end when they are not the folders it read.
     void start(cydaw::base::TextList folders);
-    [[nodiscard]] bool done() const noexcept { return done_.load(); }
+    [[nodiscard]] bool done() const noexcept { return done_.load() && !again_.load(); }
     [[nodiscard]] bool scanning() const { return isThreadRunning(); }
     [[nodiscard]] std::vector<Plugin> plugins() const;
     [[nodiscard]] int generation() const noexcept { return generation_.load(); }
@@ -42,6 +43,7 @@ private:
     std::vector<Plugin> plugins_;
     cydaw::base::TextList extra_;
     std::atomic<bool> done_ {};
+    std::atomic<bool> again_ {};
     std::atomic<int> generation_ {};
 };
 

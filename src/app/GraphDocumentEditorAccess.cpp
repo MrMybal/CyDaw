@@ -184,6 +184,16 @@ std::vector<GraphDocument::EditorNode> GraphDocument::editorNodes() const {
   }
   return out;
 }
+std::optional<GraphDocument::EditorPlace>
+GraphDocument::editorParameterPlace(const cydaw::base::Text &binding) const {
+  for (const auto &node : nodes_)
+    if (!isBoundaryNode(node))
+      for (const auto &parameter : node.interfaceState.parameters)
+        if (parameter.key == binding)
+          return EditorPlace{parameter.value, parameter.minimum,
+                             parameter.maximum};
+  return std::nullopt;
+}
 int GraphDocument::editorCountOfType(const std::string_view prefix) const {
   const auto start = cydaw::base::Text(std::string(prefix));
   return static_cast<int>(

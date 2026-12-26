@@ -54,6 +54,19 @@ bool writeReadable(const cydaw::base::File& file, const cydaw::base::Value& cont
     return file.replaceWithText(cydaw::base::JSON::toString(content, false));
 }
 
+cydaw::base::Text freeName(const cydaw::base::File& folder, const cydaw::base::Text& name, const cydaw::base::Value& content)
+{
+    const auto wanted = cydaw::base::JSON::toString(content, true);
+    auto candidate = name.trim();
+    for (auto number = 2; number < 1'000; ++number) {
+        const auto file = folder.getChildFile(cydaw::base::File::createLegalFileName(candidate).trim() + ".json");
+        if (!file.exists() || cydaw::base::JSON::toString(cydaw::base::JSON::parse(file.loadFileAsString()), true) == wanted)
+            break;
+        candidate = name.trim() + " " + cydaw::base::Text(number);
+    }
+    return candidate;
+}
+
 cydaw::base::File ControlProfiles::shippedFolder()
 {
     return cydaw::base::File::getSpecialLocation(cydaw::base::File::currentExecutableFile)
@@ -124,6 +137,11 @@ std::string ControlProfiles::save(const cydaw::base::Text& name, const cydaw::ba
     }
     refresh();
     return "my/" + stem.toStdString();
+}
+
+std::string ControlProfiles::import(const cydaw::base::Text& name, const cydaw::base::Value& content, cydaw::base::Text& error)
+{
+    return save(freeName(userFolder(), name, content), content, error);
 }
 
 bool ControlProfiles::remove(const std::string& id)

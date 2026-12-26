@@ -398,9 +398,10 @@ std::vector<Router::Moved> Router::receive(const std::string_view rawDevice, con
             auto& control = devices[d].controls[c];
             if (control.sourceDevice != rawDevice || control.sourceAddress != message.address)
                 continue;
-            const auto previous = control.known ? evaluateTransfer(control.transfer.functions, control.value) : 0.0;
+            const auto known = control.known;
+            const auto previous = known ? evaluateTransfer(control.transfer.functions, control.value) : 0.0;
             const auto value = applyChain(control, message.value);
-            moved.push_back({ d, c, previous, value });
+            moved.push_back({ d, c, previous, value, known });
         }
     return moved;
 }
@@ -422,10 +423,12 @@ std::vector<Router::Order> Router::orders(const std::vector<Moved>& moved,
             const auto span = assignment.maximum - assignment.minimum;
             const auto mapped = assignment.minimum + now * span;
             if (assignment.takeover && !assignment.caught && !control.momentary() && !control.relative()) {
-                // Caught when it reaches the target, or crosses it.
+                // Caught when it reaches the target, or crosses it (its first
+                // message says where it is, not where it came from).
                 const auto there = current ? current(assignment.target) : std::nullopt;
                 const auto before = assignment.minimum + previous * span;
-                if (!there || std::abs(mapped - *there) < 0.03 || (before - *there) * (mapped - *there) <= 0.0)
+                if (!there || std::abs(mapped - *there) < 0.03
+                    || (item.known && (before - *there) * (mapped - *there) <= 0.0))
                     assignment.caught = true;
                 else
                     continue;
@@ -437,13 +440,14 @@ std::vector<Router::Order> Router::orders(const std::vector<Moved>& moved,
             order.pressed = previous < half && now >= half;
             order.released = previous >= half && now < half;
             order.momentary = control.momentary();
+            order.by = { device.id, control.id };
             result.push_back(std::move(order));
         }
     }
     return result;
 }
 
-std::vector<Router::Feedback> Router::targetMoved(const std::string_view target, const double value, const bool byThisRouter)
+std::vector<Router::Feedback> Router::targetMoved(const std::string_view target, const double value, const Mover* const by)
 {
     std::vector<Feedback> result;
     for (auto& assignment : assignments) {
@@ -456,9 +460,10 @@ std::vector<Router::Feedback> Router::targetMoved(const std::string_view target,
         const auto normalised = span != 0.0 ? clamp01((value - assignment.minimum) / span) : 0.0;
         const auto position = invertTransfer(assignment.transfer.functions, normalised);
         const auto controlState = invertTransfer(control->transfer.functions, position);
+        const auto itself = by != nullptr && by->device == assignment.device && by->control == assignment.control;
         // Moved otherwise: an encoder goes on from there, a takeover waits
         // to be caught again.
-        if (!byThisRouter) {
+        if (!itself) {
             if (control->relative() || control->kind == ControlKind::toggle) {
                 control->value = controlState;
                 control->known = true;
@@ -468,6 +473,9 @@ std::vector<Router::Feedback> Router::targetMoved(const std::string_view target,
                 assignment.caught = std::abs(mapped - normalised) < 0.03;
             }
         }
+        // A button's light and an encoder's ring follow what they moved.
+        if (itself && !control->relative() && !control->momentary() && control->kind != ControlKind::toggle)
+            continue;
         if (!control->feedbackDevice.empty() && !control->feedbackAddress.empty())
             result.push_back({ control->feedbackDevice, { control->feedbackAddress, feedbackValue(*control, position) } });
     }

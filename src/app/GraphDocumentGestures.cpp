@@ -364,6 +364,20 @@ bool GraphDocument::editorCanSplice(const std::uint64_t node,
   }
   return in && out;
 }
+void GraphDocument::driveAs(const CableEnds &ends, const std::uint8_t mode,
+                            const float amount) {
+  for (auto &cable : connections_)
+    if (cable.source == ends.source && cable.sourcePort == ends.sourcePort &&
+        cable.destination == ends.destination &&
+        cable.destinationPort == ends.destinationPort &&
+        cable.kind == PortKind::control &&
+        controlCableTarget(cable).has_value()) {
+      cable.mode = mode;
+      cable.amount = amount;
+      notifyLayoutChanged("v2-cable-drive");
+      return;
+    }
+}
 cydaw::base::Text GraphDocument::editorSplice(const std::uint64_t node,
                                               const EditorConnection &cable) {
   if (editingLocked_)
@@ -381,14 +395,22 @@ cydaw::base::Text GraphDocument::editorSplice(const std::uint64_t node,
       else if (!port.input && out == 0)
         out = port.id;
     }
+  const auto *held = findCable(cable);
+  const auto mode = held->mode;
+  const auto amount = held->amount;
   EditorGroup group(*this);
   (void)editorDisconnect(cable.source, cable.sourcePort, cable.destination,
                          cable.destinationPort);
   auto error = editorConnect(cable.source, cable.sourcePort, node, in);
   if (error.isEmpty())
     error = editorConnect(node, out, cable.destination, cable.destinationPort);
-  if (error.isNotEmpty())
+  if (error.isNotEmpty()) {
     group.abandon();
+    return error;
+  }
+  // A cable that moved a knob still does, by as much, from the card put on
+  // its way.
+  driveAs({node, out, cable.destination, cable.destinationPort}, mode, amount);
   return error;
 }
 std::uint64_t GraphDocument::editorInsertOnCable(
@@ -547,22 +569,28 @@ bool GraphDocument::editorRemoveKeepingCables(
     return nullptr;
   };
   struct Join {
-    std::uint64_t source, sourcePort, destination, destinationPort;
+    CableEnds ends;
+    std::uint8_t mode;
+    float amount;
   };
   std::vector<Join> joins;
   for (const auto &cable : connections_)
     if (going.contains(cable.source) && !going.contains(cable.destination))
       if (const auto *into = fed(cable.source, cable.kind))
-        joins.push_back({into->source, into->sourcePort, cable.destination,
-                         cable.destinationPort});
+        joins.push_back({{into->source, into->sourcePort, cable.destination,
+                          cable.destinationPort},
+                         cable.mode,
+                         cable.amount});
   EditorGroup group(*this);
   if (!editorRemoveNodes({going.begin(), going.end()})) {
     group.abandon();
     return false;
   }
   for (const auto &join : joins)
-    (void)editorConnect(join.source, join.sourcePort, join.destination,
-                        join.destinationPort);
+    if (editorConnect(join.ends.source, join.ends.sourcePort,
+                      join.ends.destination, join.ends.destinationPort)
+            .isEmpty())
+      driveAs(join.ends, join.mode, join.amount);
   return true;
 }
 bool GraphDocument::editorSetCommentColour(const std::uint64_t id,
@@ -638,7 +666,7 @@ GraphDocument::editorCopy(const std::vector<std::uint64_t> &ids,
       if (!chosen.contains(head.id) || !editorIsContainer(head.id))
         return false;
       const auto container = editorContainer(head.id);
-      return container && container->end == id;
+      return container && (container->end == id || container->blend == id);
     });
   });
   if (chosen.empty() && comments.empty())
@@ -739,8 +767,10 @@ GraphDocument::editorPaste(const cydaw::base::Value &copied,
               cydaw::base::JSON::toString(module, true))
         continue;
       if (same != nullptr) {
-        // A factory device is the same everywhere, whatever is written of it.
-        if (static_cast<bool>(module.getProperty(graphJson::factory, false)))
+        // A factory device is the same everywhere, whatever is written of it;
+        // a function this graph has is used as it is here.
+        if (static_cast<bool>(module.getProperty(graphJson::factory, false)) ||
+            isFunctionKey(name))
           continue;
         names[name] = "inline-graph-" + base::Uuid()
                                             .toString()

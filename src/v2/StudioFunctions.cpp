@@ -147,11 +147,15 @@ std::vector<Studio::Function> Studio::functions()
     // Asked for while menus and the workshop are drawn: worked out again only
     // when a graph or the library changed.
     auto from = functionFilesVersion_ * 0x9E3779B97F4A7C15ull;
-    eachGraph([&from](GraphSlot& slot) {
+    auto turning = false;
+    eachGraph([&from, &turning](GraphSlot& slot) {
         from = (from ^ reinterpret_cast<std::uintptr_t>(&slot)) * 0x100000001B3ull;
         from = (from ^ slot.graph().editorSerial()) * 0x100000001B3ull;
+        turning = turning || slot.graph().editorTurning();
     });
-    if (from == functionsListedFrom_)
+    // (Not at every step of a knob being turned: every function would be
+    // written whole each time. Once it is let go.)
+    if (from == functionsListedFrom_ || (turning && functionsListedFrom_ != 0))
         return functionsListed_;
     std::map<cydaw::base::Text, Function> all;
     // Those of the session, counted where they are heard: a device open in
@@ -174,7 +178,7 @@ std::vector<Studio::Function> Studio::functions()
             entry.uses += found.uses;
             if (!stamps.contains(found.key)) {
                 const auto document = slot.graph().editorFunctionDocument(found.key);
-                stamps[found.key] = GraphDocument::functionStamp(document);
+                stamps[found.key] = document.getProperty("stamp", {}).toString();
                 readKinds(document, entry);
             }
         }
@@ -256,6 +260,7 @@ cydaw::base::Result Studio::saveFunction(const cydaw::base::Text& key)
         wanted.isNotEmpty() && !target.getFileNameWithoutExtension().startsWith(wanted))
         if (const auto renamed = target.getSiblingFile(wanted + kExtension); !renamed.exists())
             (void) target.moveFileTo(renamed);
+    locations::written();
     readFunctionFiles(true);
     return cydaw::base::Result::ok();
 }
@@ -293,6 +298,7 @@ cydaw::base::Result Studio::removeLibraryFunction(const cydaw::base::Text& key)
     if (!file->file.moveToTrash())
         return cydaw::base::Result::fail(ui::Ls("Impossible de mettre à la corbeille : ", "Could not move to the recycle bin: ")
                                          + file->file.getFullPathName());
+    locations::written();
     readFunctionFiles(true);
     return cydaw::base::Result::ok();
 }
@@ -319,15 +325,10 @@ std::uint64_t Studio::createFunction(GraphSlot& slot, const std::vector<std::uin
     return card;
 }
 
-std::uint64_t Studio::insertFunction(GraphSlot& slot, const cydaw::base::Text& key, const cydaw::base::Point<float> position,
-                                     cydaw::base::Text& error)
+// Whether what a document's graph is made of would be put inside itself in
+// that slot, however deep (a device open in the workshop).
+bool Studio::insideItself(const GraphSlot& slot, const cydaw::base::Value& document) const
 {
-    const auto document = functionDocument(key);
-    if (document.isVoid()) {
-        error = ui::Ls("Fonction introuvable", "No such function");
-        return 0;
-    }
-    // Not inside itself, however deep.
     for (const auto& tab : workshops_) {
         auto around = std::vector<cydaw::base::Text> {};
         if (tab->moduleKey.isNotEmpty())
@@ -339,10 +340,32 @@ std::uint64_t Studio::insertFunction(GraphSlot& slot, const cydaw::base::Text& k
             around.push_back(level.key);
             inside = level.slot.get() == &slot;
         }
-        if (inside && std::ranges::any_of(around, [&document](const auto& outer) { return GraphDocument::functionHolds(document, outer); })) {
-            error = ui::Ls("Une fonction ne peut pas se contenir elle-même", "A function cannot be inside itself");
-            return 0;
-        }
+        if (inside && std::ranges::any_of(around, [&document](const auto& outer) { return GraphDocument::functionHolds(document, outer); }))
+            return true;
+    }
+    return false;
+}
+
+std::vector<std::uint64_t> Studio::pasteCards(GraphSlot& slot, const cydaw::base::Point<float> position)
+{
+    auto holder = cydaw::base::Object::Ptr(new cydaw::base::Object());
+    holder->setProperty("graph", graphClipboard_);
+    if (insideItself(slot, cydaw::base::Value(holder.get())))
+        return {};
+    return slot.graph().editorPaste(graphClipboard_, position);
+}
+
+std::uint64_t Studio::insertFunction(GraphSlot& slot, const cydaw::base::Text& key, const cydaw::base::Point<float> position,
+                                     cydaw::base::Text& error)
+{
+    const auto document = functionDocument(key);
+    if (document.isVoid()) {
+        error = ui::Ls("Fonction introuvable", "No such function");
+        return 0;
+    }
+    if (insideItself(slot, document)) {
+        error = ui::Ls("Une fonction ne peut pas se contenir elle-même", "A function cannot be inside itself");
+        return 0;
     }
     return slot.graph().editorInsertFunction(document, position, error);
 }

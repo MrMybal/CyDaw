@@ -29,6 +29,7 @@
 #include "GraphPolySynthRenderer.h"
 #include "NativeDspRuntime.h"
 #include "KeyLatencyProbe.h"
+#include "Locations.h"
 
 #include "ExternalSynths.h"
 #include "GraphLayout.h"
@@ -3433,7 +3434,8 @@ cydaw::base::Value Commands::onRemoveClip()
         const auto clip = info ? midiClipNamed(*info, text("clip").trim()) : std::nullopt;
         if (!clip)
             return fail("no such clip on that track");
-        if (!engine_.removeMidiClip(track->id, clip->id))
+        if (clip->launcherScene >= 0 ? !studio_.clearSlot(TrackRef { true, 0, track->id }, clip->launcherScene)
+                                     : !engine_.removeMidiClip(track->id, clip->id))
             return fail("the clip could not be removed");
         studio_.markDirty();
         return ok(describeTracks());
@@ -4574,7 +4576,8 @@ cydaw::base::Value Commands::onPresets()
     return ok(result);
 }
 
-// locations {set, folder, take, cancel} | {all: folder, creations, take}: where
+// locations {set, folder, take, cancel} | {all: folder, creations, take} (or
+// {all: true, folder}), each folder a full path: where
 // CyDAW keeps its banks, downloads, cache, companion, models, devices and
 // exports; one changed (folder "" for its default), or all of them in one
 // folder (each in its own folder there; `creations`: the person's too), their
@@ -4584,15 +4587,24 @@ cydaw::base::Value Commands::onLocations()
     if (flag("cancel", false))
         studio_.cancelLocationMove();
     if (has("all")) {
+        const auto all = request_.getProperty("all", cydaw::base::Value());
+        const auto folder = all.isBool() ? text("folder") : text("all");
+        if (all.isBool() && !flag("all", false))
+            return fail("all is the folder everything goes in");
+        // A name alone would be put beside the application itself.
+        if (!cydaw::base::File::isAbsolutePath(folder))
+            return fail("the folder is a full path: \"" + folder + "\"");
         cydaw::base::Text error;
-        if (!studio_.setAllLocations(fileFor(text("all")), flag("creations", false), flag("take", true), error))
+        if (!studio_.setAllLocations(cydaw::base::File(folder), flag("creations", false), flag("take", true), error))
             return fail(error);
     }
     if (has("set")) {
         const auto location = locations::fromKey(text("set"));
         if (!location.has_value())
             return fail("no location \"" + text("set") + "\"");
-        const auto folder = text("folder").isNotEmpty() ? fileFor(text("folder")) : cydaw::base::File();
+        if (text("folder").isNotEmpty() && !cydaw::base::File::isAbsolutePath(text("folder")))
+            return fail("the folder is a full path: \"" + text("folder") + "\"");
+        const auto folder = text("folder").isNotEmpty() ? cydaw::base::File(text("folder")) : cydaw::base::File();
         cydaw::base::Text error;
         if (!studio_.setLocation(*location, folder, flag("take", true), error))
             return fail(error);
@@ -4691,7 +4703,8 @@ cydaw::base::Value Commands::onProcessing()
         const auto found = proc::find(text("delete"));
         if (!found || found->factory)
             return fail("no processing of mine named \"" + text("delete") + "\"");
-        (void) found->file.moveToTrash();
+        if (!found->file.moveToTrash())
+            return fail("the recycle bin does not take " + found->file.getFullPathName());
         (void) ui_.processing(cydaw::base::JSON::parse("{\"reload\": true}"));
         return ok(object());
     }
@@ -5476,17 +5489,20 @@ cydaw::base::Value Commands::onWorkshop()
         }
         if (action == "vst3_check")
             return ok(result);
-        // The project, into a folder given or Documents/CyDAW/Plugin Exports.
+        // The project, into a folder given or the one of the exports.
         auto folder = has("folder") ? fileFor(text("folder"))
-                                    : cydaw::base::File::getSpecialLocation(cydaw::base::File::userDocumentsDirectory)
-                                          .getChildFile("CyDAW")
-                                          .getChildFile("Plugin Exports")
+                                    : locations::folder(Location::pluginExports)
                                           .getChildFile(cydaw::base::File::createLegalFileName(cydaw::base::Text(identity.productName)));
         const auto format = action == "clap_export" ? cydaw::base::Text("CLAP") : action == "lv2_export" ? cydaw::base::Text("LV2") : request_.getProperty("format", "VST3").toString().toUpperCase();
         if (format != "VST3" && format != "CLAP" && format != "LV2") return fail("format is VST3, CLAP or LV2");
+        // The one exported there before is made anew; a folder of that name
+        // without CyDAW's manifest is somebody's.
         const auto project = folder.getChildFile("projet");
-        if (project.exists())
+        if (project.exists()) {
+            if (!project.getChildFile("GraphManifest.cydawvst3.json").existsAsFile())
+                return fail(project.getFullPathName() + " exists and is not a project exported by CyDAW: give another folder");
             (void) project.deleteRecursively();
+        }
         if (const auto made = graph.generateVst3Project(project, format); made.failed())
             return fail(made.getErrorMessage());
         set(result, "project", project.getFullPathName());
@@ -6284,7 +6300,7 @@ cydaw::base::Value Commands::onGraphEdit()
         return edited(object());
     }
     if (action == "paste" || action == "duplicate") {
-        const auto made = action == "duplicate" ? graph.editorDuplicate(nodeIds) : graph.editorPaste(studio_.graphClipboard(), position(0.5f, 0.5f));
+        const auto made = action == "duplicate" ? graph.editorDuplicate(nodeIds) : studio_.pasteCards(*target->slot, position(0.5f, 0.5f));
         if (made.empty())
             return fail(action == "paste" ? "nothing copied, or these cards cannot live in that graph" : "no card to duplicate");
         return edited(cards(made));
@@ -6320,12 +6336,16 @@ cydaw::base::Value Commands::onGraphEdit()
     }
     if (action == "bypass") {
         const auto on = flag("on", true);
+        std::vector<std::uint64_t> switched;
         {
             const app::GraphDocument::EditorGroup one(graph);
             for (const auto id : nodeIds)
-                (void) graph.editorSetBypassed(id, on);
+                if (graph.editorSetBypassed(id, on))
+                    switched.push_back(id);
         }
-        return edited(cards(nodeIds));
+        if (switched.empty())
+            return fail("no such card to bypass");
+        return edited(cards(switched));
     }
     if (action == "comment") {
         auto id = idFrom(request_.getProperty("commentId", cydaw::base::Value()));
@@ -7261,13 +7281,28 @@ cydaw::base::Value Commands::onLaunchClip()
 cydaw::base::Value Commands::onSlotStop()
 {
     // slot_stop {track, scene, stops}: an empty slot's stop (a scene launched
-    // stops the track there), read, or set with "stops".
+    // stops the track there), read, or set with "stops". {action: "move" |
+    // "copy", toTrack (the same without), toScene} takes the slot's clip to
+    // another one; "clear" takes it away. Each is undone in one step.
     std::optional<RemoteTrack> track;
     if (auto error = trackOrFail(track); !error.isVoid())
         return error;
     const auto scene = static_cast<int>(number("scene", 0.0));
     if (scene < 0 || scene >= Engine::maximumLauncherScenes)
         return fail("scene is 0 to " + cydaw::base::Text(Engine::maximumLauncherScenes - 1));
+    if (const auto action = text("action"); action == "move" || action == "copy") {
+        const auto to = has("toTrack") ? resolveTrack(request_.getProperty("toTrack", cydaw::base::Value())) : track;
+        if (!to || to->bus || to->master)
+            return fail("no track matches \"" + text("toTrack") + "\"");
+        const auto toScene = static_cast<int>(number("toScene", scene));
+        if (const auto moved = studio_.moveLauncherClip(track->ref(), scene, to->ref(), toScene, action == "copy"); moved.failed())
+            return fail(moved.getErrorMessage());
+    } else if (action == "clear") {
+        if (!studio_.clearSlot(track->ref(), scene))
+            return fail("that slot has no clip");
+    } else if (action.isNotEmpty()) {
+        return fail("action is move, copy or clear");
+    }
     if (has("stops"))
         studio_.setSlotStops(track->ref(), scene, flag("stops", true));
     auto result = object();
@@ -8113,7 +8148,7 @@ cydaw::base::Value Commands::onSamples()
             library.setIncludeBanks(flag("includeBanks", true));
         if (has("add")) {
             const auto folder = fileFor(text("add"));
-            if (!folder.isDirectory())
+            if (text("add").isEmpty() || !folder.isDirectory())
                 return fail("no folder at " + folder.getFullPathName());
             library.addFolder(folder);
         }
@@ -8125,6 +8160,8 @@ cydaw::base::Value Commands::onSamples()
     }
     if (command_ == "sample_cache") {
         if (has("folder")) {
+            if (text("folder").isEmpty())
+                return fail("no folder given");
             const auto folder = fileFor(text("folder"));
             (void) folder.createDirectory();
             if (!folder.isDirectory())

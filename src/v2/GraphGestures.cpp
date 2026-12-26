@@ -254,7 +254,7 @@ void GraphEditor::copySelection(const app::GraphDocument& graph)
         studio_.graphClipboard() = std::move(copied);
 }
 
-void GraphEditor::paste(app::GraphDocument& graph)
+void GraphEditor::paste(GraphSlot& slot)
 {
     if (studio_.graphClipboard().isVoid())
         return;
@@ -262,7 +262,7 @@ void GraphEditor::paste(app::GraphDocument& graph)
     const auto inside = ImGui::IsMousePosValid() && mouse.x > canvasMin_.x && mouse.x < canvasMax_.x && mouse.y > canvasMin_.y
                         && mouse.y < canvasMax_.y;
     const auto at = inside ? mouse : ImVec2((canvasMin_.x + canvasMax_.x) * 0.5f, (canvasMin_.y + canvasMax_.y) * 0.5f);
-    const auto added = graph.editorPaste(studio_.graphClipboard(), worldToFraction(snapped(screenToWorld(at))));
+    const auto added = studio_.pasteCards(slot, worldToFraction(snapped(screenToWorld(at))));
     if (added.empty()) {
         refuse(ui::Ls("Ces cartes ne se collent pas ici", "These cards cannot be pasted here"));
         return;
@@ -783,7 +783,7 @@ void GraphEditor::handleKeys(GraphSlot& slot)
                 removeSelection(graph, false);
         }
         if (pressed(ImGuiKey_V))
-            paste(graph);
+            paste(slot);
         if (pressed(ImGuiKey_G)) {
             if (io.KeyShift)
                 makeFunction(slot);

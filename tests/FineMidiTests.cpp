@@ -273,6 +273,33 @@ bool soon(Condition&& condition, const int milliseconds = 6'000)
     return condition();
 }
 
+// A port is the same one whatever else is plugged in: Windows' list gives each
+// a number, which its name and its identifier must not hold.
+void portNames()
+{
+    using cydaw::midi::steadyPortName;
+    check(steadyPortName("winmm", "UCX Midi Port 1 0") == "UCX Midi Port 1" && steadyPortName("winmm", "Keys 12") == "Keys",
+          "a port's name is without its number");
+    check(steadyPortName("winmm", "Keys") == "Keys" && steadyPortName("winmm", "MK2") == "MK2" && steadyPortName("winmm", " 3") == " 3",
+          "a name without one is as it is");
+    check(steadyPortName("alsa", "Synth:Synth MIDI 1 20:0") == "Synth:Synth MIDI 1" && steadyPortName("core", "Keys 2") == "Keys 2",
+          "and as each system writes it");
+
+    const auto saved = [](const char* name) {
+        cyaudio::MidiPortSelector selector { "winmm", "cydsp.midi.winmm/1/0041", name, true, false };
+        std::string text;
+        (void) cyaudio::serializeMidiPortSelector(selector, text);
+        return cydaw::midi::portIdentifier(cydaw::base::Text(text));
+    };
+    const auto first = saved("Keys 0"), later = saved("Keys 3");
+    check(first == later && first.isNotEmpty() && cydaw::midi::portIdentifier(first) == first,
+          "saved before another device came or after, a port has one identifier");
+    check(cydaw::midi::portNameIn(first) == "Keys", "which still says its name");
+    check(cydaw::midi::portIdentifier("all") == "all" && cydaw::midi::portIdentifier({}).isEmpty()
+              && cydaw::midi::portIdentifier("simulated:Keys 1") == "simulated:Keys 1",
+          "what is no such identifier stays as it is");
+}
+
 void ports()
 {
     namespace simulated = cydaw::midi::simulated;
@@ -318,6 +345,24 @@ void ports()
     check(soon([&] { return heard.messages == 2; }), "plugged again, it hears again");
     manager.setMidiInputDeviceEnabled(input, false);
     manager.removeMidiInputDeviceCallback(input, &heard);
+
+    // Started while it is unplugged: still asked for, and heard once there.
+    simulated::plug("Box", false);
+    cydaw::base::XmlElement setup("DEVICESETUP");
+    setup.createNewChildElement("MIDIINPUT")->setAttribute("identifier", input);
+    cydaw::integration::DeviceManager later;
+    Heard after;
+    later.addMidiInputDeviceCallback(input, &after);
+    (void)later.initialise(0, 0, &setup, false);
+    check(later.isMidiInputDeviceEnabled(input), "an input not plugged in at the start stays asked for");
+    const auto kept = later.createStateXml();
+    check(kept && kept->getChildByName("MIDIINPUT") != nullptr, "and is saved again");
+    simulated::plug("Box", true);
+    later.refreshMidiInputs(cydaw::midi::Input::getAvailableDevices());
+    simulated::say("Box", note);
+    check(soon([&] { return after.messages == 1; }), "plugged in, it is heard");
+    later.setMidiInputDeviceEnabled(input, false);
+    later.removeMidiInputDeviceCallback(input, &after);
 }
 
 } // namespace
@@ -334,6 +379,7 @@ int main()
     learning();
     bridge();
     mackie();
+    portNames();
     ports();
     std::cout << (failures == 0 ? "all fine\n" : std::to_string(failures) + " failed\n");
     return failures == 0 ? 0 : 1;

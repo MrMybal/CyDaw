@@ -40,7 +40,7 @@ DjLibrary::~DjLibrary()
 {
     signalThreadShouldExit();
     wake_.signal();
-    stopThread(10'000);
+    stopThread(-1);
     flush();
 }
 

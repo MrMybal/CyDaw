@@ -524,6 +524,13 @@ public:
     // (copy: it stays where it was too); the slot it lands on loses what it
     // had.
     cydaw::base::Result moveLauncherClip(const TrackRef& from, int fromScene, const TrackRef& to, int toScene, bool copy);
+    // A slot's clip taken away (one that plays stops).
+    bool clearSlot(const TrackRef& track, int scene);
+    // The slots as they were before one of those (a clip moved, copied over
+    // another, taken away, a sound dropped on one): Ctrl+Z. How many steps
+    // were kept since the start (EditOrder.h).
+    bool undoSlots(bool redo);
+    [[nodiscard]] std::uint64_t slotSteps() const noexcept { return slotSteps_; }
     // From a project: a group track and its tracks (routing keys).
     void restoreGroup(std::uint64_t group, const std::vector<std::uint64_t>& members, bool folded);
 
@@ -1004,6 +1011,9 @@ public:
     void stopListening();
     // Cards copied from a graph, to paste in any other; not the system's.
     [[nodiscard]] cydaw::base::Value& graphClipboard() noexcept { return graphClipboard_; }
+    // What it holds put in a graph; nothing when it cannot be there (a device
+    // inside itself...).
+    std::vector<std::uint64_t> pasteCards(GraphSlot& slot, cydaw::base::Point<float> position);
     // Each replacer's instrument into a graph being published.
     void attachReplacerInstruments(const TrackRef& track, engine::NativeDspGraph& native);
 
@@ -1483,6 +1493,20 @@ private:
     bool dropTrack(const TrackRef& track);
     std::vector<std::shared_ptr<RemovedTrack>> removedTracks_;
     std::uint64_t removeTrackSteps_ {};
+    // What launcher slots held, by their track's routing key.
+    struct SlotContent {
+        std::uint64_t track {};
+        int scene {};
+        std::optional<app::AudioTrackController::MidiClip> midi;
+        std::optional<app::AudioTrackController::LauncherClip> audio;
+    };
+    using SlotsStep = std::vector<SlotContent>;
+    [[nodiscard]] SlotsStep slotsNow(const std::vector<std::pair<TrackRef, int>>& slots) const;
+    void keepSlotsStep(SlotsStep before);
+    void emptySlot(const TrackRef& owner, int scene);
+    std::vector<SlotsStep> slotsUndo_;
+    std::vector<SlotsStep> slotsRedo_;
+    std::uint64_t slotSteps_ {};
     // A hybrid track's other part recording with it: the companion, its MIDI
     // clip (0: its sound), the audio track armed before it.
     std::optional<TrackRef> companionRecording_;
@@ -1648,6 +1672,7 @@ private:
     bool simulatorActive_ {};
     const GraphSlot* simulatedSlot_ {};
     Listening listening_;
+    [[nodiscard]] bool insideItself(const GraphSlot& slot, const cydaw::base::Value& document) const;
     cydaw::base::Value graphClipboard_;
     // The graph being published, its output fed by the point listened to.
     bool applyListening(const GraphSlot& slot, engine::NativeDspGraph& native) const;

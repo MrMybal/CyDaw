@@ -4,6 +4,7 @@
 #include "Locations.h"
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <utility>
 #include <vector>
@@ -191,6 +192,20 @@ void setSaving(const bool on)
     saving() = on;
 }
 
+namespace {
+std::atomic<int> revisions {};
+} // namespace
+
+int revision() noexcept
+{
+    return revisions.load();
+}
+
+void written() noexcept
+{
+    ++revisions;
+}
+
 void set(const Location location, const cydaw::base::File& where)
 {
     std::map<Location, cydaw::base::File> folders;
@@ -203,6 +218,7 @@ void set(const Location location, const cydaw::base::File& where)
         folders = chosen();
     }
     save(folders);
+    written();
 }
 
 bool downloaded(const Location location)
@@ -295,7 +311,7 @@ Move::Move(const Location location, cydaw::base::File from, cydaw::base::File to
 
 Move::~Move()
 {
-    stopThread(60'000);
+    stopThread(-1);
 }
 
 Move::Progress Move::progress() const
@@ -390,8 +406,19 @@ void Move::run()
             else
                 ++kept;
         } else {
-            const auto ok = copy.target.getParentDirectory().createDirectory().wasOk() && copy.source.copyFileTo(copy.target);
+            // A folder can be written to while it moves (the sounds' index in
+            // the cache): a file being written is waited for, one gone since
+            // the list was made is no failure.
+            auto ok = false;
+            for (auto attempt = 0; attempt < 20 && !ok && copy.source.existsAsFile() && !threadShouldExit(); ++attempt) {
+                if (attempt > 0)
+                    (void) wait(50);
+                ok = copy.target.getParentDirectory().createDirectory().wasOk() && copy.source.copyFileTo(copy.target);
+            }
             if (!ok) {
+                (void) copy.target.deleteFile();
+                if (!copy.source.existsAsFile() || threadShouldExit())
+                    continue;
                 undo();
                 fail("cannot copy " + copy.source.getFullPathName());
                 return;

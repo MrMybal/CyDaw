@@ -241,7 +241,8 @@ Bitwig : les pistes **hybrides** (type 2 : notes et audio) sont lues comme des p
 Armement : choisir une piste n'arme plus rien (`setArmFollowsMidiInput(false)` ; CyDAW 1 garde l'ancien
 comportement), plusieurs pistes MIDI s'arment ensemble ; le clavier joue la piste choisie, ou une piste
 armée (la choisie si elle l'est) ; changer de piste ne lâche plus que les notes tenues au clavier (les notes
-des clips continuent). Port de contrôle : `slot_stop` (`track`, `scene`, `stops`), `launch_scene` répond
+des clips continuent). Port de contrôle : `slot_stop` (`track`, `scene`, `stops`, ou `action` `move` / `copy` /
+`clear` avec `toTrack`, `toScene`), `launch_scene` répond
 la scène de chaque piste, `set_master_gain` prend `muted`.
 
 Barre de transport en haut, panneaux ancrables (glisser un onglet pour le déplacer, le détacher ou

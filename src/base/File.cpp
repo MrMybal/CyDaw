@@ -1,8 +1,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <stdexcept>
+#include <string_view>
 #include <cydaw/base/File.h>
 #include <cydaw/base/PathTrust.h>
 #include <cydaw/base/Platform.h>
@@ -27,6 +29,47 @@
 #endif
 namespace cydaw::base {
 namespace {
+#if defined(_WIN32)
+// Refuses each item Windows would delete for good rather than recycle: one on
+// a network share or a drive without a recycle bin, one too large for it.
+class RecycleOnly final : public IFileOperationProgressSink {
+public:
+  IFACEMETHODIMP QueryInterface(REFIID id, void **out) override {
+    if (id != IID_IUnknown && id != __uuidof(IFileOperationProgressSink)) {
+      *out = nullptr;
+      return E_NOINTERFACE;
+    }
+    *out = static_cast<IFileOperationProgressSink *>(this);
+    return S_OK;
+  }
+  // (On the stack of the one operation it watches.)
+  IFACEMETHODIMP_(ULONG) AddRef() override { return 2; }
+  IFACEMETHODIMP_(ULONG) Release() override { return 1; }
+  IFACEMETHODIMP PreDeleteItem(DWORD flags, IShellItem *) override {
+    return (flags & TSF_DELETE_RECYCLE_IF_POSSIBLE) != 0 ? S_OK : E_ABORT;
+  }
+  IFACEMETHODIMP PostDeleteItem(DWORD, IShellItem *, HRESULT result, IShellItem *) override {
+    if (FAILED(result))
+      failed = true;
+    return S_OK;
+  }
+  IFACEMETHODIMP StartOperations() override { return S_OK; }
+  IFACEMETHODIMP FinishOperations(HRESULT) override { return S_OK; }
+  IFACEMETHODIMP PreRenameItem(DWORD, IShellItem *, LPCWSTR) override { return S_OK; }
+  IFACEMETHODIMP PostRenameItem(DWORD, IShellItem *, LPCWSTR, HRESULT, IShellItem *) override { return S_OK; }
+  IFACEMETHODIMP PreMoveItem(DWORD, IShellItem *, IShellItem *, LPCWSTR) override { return S_OK; }
+  IFACEMETHODIMP PostMoveItem(DWORD, IShellItem *, IShellItem *, LPCWSTR, HRESULT, IShellItem *) override { return S_OK; }
+  IFACEMETHODIMP PreCopyItem(DWORD, IShellItem *, IShellItem *, LPCWSTR) override { return S_OK; }
+  IFACEMETHODIMP PostCopyItem(DWORD, IShellItem *, IShellItem *, LPCWSTR, HRESULT, IShellItem *) override { return S_OK; }
+  IFACEMETHODIMP PreNewItem(DWORD, IShellItem *, LPCWSTR) override { return S_OK; }
+  IFACEMETHODIMP PostNewItem(DWORD, IShellItem *, LPCWSTR, LPCWSTR, DWORD, HRESULT, IShellItem *) override { return S_OK; }
+  IFACEMETHODIMP UpdateProgress(UINT, UINT) override { return S_OK; }
+  IFACEMETHODIMP ResetTimer() override { return S_OK; }
+  IFACEMETHODIMP PauseTimer() override { return S_OK; }
+  IFACEMETHODIMP ResumeTimer() override { return S_OK; }
+  bool failed{};
+};
+#endif
 #if defined(__linux__)
 bool openOnDesktop(const File& file) {
   const auto path=file.getFullPathName().toStdString();
@@ -791,26 +834,29 @@ Text MemoryBlock::toBase64Encoding() const {
   return out;
 }
 bool MemoryBlock::fromBase64Encoding(const Text &text) {
-  auto code = [](char c) {
-    if (c >= 'A' && c <= 'Z')
-      return c - 'A';
-    if (c >= 'a' && c <= 'z')
-      return c - 'a' + 26;
-    if (c >= '0' && c <= '9')
-      return c - '0' + 52;
-    if (c == '+')
-      return 62;
-    if (c == '/')
-      return 63;
-    return -1;
-  };
-  auto s = text.toStdString();
-  std::erase_if(s, [](char c) {
-    return c == ' ' || c == '\r' || c == '\n' || c == '\t';
-  });
+  static constexpr auto codes = [] {
+    std::array<signed char, 256> made{};
+    made.fill(-1);
+    constexpr std::string_view letters =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (std::size_t i = 0; i < letters.size(); ++i)
+      made[static_cast<unsigned char>(letters[i])] = static_cast<signed char>(i);
+    return made;
+  }();
+  auto code = [](char c) { return int(codes[static_cast<unsigned char>(c)]); };
+  std::string packed;
+  std::string_view s = text.toStdString();
+  if (s.find_first_of(" \r\n\t") != std::string_view::npos) {
+    packed = s;
+    std::erase_if(packed, [](char c) {
+      return c == ' ' || c == '\r' || c == '\n' || c == '\t';
+    });
+    s = packed;
+  }
   if (s.size() % 4)
     return false;
   MemoryBlock result;
+  result.bytes_.reserve(s.size() / 4 * 3);
   for (std::size_t i = 0; i < s.size(); i += 4) {
     int a = code(s[i]), b = code(s[i + 1]),
         c = s[i + 2] == '=' ? 0 : code(s[i + 2]),
@@ -912,14 +958,29 @@ bool File::moveToTrash() const {
 #if defined(_WIN32)
   if (path_.empty() || !exists())
     return false;
-  auto from = path_.wstring();
-  from += L'\0';
-  from += L'\0';
-  SHFILEOPSTRUCTW op{};
-  op.wFunc = FO_DELETE;
-  op.pFrom = from.c_str();
-  op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
-  return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+  const auto started = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+  const auto recycled = [this] {
+    // (The shell takes no "/".)
+    const auto name = std::filesystem::path(path_).make_preferred().wstring();
+    IFileOperation *operation{};
+    if (FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&operation))))
+      return false;
+    IShellItem *item{};
+    RecycleOnly recycleOnly;
+    BOOL aborted{};
+    const auto ok =
+        SUCCEEDED(operation->SetOperationFlags(FOF_ALLOWUNDO | FOF_NO_UI | FOFX_EARLYFAILURE)) &&
+        SUCCEEDED(SHCreateItemFromParsingName(name.c_str(), nullptr, IID_PPV_ARGS(&item))) &&
+        SUCCEEDED(operation->DeleteItem(item, &recycleOnly)) && SUCCEEDED(operation->PerformOperations()) &&
+        SUCCEEDED(operation->GetAnyOperationsAborted(&aborted)) && !aborted && !recycleOnly.failed;
+    if (item != nullptr)
+      item->Release();
+    operation->Release();
+    return ok;
+  }();
+  if (SUCCEEDED(started))
+    CoUninitialize();
+  return recycled && !exists();
 #elif defined(__linux__)
   if (path_.empty() || !exists())
     return false;

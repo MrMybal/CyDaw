@@ -208,7 +208,7 @@ RemoteControlServer::~RemoteControlServer()
         && access_.file.loadFileAsString().trim() == access_.token)
         (void) access_.file.deleteFile();
     listener_.close();
-    stopThread(3'000);
+    stopThread(-1);
     // An answer being given goes out first (the one to "quit", on a busy
     // computer); a client that no longer reads is not waited for.
     for (auto waited = 0; waited < 1'000

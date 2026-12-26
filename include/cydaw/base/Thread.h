@@ -70,6 +70,9 @@ public:
   Thread &operator=(const Thread &) = delete;
   virtual void run() = 0;
   bool startThread(Priority priority = Priority::normal);
+  // Asks it to end and waits for it; -1: for as long as it takes. False when
+  // it still runs. A destructor waits for as long as it takes: what the thread
+  // uses is the derived class's, gone before ~Thread waits in its turn.
   bool stopThread(int timeoutMilliseconds);
   void signalThreadShouldExit() {
     exit_.store(true, std::memory_order_release);

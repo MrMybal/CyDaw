@@ -401,22 +401,27 @@ def tempotake() -> None:
     need("arm", track="K", on=True)
     need("record", mode="midi", action="start")
     time.sleep(0.5)
-    begun, pressed = time.perf_counter(), []
+    begun, pressed, answered = time.perf_counter(), [], []
     for index in range(7):
         while time.perf_counter() < begun + index * 0.5:
             time.sleep(0.001)
         pressed.append(time.perf_counter())
         need("play_midi_note", note=60 + index, on=True)
+        answered.append(time.perf_counter())
         time.sleep(0.05)
         need("play_midi_note", note=60 + index, on=False)
     need("record", mode="midi", action="stop")
     clips = need("list_notes", track="K")["clips"]
     beats = sorted(note["start"] + part.get("startBeats", part.get("start", 0.0)) for part in clips for note in part["notes"])
     seconds = [beat * 0.5 if beat < 4 else 2.0 + (beat - 4) for beat in beats]
-    apart = [abs((at - seconds[0]) - (when - pressed[0])) for at, when in zip(seconds, pressed)]
-    print("     beats:", [round(beat, 3) for beat in beats], flush=True)
-    check(len(beats) == 7 and beats[-1] > 4.5 and max(apart) < 0.04,
-          f"notes played across a tempo change are on their beats (within {max(apart, default=9) * 1000:.0f} ms)")
+    # Each was played between the moment it was asked for and the answer (a busy
+    # computer takes its time): one start of the song has to suit them all.
+    earliest = max((asked - at for at, asked in zip(seconds, pressed)), default=9)
+    latest = min((said - at for at, said in zip(seconds, answered)), default=0)
+    print("     beats:", [round(beat, 3) for beat in beats], "answers within",
+          round(max(said - asked for asked, said in zip(pressed, answered)) * 1000), "ms", flush=True)
+    check(len(beats) == 7 and beats[-1] > 4.5 and earliest - latest < 0.02,
+          f"notes played across a tempo change are on their beats (within {max(0.0, earliest - latest) * 1000:.0f} ms)")
 
 
 def reopened(work: Path, folder: Path) -> None:

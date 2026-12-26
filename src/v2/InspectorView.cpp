@@ -349,8 +349,9 @@ void InspectorView::draw()
             char name[96];
             std::snprintf(name, sizeof(name), "%s", clip->name.toRawUTF8());
             row(L("Nom", "Name"));
-            if (ImGui::InputText("##clipName", name, sizeof(name), ImGuiInputTextFlags_EnterReturnsTrue))
-                (void) engine.setMidiClipPresentation(ref.track.midiId, ref.clipId, cydaw::base::Text::fromUTF8(name), 0);
+            if (ImGui::InputText("##clipName", name, sizeof(name), ImGuiInputTextFlags_EnterReturnsTrue)
+                && engine.setMidiClipPresentation(ref.track.midiId, ref.clipId, cydaw::base::Text::fromUTF8(name), 0))
+                studio_.markDirty();
             auto start = static_cast<float>(clip->startBeats);
             row(L("Début", "Start"));
             if (ImGui::DragFloat("##startBeats", &start, 0.05f, 0.0f, 100'000.0f, L("%.2f temps", "%.2f beats"))) {

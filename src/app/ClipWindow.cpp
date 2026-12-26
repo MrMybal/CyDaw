@@ -357,6 +357,44 @@ AudioEvent partOf(const AudioEvent& event, const double from, const double to)
     return part;
 }
 
+void keepUnderEdges(AudioEvent& event, const AudioEvent& before)
+{
+    constexpr auto same = 1.0e-6;
+    const auto ratio = before.sourceDurationSeconds / std::max(1.0e-9, before.durationSeconds);
+    auto left = event.startSeconds - before.startSeconds;
+    const auto moved = std::abs(left) > 1.0e-9 || std::abs(event.durationSeconds - before.durationSeconds) > 1.0e-9;
+    if (!moved || std::abs(event.sourceOffsetSeconds - before.sourceOffsetSeconds - left * ratio) > same
+        || std::abs(event.sourceDurationSeconds - event.durationSeconds * ratio) > same)
+        return;
+    if (!before.stretchMarkers.empty() && before.stretchMode != Mode::raw) {
+        // Not one speed throughout: where its new edges are in the file, its
+        // first and last stretches going on past the ones it had.
+        const auto speeds = speedsOf(before);
+        const auto sourceAt = [&](const double time) {
+            if (time <= 0.0)
+                return before.sourceOffsetSeconds + time * speeds.first;
+            if (time >= before.durationSeconds)
+                return before.sourceOffsetSeconds + before.sourceDurationSeconds + (time - before.durationSeconds) * speeds.last;
+            return AudioTrackController::eventSourceTime(before, time);
+        };
+        auto right = left + event.durationSeconds;
+        if (const auto missing = -sourceAt(left); missing > 0.0)
+            left += missing / speeds.first;
+        if (const auto past = sourceAt(right) - before.sourceLengthSeconds; before.sourceLengthSeconds > 0.0 && past > 0.0)
+            right -= past / speeds.last;
+        event.startSeconds = before.startSeconds + left;
+        event.durationSeconds = std::max(0.001, right - left);
+        event.sourceOffsetSeconds = std::max(0.0, sourceAt(left));
+        event.sourceDurationSeconds = std::max(0.001, sourceAt(right) - event.sourceOffsetSeconds);
+    }
+    if (std::abs(left) <= 1.0e-9)
+        return;
+    for (auto& marker : event.stretchMarkers)
+        marker.timelineSeconds -= left;
+    for (auto& [name, points] : event.lanes)
+        points = pointsBetween(std::move(points), left, longest);
+}
+
 AudioClip consolidated(AudioClip clip, const Logarithmic& logarithmic)
 {
     if (!clip.usesEventTimeline)

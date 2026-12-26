@@ -1969,8 +1969,8 @@ void ArrangementView::duplicateSelection()
     (void) engine.endArrangementEditBatch();
     keepMidiClipsStep();
     if (copies.size() < picked.size())
-        report(ui::Ls("Des clips n'ont pas pu être dupliqués (64 clips audio au plus par piste)",
-                      "Some clips could not be duplicated (64 audio clips at most on a track)"), true);
+        report(ui::Ls("Des clips n'ont pas pu être dupliqués (trop de clips audio sur une piste)",
+                      "Some clips could not be duplicated (too many audio clips on a track)"), true);
     if (!copies.empty())
         state_.selectedClips = copies;
     studio_.markDirty();
@@ -2129,7 +2129,9 @@ void ArrangementView::paste(const std::optional<double> at)
             listFor(midi, *part).push_back(std::move(clip));
         } else {
             auto clip = entry.audioClip;
-            clip.startSeconds = start + entry.offsetSeconds;
+            // On the same beats, as the MIDI clips: the tempo may be another
+            // there.
+            clip.startSeconds = engine.timeAtBeat(startBeat + entry.offsetBeats);
             listFor(audio, *part).push_back(std::move(clip));
         }
     }
@@ -2154,8 +2156,8 @@ void ArrangementView::paste(const std::optional<double> at)
     (void) engine.endArrangementEditBatch();
     keepMidiClipsStep();
     if (pasted.size() < clipboard_.size())
-        report(ui::Ls("Des clips n'ont pas pu être collés (un bus ne prend que de l'automation, une piste 64 clips audio au plus)",
-                      "Some clips could not be pasted (a bus takes automation only, a track 64 audio clips at most)"), true);
+        report(ui::Ls("Des clips n'ont pas pu être collés (un bus ne prend que de l'automation, ou une piste a trop de clips audio)",
+                      "Some clips could not be pasted (a bus takes automation only, or a track has too many audio clips)"), true);
     if (pasted.empty())
         return;
     state_.selectedClips = pasted;
@@ -2443,6 +2445,9 @@ void ArrangementView::grooveMenu(const ClipRef& ref)
         std::array<double, steps> sum {};
         std::array<unsigned, steps> count {};
         for (const auto& note : midi->notes) {
+            // (What its edges hide is not heard: left aside.)
+            if (note.startBeats < 0.0 || note.startBeats >= midi->lengthBeats)
+                continue;
             const auto grid = static_cast<std::size_t>(std::max(0.0, std::round(note.startBeats / step)));
             sum[grid % steps] += note.startBeats - static_cast<double>(grid) * step;
             ++count[grid % steps];
@@ -2480,7 +2485,11 @@ void ArrangementView::grooveMenu(const ClipRef& ref)
             const auto notes = midi->notes;
             const auto length = midi->lengthBeats;
             rememberMidiClips({ ref.track });
+            const auto held = engine.beginMidiEdit(ref.track.midiId, ref.clipId);
             for (const auto& note : notes) {
+                // What its edges hide stays hidden where it was.
+                if (note.startBeats < 0.0 || note.startBeats >= length)
+                    continue;
                 const auto grid = static_cast<std::size_t>(std::max(0.0, std::round(note.startBeats / step)));
                 const auto target = static_cast<double>(grid) * step + offsets[grid % steps];
                 const auto at = std::clamp(std::lerp(note.startBeats, target, grooveStrength_ / 100.0),
@@ -2488,6 +2497,8 @@ void ArrangementView::grooveMenu(const ClipRef& ref)
                 applied |= engine.updateMidiNote(ref.track.midiId, ref.clipId, note.id, note.noteNumber, at,
                                                  std::min(note.durationBeats, length - at), note.velocity);
             }
+            if (held)
+                engine.dropMidiEdit();
             keepMidiClipsStep();
         } else if (compatibleAudio) {
             std::vector<app::AudioTrackController::StretchMarker> markers;

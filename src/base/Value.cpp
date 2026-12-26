@@ -28,13 +28,54 @@ Value Value::clone()const{if(auto* a=getArray()){Array<Value> b;b.reserve(a->siz
 bool operator==(const Value& a,const Value& b){if(a.isObject()||b.isObject())return a.getDynamicObject()==b.getDynamicObject();if(auto* arr=a.getArray()){auto* other=b.getArray();return other&&*arr==*other;}if(b.isArray())return false;if(a.value_.index()==b.value_.index())return a.value_==b.value_;if(a.isVoid()||b.isVoid()||a.isString()||b.isString())return a.toString()==b.toString();return double(a)==double(b);}
 namespace {
 using Json=nlohmann::ordered_json;
-Value read(const Json& j,unsigned depth){if(depth>256)throw std::runtime_error("Document nesting limit exceeded");if(j.is_null())return {};if(j.is_boolean())return j.get<bool>();if(j.is_number_unsigned()){auto n=j.get<uint64>();return n<=uint64(INT_MAX)?Value(int(n)):n<=uint64(INT64_MAX)?Value(int64(n)):Value(n);}if(j.is_number_integer()){auto n=j.get<int64>();return n>=INT_MIN&&n<=INT_MAX?Value(int(n)):Value(n);}if(j.is_number_float())return j.get<double>();if(j.is_string())return j.get<std::string>();if(j.is_array()){Array<Value> result;result.reserve(j.size());for(auto& v:j)result.add(read(v,depth+1));return result;}auto* object=new Object;Value owner(object);for(auto i=j.begin();i!=j.end();++i)object->setProperty(Identifier(Text(i.key())),read(i.value(),depth+1));return owner;}
-Json write(const Value& v,unsigned depth){if(depth>256)throw std::runtime_error("Document nesting limit exceeded");if(v.isVoid())return nullptr;if(v.isBool())return bool(v);if(v.isInt())return int(v);if(v.isInt64()){auto t=v.toString();return t.startsWithChar('-')?Json(int64(v)):Json(uint64(v));}if(v.isDouble()){double d=double(v);if(!std::isfinite(d))throw std::runtime_error("Non-finite document number");return d;}if(v.isString())return v.toString().toStdString();if(auto* a=v.getArray()){auto j=Json::array();for(auto& x:*a)j.push_back(write(x,depth+1));return j;}if(auto* o=v.getDynamicObject()){auto j=Json::object();auto& p=o->getProperties();for(int i=0;i<p.size();++i)j[p.getName(i).toString().toStdString()]=write(p.getValueAt(i),depth+1);return j;}return nullptr;}
+constexpr std::size_t maximumDepth=256;
+// The document, made as its text is read. The library's own tree is not: one
+// of its objects copies all it holds, to the bottom, each time it grows, and
+// a project of many tracks took minutes to open.
+class Reader final:public nlohmann::json_sax<Json> {
+    struct Level {Value value;Array<Value>* array{};Object* object{};std::string name{};};
+    std::vector<Level> levels_;
+    // A value that is whole, in what holds it (later ones of a name replace it).
+    bool put(Value value){
+        if(levels_.size()>maximumDepth)return fail("Document nesting limit exceeded");
+        if(levels_.empty())result=std::move(value);
+        else if(auto& level=levels_.back();level.array)level.array->add(std::move(value));
+        else level.object->setProperty(Identifier(Text(std::move(level.name))),std::move(value));
+        return true;
+    }
+    bool open(Value value){
+        if(levels_.size()>maximumDepth)return fail("Document nesting limit exceeded");
+        auto* array=value.getArray();auto* object=value.getDynamicObject();levels_.push_back({std::move(value),array,object});return true;
+    }
+    bool close(){
+        auto value=std::move(levels_.back().value);levels_.pop_back();
+        if(auto* array=value.getArray())array->minimiseStorageOverheads();
+        return put(std::move(value));
+    }
+    bool fail(const char* message){error=message;return false;}
+public:
+    Value result;
+    std::string error;
+    bool null()override{return put({});}
+    bool boolean(bool b)override{return put(b);}
+    bool number_integer(number_integer_t n)override{return put(n>=INT_MIN&&n<=INT_MAX?Value(int(n)):Value(int64(n)));}
+    bool number_unsigned(number_unsigned_t n)override{return put(n<=uint64(INT_MAX)?Value(int(n)):n<=uint64(INT64_MAX)?Value(int64(n)):Value(uint64(n)));}
+    bool number_float(number_float_t n,const string_t&)override{return put(n);}
+    bool string(string_t& s)override{return put(std::move(s));}
+    bool binary(binary_t&)override{return fail("Not a text document");}
+    bool start_object(std::size_t)override{return open(new Object);}
+    bool key(string_t& name)override{levels_.back().name=std::move(name);return true;}
+    bool end_object()override{return close();}
+    bool start_array(std::size_t)override{return open(Array<Value>{});}
+    bool end_array()override{return close();}
+    bool parse_error(std::size_t,const std::string&,const nlohmann::detail::exception& e)override{return fail(e.what());}
+};
+Json write(const Value& v,unsigned depth){if(depth>256)throw std::runtime_error("Document nesting limit exceeded");if(v.isVoid())return nullptr;if(v.isBool())return bool(v);if(v.isInt())return int(v);if(v.isInt64()){auto t=v.toString();return t.startsWithChar('-')?Json(int64(v)):Json(uint64(v));}if(v.isDouble()){double d=double(v);if(!std::isfinite(d))throw std::runtime_error("Non-finite document number");return d;}if(v.isString())return v.toString().toStdString();if(auto* a=v.getArray()){auto j=Json::array();for(auto& x:*a)j.push_back(write(x,depth+1));return j;}if(auto* o=v.getDynamicObject()){/* (Room for all at once: see Reader.) */Json::object_t members;auto& p=o->getProperties();members.reserve(std::size_t(p.size()));for(int i=0;i<p.size();++i)members.emplace_back(p.getName(i).toString().toStdString(),write(p.getValueAt(i),depth+1));return Json(std::move(members));}return nullptr;}
 }
 // What is written can always be read again: the same limit on both sides (a
 // project with the states of many plug-ins weighs hundreds of megabytes).
 constexpr std::size_t maximumDocumentBytes=std::size_t{1}<<30;
-Result JSON::parse(const Text& text,Value& result){if(text.getNumBytesAsUTF8()>maximumDocumentBytes)return Result::fail("Document exceeds 1 GiB");try{auto j=Json::parse(text.toStdString());auto v=read(j,0);result=std::move(v);return Result::ok();}catch(const std::exception& e){return Result::fail(e.what());}}
+Result JSON::parse(const Text& text,Value& result){if(text.getNumBytesAsUTF8()>maximumDocumentBytes)return Result::fail("Document exceeds 1 GiB");try{Reader reader;if(!Json::sax_parse(text.toStdString(),&reader))return Result::fail(reader.error);result=std::move(reader.result);return Result::ok();}catch(const std::exception& e){return Result::fail(e.what());}}
 Value JSON::parse(const Text& text){Value v;(void)parse(text,v);return v;}
 Text JSON::toString(const Value& value,bool oneLine,int){try{return write(value,0).dump(oneLine?-1:2,' ',false,Json::error_handler_t::strict);}catch(...){return {};}}
 Value JSON::parse(const File& file){auto input=file.createInputStream();return input?parse(*input):Value{};}

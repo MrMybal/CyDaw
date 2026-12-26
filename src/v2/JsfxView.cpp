@@ -37,7 +37,7 @@ class JsfxView::Compiler final : public cydaw::base::Thread
     ~Compiler() override
     {
         signalThreadShouldExit();
-        stopThread(3000);
+        stopThread(-1);
         source.deleteFile();
         result.deleteFile();
     }

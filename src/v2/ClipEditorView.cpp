@@ -534,8 +534,9 @@ void ClipEditorView::drawMidiToolbar(const TrackRef& track, const MidiClip& clip
     char name[96];
     std::snprintf(name, sizeof(name), "%s", clip.name.toRawUTF8());
     ImGui::SetNextItemWidth(dp(150.0f));
-    if (ImGui::InputText("##clipName", name, sizeof(name), ImGuiInputTextFlags_EnterReturnsTrue))
-        (void) engine.setMidiClipPresentation(track.midiId, clip.id, cydaw::base::Text::fromUTF8(name), 0);
+    if (ImGui::InputText("##clipName", name, sizeof(name), ImGuiInputTextFlags_EnterReturnsTrue)
+        && engine.setMidiClipPresentation(track.midiId, clip.id, cydaw::base::Text::fromUTF8(name), 0))
+        studio_.markDirty();
     ImGui::SameLine();
     ImGui::TextDisabled("%s", studio_.trackName(track).toRawUTF8());
     if (clip.launcherScene < 0) {
@@ -570,7 +571,10 @@ void ClipEditorView::drawMidiToolbar(const TrackRef& track, const MidiClip& clip
     ImGui::SameLine();
     auto looping = clip.looping;
     if (ui::loopToggle("midiClipLoop", &looping, L("Boucle : le clip boucle", "Loop: the clip loops"))) {
+        const auto held = engine.beginMidiEdit(track.midiId, clip.id);
         (void) engine.setMidiClipLooping(track.midiId, clip.id, looping);
+        if (held)
+            (void) engine.endMidiEdit();
         studio_.markDirty();
     }
 

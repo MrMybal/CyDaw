@@ -40,6 +40,9 @@ struct Entry {
 // CyDAW's first, then the person's, each by name.
 [[nodiscard]] std::vector<Entry> list(const cydaw::base::Text& kind, const cydaw::base::Text& target);
 [[nodiscard]] const Entry* find(const std::vector<Entry>& entries, const cydaw::base::Text& name);
+// Whether saving under that name would replace one of the person's (by its
+// file: names that give the same file are the same preset).
+[[nodiscard]] bool replaces(const cydaw::base::Text& kind, const cydaw::base::Text& target, const cydaw::base::Text& name);
 // Kept as the person's (one of that name replaced). False with `error`.
 bool save(const cydaw::base::Text& kind, const cydaw::base::Text& target, const cydaw::base::Text& name, const cydaw::base::Value& state,
           cydaw::base::Text& error);

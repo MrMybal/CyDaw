@@ -37,7 +37,9 @@ cydaw::base::Text nameIn(const cydaw::base::Array<cydaw::midi::DeviceInfo>& devi
     for (const auto& device : devices)
         if (device.identifier == identifier)
             return device.name;
-    return identifier;
+    // Not there now: the name it had.
+    const auto name = cydaw::midi::portNameIn(identifier);
+    return name.isNotEmpty() ? name : identifier;
 }
 
 } // namespace

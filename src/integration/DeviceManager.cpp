@@ -372,8 +372,17 @@ base::Text DeviceManager::initialise(int ins, int outs,
         xml->getStringAttribute("audioDeviceInChans"), 2);
     setup.outputChannels.parseString(
         xml->getStringAttribute("audioDeviceOutChans"), 2);
-    for (auto *midi : xml->getChildWithTagNameIterator("MIDIINPUT"))
-      setMidiInputDeviceEnabled(midi->getStringAttribute("identifier"), true);
+    for (auto *midi : xml->getChildWithTagNameIterator("MIDIINPUT")) {
+      const auto id =
+          midi::portIdentifier(midi->getStringAttribute("identifier"));
+      if (id.isEmpty())
+        continue;
+      setMidiInputDeviceEnabled(id, true);
+      // Not plugged in now: still asked for, opened once it is there
+      // (refreshMidiInputs), and saved again.
+      if (impl_->inputs.emplace(id, nullptr).second)
+        impl_->inputNames[id] = midi->getStringAttribute("name");
+    }
   }
   auto defaults = [&] {
     if (auto *type = impl_->type) {

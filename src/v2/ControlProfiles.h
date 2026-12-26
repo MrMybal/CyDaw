@@ -50,6 +50,9 @@ public:
     [[nodiscard]] static cydaw::base::Text problemOf(const cydaw::base::Value& content);
     // Kept with the person's own; its id.
     [[nodiscard]] std::string save(const cydaw::base::Text& name, const cydaw::base::Value& content, cydaw::base::Text& error);
+    // One from elsewhere: under a name of its own when the person has another
+    // of that name.
+    [[nodiscard]] std::string import(const cydaw::base::Text& name, const cydaw::base::Value& content, cydaw::base::Text& error);
     bool remove(const std::string& id);
 
 private:
@@ -58,5 +61,8 @@ private:
 
 // A file's text: indented, readable.
 bool writeReadable(const cydaw::base::File& file, const cydaw::base::Value& content);
+// `name`, or "name 2", "name 3"…: the first whose file in the folder is not
+// there, or holds that very content.
+[[nodiscard]] cydaw::base::Text freeName(const cydaw::base::File& folder, const cydaw::base::Text& name, const cydaw::base::Value& content);
 
 } // namespace cydaw::v2

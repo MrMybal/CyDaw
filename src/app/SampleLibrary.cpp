@@ -971,10 +971,10 @@ std::optional<SampleRecord> SampleLibrary::read(cydaw::base::InputStream& in)
 
 class SampleLibrary::Scanner final : public cydaw::base::Thread {
 public:
-    Scanner(SampleLibrary& owner, std::vector<Root> roots, std::map<cydaw::base::Text, SampleRecord> known,
+    Scanner(SampleLibrary& owner, std::vector<Root> roots, std::vector<SampleRecord> known,
             std::shared_ptr<const std::map<cydaw::base::Text, SampleHint>> hints, const bool full, const bool rename)
         : cydaw::base::Thread("CyDAW sample scan"),
-          owner_(owner), library_(&owner), roots_(std::move(roots)), known_(std::move(known)), hints_(std::move(hints)),
+          owner_(owner), library_(&owner), roots_(std::move(roots)), records_(std::move(known)), hints_(std::move(hints)),
           full_(full), rename_(rename)
     {
     }
@@ -986,6 +986,8 @@ public:
             cydaw::base::File file;
             const Root* root;
         };
+        for (const auto& record : records_)
+            known_.emplace(record.path, &record);
         std::vector<Candidate> candidates;
         std::set<cydaw::base::Text> present;
         for (const auto& root : roots_) {
@@ -1001,16 +1003,20 @@ public:
                 present.insert(file.getFullPathName());
                 owner_.found_.store(static_cast<int>(candidates.size()));
             }
+            // Still there at its end: read whole. On a drive that is not
+            // plugged in, or went meanwhile, nothing says a sound is gone.
+            if (root.folder.isDirectory())
+                read_.push_back(root.folder);
         }
         std::vector<SampleRecord> kept;
         std::vector<Candidate> toAnalyse;
         for (const auto& candidate : candidates) {
             const auto found = known_.find(candidate.file.getFullPathName());
-            if (!full_ && found != known_.end() && found->second.analysed && found->second.size == candidate.file.getSize()
-                && found->second.modified == candidate.file.getLastModificationTime().toMilliseconds()) {
+            if (!full_ && found != known_.end() && found->second->analysed && found->second->size == candidate.file.getSize()
+                && found->second->modified == candidate.file.getLastModificationTime().toMilliseconds()) {
                 // Known as it is: what the catalogue says of it now, and its
                 // source, are all that may have changed.
-                auto record = found->second;
+                auto record = *found->second;
                 record.source = candidate.root->source;
                 record.root = candidate.root->folder.getFullPathName();
                 if (rename_ && !record.userEdited && (record.classifier.isEmpty() || record.classifier == "name"
@@ -1043,7 +1049,10 @@ public:
                         record.classifier = record.category.isNotEmpty() ? "name" : cydaw::base::Text();
                     }
                 }
-                kept.push_back(std::move(record));
+                // What is as it was has nothing to be told: a pass over a
+                // library that did not change costs the interface nothing.
+                if (record != *found->second)
+                    kept.push_back(std::move(record));
             } else {
                 toAnalyse.push_back(candidate);
             }
@@ -1058,7 +1067,7 @@ public:
         for (const auto& candidate : toAnalyse) {
             const auto found = known_.find(candidate.file.getFullPathName());
             pool.addJob(new AnalyseJob(*this, candidate.file, *candidate.root,
-                                       found != known_.end() ? std::optional(found->second) : std::nullopt),
+                                       found != known_.end() ? std::optional(*found->second) : std::nullopt),
                         true);
         }
         while (pool.getNumJobs() > 0 && !threadShouldExit()) {
@@ -1067,7 +1076,7 @@ public:
         }
         const auto complete = !threadShouldExit();
         if (!complete)
-            pool.removeAllJobs(true, 10'000);
+            pool.removeAllJobs(true, -1);
         finish(std::move(present), complete);
     }
 
@@ -1118,8 +1127,8 @@ private:
             post(std::move(batch), false, false, {});
     }
 
-    // `complete`: every folder was read to its end, so what was not found is
-    // gone; an interrupted scan forgets nothing.
+    // `complete`: the folders of `read_` were read to their end, so what was
+    // not found there is gone; an interrupted scan forgets nothing.
     void finish(std::set<cydaw::base::Text> present, const bool complete)
     {
         std::vector<SampleRecord> batch;
@@ -1132,11 +1141,8 @@ private:
 
     void post(std::vector<SampleRecord> batch, const bool finished, const bool complete, std::set<cydaw::base::Text> present)
     {
-        std::vector<cydaw::base::File> roots;
-        for (const auto& root : roots_)
-            roots.push_back(root.folder);
         cydaw::base::EventLoop::post([library = library_, batch = std::move(batch), finished, complete,
-                                         present = std::move(present), roots = std::move(roots)]() mutable {
+                                         present = std::move(present), roots = read_]() mutable {
             if (auto* owner = library.get())
                 owner->mergeRecords(std::move(batch), finished, complete, std::move(present), std::move(roots));
         });
@@ -1145,7 +1151,9 @@ private:
     SampleLibrary& owner_;
     cydaw::base::WeakReference<SampleLibrary> library_;
     std::vector<Root> roots_;
-    std::map<cydaw::base::Text, SampleRecord> known_;
+    std::vector<cydaw::base::File> read_;
+    std::vector<SampleRecord> records_;
+    std::map<cydaw::base::Text, const SampleRecord*> known_;
     std::shared_ptr<const std::map<cydaw::base::Text, SampleHint>> hints_;
     bool full_ {};
     bool rename_ {};
@@ -1270,10 +1278,9 @@ SampleLibrary::~SampleLibrary()
     stopTimer();
     cancel();
     // A save on its way ends before the last one is written.
-    io_.removeAllJobs(false, 30'000);
+    io_.removeAllJobs(false, -1);
     if (loaded_ && (dirty_ || saveAgain_ || saving_.load())) {
-        const auto snapshot = samples_;
-        (void) writeCacheFile(cacheFolder_, snapshot);
+        (void) writeCacheFile(cacheFolder_, everything());
     }
     saveSettings();
 }
@@ -1366,9 +1373,29 @@ void SampleLibrary::setBanks(std::vector<Bank> banks)
                          });
     if (same)
         return;
+    // A bank whose folder moved: the same sounds, with what the person set.
+    auto moved = false;
+    for (const auto& bank : banks)
+        for (const auto& before : banks_)
+            if (before.id == bank.id && before.folder != bank.folder) {
+                const auto from = before.folder.getFullPathName();
+                const auto to = bank.folder.getFullPathName();
+                for (auto* list : { &samples_, &aside_ })
+                    for (auto& record : *list)
+                        if (record.root == from && record.path.startsWith(from)) {
+                            record.path = to + record.path.substring(from.length());
+                            record.root = to;
+                            moved = true;
+                        }
+            }
+    if (moved) {
+        reindex();
+        markDirty();
+    }
     banks_ = std::move(banks);
     if (!loaded_)
         return;
+    takeBack();
     pruneToRoots();
     if (includeBanks_)
         rescan(false);
@@ -1382,6 +1409,7 @@ void SampleLibrary::setIncludeBanks(const bool include)
     saveSettings();
     if (!loaded_)
         return;
+    takeBack();
     pruneToRoots();
     if (include)
         rescan(false);
@@ -1464,19 +1492,55 @@ void SampleLibrary::restartScan()
     pendingRescan_ = true;
 }
 
+namespace {
+// A bank's sound that leaves the list for now rather than for good.
+bool setAside(const SampleRecord& record, const bool banksIncluded)
+{
+    return record.source.isNotEmpty() && (!banksIncluded || record.favourite || record.rating != 0 || record.userEdited);
+}
+} // namespace
+
 void SampleLibrary::pruneToRoots()
 {
     restartScan();
     std::set<cydaw::base::Text> kept;
     for (const auto& root : roots())
         kept.insert(root.folder.getFullPathName());
-    const auto before = samples_.size();
-    std::erase_if(samples_, [&kept](const SampleRecord& record) { return !kept.contains(record.root); });
-    if (samples_.size() == before)
+    const auto gone = std::stable_partition(samples_.begin(), samples_.end(),
+                                            [&kept](const SampleRecord& record) { return kept.contains(record.root); });
+    if (gone == samples_.end())
         return;
+    for (auto record = gone; record != samples_.end(); ++record)
+        if (setAside(*record, includeBanks_))
+            aside_.push_back(std::move(*record));
+    samples_.erase(gone, samples_.end());
     reindex();
     markDirty();
     notify(true);
+}
+
+void SampleLibrary::takeBack()
+{
+    std::set<cydaw::base::Text> scanned;
+    for (const auto& root : roots())
+        scanned.insert(root.folder.getFullPathName());
+    const auto back = std::stable_partition(aside_.begin(), aside_.end(),
+                                            [&scanned](const SampleRecord& record) { return !scanned.contains(record.root); });
+    if (back == aside_.end())
+        return;
+    for (auto record = back; record != aside_.end(); ++record)
+        if (index_.try_emplace(record->path, samples_.size()).second)
+            samples_.push_back(std::move(*record));
+    aside_.erase(back, aside_.end());
+    markDirty();
+    notify(true);
+}
+
+std::vector<SampleRecord> SampleLibrary::everything() const
+{
+    auto all = samples_;
+    all.insert(all.end(), aside_.begin(), aside_.end());
+    return all;
 }
 
 int SampleLibrary::applyClassified(const std::vector<Classified>& results)
@@ -1562,13 +1626,10 @@ void SampleLibrary::rescan(const bool full)
     }
     pendingRescan_ = false;
     pendingFull_ = false;
-    std::map<cydaw::base::Text, SampleRecord> known;
-    for (const auto& record : samples_)
-        known[record.path] = record;
     found_.store(0);
     analysed_.store(0);
     toAnalyse_.store(0);
-    scanner_ = std::make_unique<Scanner>(*this, roots(), std::move(known), hints_, full, rulesOutdated_);
+    scanner_ = std::make_unique<Scanner>(*this, roots(), samples_, hints_, full, rulesOutdated_);
     scanner_->startThread(cydaw::base::Thread::Priority::low);
     lastScanMs_ = cydaw::base::Time::currentTimeMillis();
     notifyProgress();
@@ -1577,11 +1638,11 @@ void SampleLibrary::rescan(const bool full)
 void SampleLibrary::cancel()
 {
     if (scanner_ != nullptr) {
-        scanner_->stopThread(15'000);
+        scanner_->stopThread(-1);
         scanner_.reset();
     }
     if (classifier_ != nullptr) {
-        classifier_->stopThread(15'000);
+        classifier_->stopThread(-1);
         classifier_.reset();
     }
 }
@@ -1856,8 +1917,10 @@ void SampleLibrary::mergeRecords(std::vector<SampleRecord> records, const bool f
         }
         if (scanner_ != nullptr && !scanner_->isThreadRunning())
             scanner_.reset();
-        markDirty();
-        saveCache();
+        if (structure || !records.empty())
+            markDirty();
+        if (dirty_)
+            saveCache();
         if (pendingRescan_) {
             const auto full = pendingFull_;
             cydaw::base::EventLoop::post([this, full] {
@@ -1969,8 +2032,10 @@ void SampleLibrary::loadSettings()
         folders.addLines(browser.getUserSettings()->getValue("sampleFolders"));
     }
     folders.removeEmptyStrings();
+    // One on a drive that is not plugged in stays, with what is known of its
+    // sounds: only the person takes a folder out.
     for (const auto& folder : folders)
-        if (cydaw::base::File(folder).isDirectory())
+        if (cydaw::base::File::isAbsolutePath(folder))
             folders_.emplace_back(folder);
     autoRescanMinutes_ = settings->getIntValue("sampleAutoRescanMinutes", 10);
     includeBanks_ = settings->getBoolValue("sampleIncludeBanks", true);
@@ -2059,6 +2124,7 @@ void SampleLibrary::loadCache()
 {
     samples_.clear();
     index_.clear();
+    aside_.clear();
     loaded_ = false;
     // Read off the message thread: a library of the banks holds tens of
     // thousands of sounds.
@@ -2080,7 +2146,10 @@ void SampleLibrary::cacheLoaded(std::vector<SampleRecord> records, const int gen
     for (const auto& root : roots())
         kept.insert(root.folder.getFullPathName());
     for (auto& record : records)
-        if (kept.contains(record.root) && !index_.contains(record.path)) {
+        if (!kept.contains(record.root)) {
+            if (setAside(record, includeBanks_))
+                aside_.push_back(std::move(record));
+        } else if (!index_.contains(record.path)) {
             index_[record.path] = samples_.size();
             samples_.push_back(std::move(record));
         }
@@ -2108,7 +2177,7 @@ void SampleLibrary::saveCache()
     saving_ = true;
     saveAgain_ = false;
     dirty_ = false;
-    io_.addJob([library = cydaw::base::WeakReference<SampleLibrary>(this), folder = cacheFolder_, snapshot = samples_] {
+    io_.addJob([library = cydaw::base::WeakReference<SampleLibrary>(this), folder = cacheFolder_, snapshot = everything()] {
         const auto written = writeCacheFile(folder, snapshot);
         cydaw::base::EventLoop::post([library, written] {
             if (auto* owner = library.get()) {

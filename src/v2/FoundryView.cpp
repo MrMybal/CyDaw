@@ -105,7 +105,7 @@ app::FoundryPlayer& FoundryView::player()const {return cinema_?studio_.engine().
 
 FoundryView::~FoundryView()
 {
-    cinemaAudioWorker_.removeAllJobs(true,10000);
+    cinemaAudioWorker_.removeAllJobs(true,-1);
     for(const auto& task:cinemaAudioTasks_)task->target.deleteFile();
     if(cinema_)for(auto& t:tabs_){host_.releaseTexture(t.videoTextureKey);releaseCinemaThumbnails(t);}
     stop();

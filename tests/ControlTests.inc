@@ -116,15 +116,42 @@ void controlRouterMovesTargetsAndFeedsBack()
     expect(orders.size() == 1 && orders[0].released, "and letting go, a release");
 
     // The target moved otherwise: the knob's light follows.
-    const auto back = router.targetMoved("track/1/volume", 0.75, false);
+    const auto back = router.targetMoved("track/1/volume", 0.75);
     expect(back.size() == 1 && back[0].device == "midi-out:box" && back[0].message.address == "cc/1/21"
                && std::abs(back[0].message.value - 1.0) < 1e-9,
            "a target moved says its place back to the control's feedback");
 
     // Takeover: the knob moves the target only once it reaches it.
     router.assignments[0].takeover = true;
-    (void) router.targetMoved("track/1/volume", 0.75, false);
+    (void) router.targetMoved("track/1/volume", 0.75);
     const auto at = [](const std::string&) -> std::optional<double> { return 0.75; };
     expect(router.orders(router.receive("midi-in:box", { "cc/1/21", 0.6 }), at).empty(), "taken over: short of the target, nothing");
     expect(router.orders(router.receive("midi-in:box", { "cc/1/21", 1.0 }), at).size() == 1, "crossing it, the knob holds it");
+
+    // A project just opened: nothing was heard from the knob yet. Its first
+    // message says where it is, it crossed nothing.
+    auto opened = router;
+    opened.assignments[0].caught = false;
+    opened.assignments[0].minimum = 0.0;
+    opened.assignments[0].maximum = 1.0;
+    opened.devices[0].controls[0].known = false;
+    const auto low = [](const std::string&) -> std::optional<double> { return 0.3; };
+    expect(opened.orders(opened.receive("midi-in:box", { "cc/1/21", 0.9 }), low).empty(), "taken over: the first message of a knob beyond the target moves nothing");
+    expect(opened.orders(opened.receive("midi-in:box", { "cc/1/21", 0.2 }), low).size() == 1, "and coming back across it, the knob holds it");
+
+    // Two controls on one target: the other one is told, the one that moved
+    // it is not (a fader under the hand), but for a button's light.
+    auto second = box;
+    second.id = "other";
+    second.controls = { knob };
+    second.controls[0].feedbackDevice = "midi-out:other";
+    opened.devices.push_back(second);
+    opened.assignments.push_back({ "other", "knob-1", "track/1/volume" });
+    const Router::Mover by { "box", "knob-1" };
+    const auto told = opened.targetMoved("track/1/volume", 0.4, &by);
+    expect(told.size() == 1 && told[0].device == "midi-out:other", "a target moved by a knob is said to the other control only");
+    const Router::Mover pressed { "box", "button-1" };
+    expect(opened.targetMoved("transport/play", 1.0, &pressed).size() == 1, "a button's light follows what the button did");
+    orders = opened.orders(opened.receive("midi-in:box", { "note/1/36", 1.0 }), none);
+    expect(orders.size() == 1 && orders[0].by.device == "box" && orders[0].by.control == "button-1", "an order says which control gave it");
 }

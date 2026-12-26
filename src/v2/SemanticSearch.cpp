@@ -324,7 +324,7 @@ public:
             (void) process_.waitForProcessToFinish(1'500);
         (void) process_.kill();
         signalThreadShouldExit();
-        stopThread(3'000);
+        stopThread(-1);
     }
 
 private:
@@ -588,7 +588,7 @@ public:
     ~Indexer() override
     {
         stop_ = true;
-        stopThread(60'000);
+        stopThread(-1);
     }
 
     void cancel() { stop_ = true; }
@@ -847,8 +847,8 @@ SemanticSearch::~SemanticSearch()
         indexer_->cancel();
         indexer_.reset();
     }
-    queries_.removeAllJobs(true, 20'000);
-    checks_.removeAllJobs(true, 20'000);
+    queries_.removeAllJobs(true, -1);
+    checks_.removeAllJobs(true, -1);
     stopWorker();
 }
 

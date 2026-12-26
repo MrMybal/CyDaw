@@ -203,7 +203,7 @@ void ExternalSynthView::drawSynth(const TrackRef& track, const float width)
                                   if (synth.name.trim().isEmpty())
                                       synth.name = file.getFileNameWithoutExtension();
                                   Text error;
-                                  synth.id = synths_.files().save(synth, error);
+                                  synth.id = synths_.files().import(synth, error);
                                   if (synth.id.empty())
                                       return report(error, true);
                                   if (studio_.isValid(track) && synths_.card(track) != 0)

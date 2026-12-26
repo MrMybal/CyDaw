@@ -1806,10 +1806,12 @@ void AudioEditorView::drawEvents(const TrackRef& track, const AudioClip& clip, c
                 auto all = events;
                 for (auto& one : all)
                     if (one.id == draggedEvent_) {
+                        const auto before = one;
                         one.startSeconds = shownStart_;
                         one.sourceOffsetSeconds = shownOffset_;
                         one.durationSeconds = shownDuration_;
                         one.sourceDurationSeconds = shownSourceDuration_;
+                        app::clip_window::keepUnderEdges(one, before);
                         one.fadeInSeconds = std::min(one.fadeInSeconds, shownDuration_ * 0.5);
                         one.fadeOutSeconds = std::min(one.fadeOutSeconds, shownDuration_ * 0.5);
                     }

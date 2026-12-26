@@ -184,7 +184,7 @@ private:
     // The cards picked when there are several, else all of them.
     void arrangeCards(GraphSlot& slot);
     void copySelection(const app::GraphDocument& graph);
-    void paste(app::GraphDocument& graph);
+    void paste(GraphSlot& slot);
     void commentSelection(app::GraphDocument& graph);
     void removeSelection(app::GraphDocument& graph, bool keepCables);
     void bypassSelection(app::GraphDocument& graph);
@@ -283,7 +283,10 @@ private:
     std::set<std::uint64_t> pickedComments_;
     std::optional<EditorConnection> selectedWire_;
     // Under the pointer, this frame.
+    // This frame's only: the scene is read again at the next one.
     const GraphScene::Wire* hoveredWire_ {};
+    // Its cable, kept until the pointer is looked at again.
+    std::optional<EditorConnection> hoveredCable_;
     std::optional<PendingWire> wire_;
     // The socket that would take the cable in hand, and what it says of it.
     std::optional<SocketRef> wireTarget_;

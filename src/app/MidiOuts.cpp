@@ -94,7 +94,13 @@ void SongMidiClock::block(const audio::BlockTimeline& timeline, const int frames
             say({ 0xfc }, 0.0, rate);
         return;
     }
-    sending_ = true;
+    if (!std::exchange(sending_, true)) {
+        // On again: the last pulse it said is from another time, none would
+        // go until the song is past it.
+        lastPulse_ = -1;
+        startPulse_ = -1;
+        idleBeat_ = 0.0;
+    }
     if (!timeline.moving()) {
         if (std::exchange(running_, false)) {
             say({ 0xfc }, 0.0, rate);
@@ -146,7 +152,7 @@ MidiOuts::MidiOuts(std::atomic<std::uint32_t>& sent, SongMidiClock& clock) : bas
 
 MidiOuts::~MidiOuts()
 {
-    stopThread(2'000);
+    stopThread(-1);
     clock_.setOn(false);
     const base::ScopedLock hold(lock_);
     for (auto& out : outs_) {
@@ -276,6 +282,12 @@ void MidiOuts::silence(Out& out)
                 send(*out.device, std::array<std::uint8_t, 3> { static_cast<std::uint8_t>(0x80 | (index >> 7)),
                                                                 static_cast<std::uint8_t>(index & 127), 0 });
     out.sounding.reset();
+    // And the pedals it holds down: they would keep those notes.
+    if (out.device != nullptr)
+        for (std::size_t channel = 0; channel < out.pedals.size(); ++channel)
+            if (out.pedals[channel])
+                send(*out.device, std::array<std::uint8_t, 3> { static_cast<std::uint8_t>(0xb0 | channel), 64, 0 });
+    out.pedals.reset();
 }
 
 void MidiOuts::sendNote(Out& out, const TrackMidiOut::Event& event)
@@ -290,6 +302,8 @@ void MidiOuts::sendNote(Out& out, const TrackMidiOut::Event& event)
         out.sounding.set(place);
     } else if (isNoteOff(event)) {
         out.sounding.reset(place);
+    } else if ((bytes[0] & 0xf0) == 0xb0 && bytes[1] == 64) {
+        out.pedals.set(static_cast<std::size_t>(bytes[0] & 0x0f), bytes[2] >= 64);
     } else if ((bytes[0] & 0xf0) == 0xb0 && (bytes[1] == 123 || bytes[1] == 120)) {
         for (std::size_t note = 0; note < 128; ++note) {
             const auto held = static_cast<std::size_t>(bytes[0] & 0x0f) << 7 | note;
@@ -382,6 +396,7 @@ void MidiOuts::serve(Out& out, const std::uint64_t now, const double elapsed)
             // It was away, or comes now: it knows nothing of what was said.
             out.openings = openings;
             out.sounding.reset();
+            out.pedals.reset();
             out.recall = synth.has_value();
         }
     if (synth && out.recall && out.device != nullptr && out.device->isOpen())

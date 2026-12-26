@@ -104,6 +104,12 @@ int generation() noexcept
     return changes.load();
 }
 
+bool replaces(const cydaw::base::Text& kind, const cydaw::base::Text& target, const cydaw::base::Text& name)
+{
+    const auto fileName = fileNameOf(name);
+    return fileName.isNotEmpty() && userFolder(kind, target).getChildFile(fileName + fileExtension).existsAsFile();
+}
+
 cydaw::base::Value read(const Entry& entry, const cydaw::base::Text& kind, cydaw::base::Text& error)
 {
     if (entry.file.getSize() > 256 * 1024 * 1024) {
@@ -133,8 +139,8 @@ bool remove(const Entry& entry, cydaw::base::Text& error)
         error = "CyDAW's presets stay";
         return false;
     }
-    if (!entry.file.moveToTrash() && !entry.file.deleteFile()) {
-        error = "cannot remove " + entry.file.getFullPathName();
+    if (!entry.file.moveToTrash()) {
+        error = "the recycle bin does not take " + entry.file.getFullPathName();
         return false;
     }
     ++changes;
@@ -158,8 +164,13 @@ bool rename(const Entry& entry, const cydaw::base::Text& name, cydaw::base::Text
         return false;
     }
     auto document = cydaw::base::JSON::parse(entry.file.loadFileAsString());
-    if (auto* object = document.getDynamicObject())
-        object->setProperty("name", name.trim());
+    auto* object = document.getDynamicObject();
+    // Written again without having been read, it would be lost.
+    if (object == nullptr || document.getProperty("format", {}).toString() != format) {
+        error = "cannot read " + entry.file.getFullPathName();
+        return false;
+    }
+    object->setProperty("name", name.trim());
     if (!target.replaceWithText(cydaw::base::JSON::toString(document, true))) {
         error = "cannot write " + target.getFullPathName();
         return false;

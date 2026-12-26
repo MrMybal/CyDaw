@@ -15,8 +15,20 @@ public:
   virtual ~InputCallback() = default;
   virtual void handleIncomingMidiMessage(Input *, const Message &) = 0;
 };
-// Enumeration identifiers encode Core selectors, never a transient port index.
+// Enumeration identifiers encode Core selectors, never a transient port index:
+// a port has the same one, and the same name, whatever else is plugged in.
 base::Array<DeviceInfo> enumerateDevices(bool input);
+// A port's name without the number the system's list gives it ("Keys 2" being
+// the third port of Windows: "Keys").
+std::string steadyPortName(std::string_view backend, std::string_view name);
+// The same for a name of this computer's system.
+base::Text steadyPortName(const base::Text &name);
+// A saved identifier as they are written now (they held that number before);
+// anything else as it is.
+base::Text portIdentifier(const base::Text &saved);
+// The name an identifier holds, for a port that is not there; empty when it
+// holds none.
+base::Text portNameIn(const base::Text &identifier);
 class Input final : private base::Thread {
   cyaudio::MidiInput device_;
   DeviceInfo info_;

@@ -476,8 +476,8 @@ void GraphEditor::followSignals(GraphSlot& slot, const std::optional<TrackRef>& 
     const auto now = ImGui::GetTime();
     const auto pointed = wire_ || movingNodes_ || panning_ ? std::nullopt
                          : hoveredSocket_                  ? hoveredSocket_
-                         : hoveredWire_ != nullptr
-                             ? std::optional(std::pair { SocketRef { hoveredWire_->cable->source, hoveredWire_->cable->sourcePort }, false })
+                         : hoveredCable_
+                             ? std::optional(std::pair { SocketRef { hoveredCable_->source, hoveredCable_->sourcePort }, false })
                          : hoveredName_ ? std::optional(std::pair { SocketRef { hoveredName_->source, hoveredName_->sourcePort }, false })
                                         : std::nullopt;
     if (pointed != hoveredBefore_) {

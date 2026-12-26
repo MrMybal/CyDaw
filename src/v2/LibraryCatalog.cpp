@@ -95,7 +95,7 @@ LibraryCatalog::LibraryCatalog(Studio& studio) : studio_(studio)
 
 LibraryCatalog::~LibraryCatalog()
 {
-    (void) pool_.removeAllJobs(true, 10'000);
+    (void) pool_.removeAllJobs(true, -1);
 }
 
 std::shared_ptr<const LibraryCatalog::Data> LibraryCatalog::data() const
@@ -138,7 +138,7 @@ void LibraryCatalog::setPluginFolders(const cydaw::base::TextList& folders)
 }
 
 // What the list depends on: the language, what is on disk of the banks, the
-// presets kept from here, the plug-ins found.
+// presets, devices and models kept from here, the plug-ins found.
 std::uint64_t LibraryCatalog::signature() const
 {
     std::uint64_t mark { 0xcbf29ce484222325ull };
@@ -146,6 +146,7 @@ std::uint64_t LibraryCatalog::signature() const
     mix(static_cast<std::uint64_t>(ui::languageRevision()));
     mix(static_cast<std::uint64_t>(studio_.banks().diskGeneration()));
     mix(static_cast<std::uint64_t>(presets::generation()));
+    mix(static_cast<std::uint64_t>(locations::revision()));
     mix(static_cast<std::uint64_t>(plugins_.generation()));
     for (const auto& instrument : studio_.knownFactoryInstruments())
         mix(static_cast<std::uint64_t>(instrument.missingBytes) * 31u + static_cast<std::uint64_t>(instrument.missingFiles));

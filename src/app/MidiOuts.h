@@ -148,6 +148,7 @@ private:
         midi::Output* device {};
         std::optional<TrackMidiOut::Event> next;
         std::bitset<16 * 128> sounding;
+        std::bitset<16> pedals; // the channels whose sustain pedal is down
         // Its synth's: what waits to be sent, and what it last said.
         std::array<float, engine::external_synth::knobCount> value {};
         std::bitset<engine::external_synth::knobCount> known;

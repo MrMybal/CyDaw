@@ -346,9 +346,9 @@ struct SampleStore::Impl final {
             worker->signalThreadShouldExit();
         for (auto& worker : workers) {
             wake.signal();
-            worker->stopThread(5'000);
+            worker->stopThread(-1);
         }
-        streamer.stopThread(5'000);
+        streamer.stopThread(-1);
     }
 
     void startStreamer()

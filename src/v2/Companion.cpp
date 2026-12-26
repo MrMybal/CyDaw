@@ -47,7 +47,7 @@ public:
     ~Job() override
     {
         cancel();
-        stopThread(4'000);
+        stopThread(-1);
     }
 
     // Its read waits for output: the process stops, and with it the wait.

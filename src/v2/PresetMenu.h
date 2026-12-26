@@ -8,6 +8,7 @@
 #include <imgui.h>
 
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -79,6 +80,8 @@ private:
     cydaw::base::Text beforeName_;
     bool tried_ {};
     bool saving_ {};
+    // Whether the preset last loaded in each holder was one of CyDAW's.
+    std::map<cydaw::base::Text, bool> loadedFactory_;
     bool scrollToCurrent_ {};
 };
 

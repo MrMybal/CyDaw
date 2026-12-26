@@ -37,6 +37,8 @@ namespace cydaw::app {
 // A model not found stays named: its card keeps {"soundModelFile": name} as
 // its model (silent), written back as the name, so a save never loses it.
 void expandFactoryModelReferences(cydaw::base::Value& document, cydaw::base::TextList& missing);
+// The factory models nothing holds any more let go of (a project closed).
+void releaseUnusedFactoryModels();
 // That stand-in for a factory model not found.
 [[nodiscard]] bool isMissingFactoryModel(const cydaw::base::Value& model);
 // A short line about it: "brass-c4 · 1 zone · C4 · 82 partials".

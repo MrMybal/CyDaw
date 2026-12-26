@@ -63,6 +63,7 @@ bool PresetMenu::load(const presets::Entry& entry, const PresetHolder& holder, c
         return false;
     }
     studio_.setPresetName(holder.key, entry.name);
+    loadedFactory_[holder.key] = entry.factory;
     tried_ = before_.isObject();
     report(ui::Ls("Préréglage : ", "Preset: ") + entry.name, false);
     return true;
@@ -83,9 +84,12 @@ void PresetMenu::step(const int direction, const PresetHolder& holder, const App
         return;
     }
     const auto current = studio_.presetName(holder.key);
+    // One of the person's may have the name of one of CyDAW's: the one loaded.
+    const auto loaded = loadedFactory_.find(holder.key);
+    const auto factory = loaded != loadedFactory_.end() && loaded->second;
     auto index = -1;
     for (std::size_t at = 0; at < entries.size(); ++at)
-        if (entries[at].name == current)
+        if (entries[at].name == current && (index < 0 || entries[at].factory == factory))
             index = static_cast<int>(at);
     const auto count = static_cast<int>(entries.size());
     index = index < 0 ? (direction > 0 ? 0 : count - 1) : ((index + direction) % count + count) % count;
@@ -440,13 +444,14 @@ void PresetMenu::popup(const char* id, const PresetHolder& holder, const Capture
                                                       ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::SameLine();
         const auto name = cydaw::base::Text::fromUTF8(name_).trim();
-        const auto* same = presets::find(entries_, name);
-        const auto replaces = same != nullptr && !same->factory;
+        // (Its file's name, not its own: "Warm pad" writes over "warm pad".)
+        const auto replaces = presets::replaces(holder.kind, holder.target, name);
         ImGui::BeginDisabled(name.isEmpty());
         if (ui::primaryButton(replaces ? L("Remplacer", "Replace") : L("Enregistrer", "Save"), ImVec2(dp(92.0f), 0.0f)) || (entered && name.isNotEmpty())) {
             cydaw::base::Text error;
             if (presets::save(holder.kind, holder.target, name, capture(), error)) {
                 studio_.setPresetName(holder.key, name);
+                loadedFactory_[holder.key] = false;
                 report(ui::Ls("Préréglage enregistré : ", "Preset saved: ") + name, false);
                 saving_ = false;
                 tried_ = false;

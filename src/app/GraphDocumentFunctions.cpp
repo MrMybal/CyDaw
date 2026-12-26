@@ -565,8 +565,19 @@ GraphDocument::functionStamp(const cydaw::base::Value &document) {
   what->setProperty("name", document.getProperty("name", {}));
   what->setProperty("description", document.getProperty("description", {}));
   const auto graph = document.getProperty("graph", {});
-  for (const auto *name : {"nodes", "connections", "presentation", "modules"})
+  for (const auto *name : {"nodes", "connections", "presentation"})
     what->setProperty(name, graph.getProperty(name, {}));
+  // Those it is made of, in the same order wherever it comes from (a graph
+  // has them in the order it met them).
+  std::map<cydaw::base::Text, cydaw::base::Value> classes;
+  if (const auto *modules =
+          graph.getProperty(graphJson::modules, {}).getArray())
+    for (const auto &value : *modules)
+      classes[value.getProperty(graphJson::key, {}).toString()] = value;
+  cydaw::base::Array<cydaw::base::Value> sorted;
+  for (const auto &[key, value] : classes)
+    sorted.add(value);
+  what->setProperty("modules", sorted);
   // As a file gives it back.
   const auto read =
       graphJson::deepCopy(essence(cydaw::base::Value(what.get())));
@@ -647,7 +658,19 @@ GraphDocument::editorInsertFunction(const cydaw::base::Value &document,
     }
     savedModules_.push_back(std::move(module));
     registerModuleType(savedModules_.back());
-    applyModuleGraphState(key, document.getProperty("graph", {}), true);
+    // Those it is made of that this graph has are used as they are here too:
+    // the ones of the document may be older.
+    auto graph = graphJson::deepCopy(document.getProperty("graph", {}));
+    if (const auto *brought =
+            graph.getProperty(graphJson::modules, {}).getArray()) {
+      cydaw::base::Array<cydaw::base::Value> missing;
+      for (const auto &value : *brought)
+        if (findModule(value.getProperty(graphJson::key, {}).toString()) ==
+            nullptr)
+          missing.add(value);
+      graph.getDynamicObject()->setProperty(graphJson::modules, missing);
+    }
+    applyModuleGraphState(key, graph, true);
   }
   const auto *type = findType(key);
   if (type == nullptr) {

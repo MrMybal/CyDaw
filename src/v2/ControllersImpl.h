@@ -197,7 +197,13 @@ public:
     ControlTargets targets;
     void applyOrders(const std::vector<control::Router::Order>& orders);
     // Targets told by this router, a moment ago (no feedback echo).
-    std::map<std::string, std::pair<double, double>> ordered;
+    struct Ordered {
+        double value {};
+        double at {};                   // seconds
+        control::Router::Mover by {};   // the control that asked...
+        std::string address {};         // ... or the raw device whose /cydaw/ address did
+    };
+    std::map<std::string, Ordered> ordered;
     // Each target's value as last told (feedback when it moves).
     std::map<std::string, double> told;
     void timerCallback() override;
@@ -255,7 +261,8 @@ public:
     ControlSurfaces surfaces;
     void setProtocol(control::VirtualDevice& device, const std::string& protocol);
     [[nodiscard]] static cydaw::base::Value deviceVar(const control::VirtualDevice& device);
-    [[nodiscard]] static std::optional<control::VirtualDevice> deviceFrom(const cydaw::base::Value& value);
+    // `numbered`: saved while a MIDI port's name still had its number.
+    [[nodiscard]] static std::optional<control::VirtualDevice> deviceFrom(const cydaw::base::Value& value, bool numbered = false);
     [[nodiscard]] static cydaw::base::Value assignmentValue(const control::Assignment& assignment);
     [[nodiscard]] static std::optional<control::Assignment> assignmentOf(const cydaw::base::Value& value, bool project);
     // The device as a file others can use: its rules without this machine's

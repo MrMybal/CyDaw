@@ -313,21 +313,11 @@ void ContextMenus::slotMenu(const TrackRef& owner, const int scene)
             (void) engine.setMidiClipPresentation(track.midiId, clipId, {}, colour);
             studio_.markDirty();
         });
-        if (ImGui::MenuItem(L("Dupliquer dans la scène suivante", "Duplicate into the next scene"), nullptr, false, nextFree)) {
-            const auto copy = *clip;
-            const auto id = engine.addMidiClip(track.midiId, copy.name, 0.0, copy.lengthBeats, copy.looping, copy.colour, scene + 1);
-            if (id != 0) {
-                (void) engine.setMidiClipTimelineBounds(track.midiId, id, copy.lengthBeats, copy.playStartBeats, copy.playEndBeats,
-                                                        copy.loopStartBeats, copy.loopEndBeats, copy.looping);
-                for (const auto& note : copy.notes)
-                    (void) engine.copyMidiNote(track.midiId, id, note, note.startBeats);
-                studio_.markDirty();
-            }
-        }
+        if (ImGui::MenuItem(L("Dupliquer dans la scène suivante", "Duplicate into the next scene"), nullptr, false, nextFree))
+            (void) studio_.moveLauncherClip(owner, scene, owner, scene + 1, true);
         ImGui::Separator();
         if (ImGui::MenuItem(L("Supprimer le clip", "Delete the clip"))) {
-            (void) engine.stopMidiClipPreview(track.midiId);
-            if (engine.removeMidiClip(track.midiId, clipId)) {
+            if (studio_.clearSlot(owner, scene)) {
                 if (state_.editedClip && state_.editedClip->clipId == clipId)
                     state_.editedClip.reset();
                 state_.selectedClips.clear();
@@ -355,12 +345,10 @@ void ContextMenus::slotMenu(const TrackRef& owner, const int scene)
         state_.statusTime = ImGui::GetTime();
     }
     if (ImGui::MenuItem(L("Dupliquer dans la scène suivante", "Duplicate into the next scene"), nullptr, false, nextFree))
-        if (engine.transferLauncherClip(track.audioIndex, scene, track.audioIndex, scene + 1, true))
-            studio_.markDirty();
+        (void) studio_.moveLauncherClip(owner, scene, owner, scene + 1, true);
     ImGui::Separator();
     if (ImGui::MenuItem(L("Supprimer le clip", "Delete the clip"))) {
-        (void) engine.stopLauncherTrack(track.audioIndex, false);
-        if (engine.clearLauncherClip(track.audioIndex, scene)) {
+        if (studio_.clearSlot(owner, scene)) {
             if (state_.editedClip && *state_.editedClip == ClipRef { track, 0, scene })
                 state_.editedClip.reset();
             studio_.markDirty();

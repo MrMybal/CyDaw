@@ -59,6 +59,17 @@ def check(condition: bool, message: str) -> None:
         failures.append(message)
 
 
+def known(sound: Path) -> tuple | None:
+    """What the library knows of a sound: favourite, stars; None when it has not."""
+    answer = request({"cmd": "set_sample", "path": str(sound)})
+    return (answer["result"]["favourite"], answer["result"]["rating"]) if answer.get("ok") else None
+
+
+def settled_library() -> bool:
+    status = need({"cmd": "samples_status"}, "status")
+    return status["loaded"] and not status["scanning"]
+
+
 def write_note(path: Path, hz: float, seconds: float = 1.0, rate: int = 44100) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     frames = int(seconds * rate)
@@ -234,6 +245,16 @@ def main() -> int:
             check(Path(folders["soundModels"]) == models_a and (models_b / "Kept.cysound").exists(),
                   "changed without moving, the model stays")
 
+            # Two favourites: a sound of the bank, one of the person's own folder.
+            mine_sound = scratch / "Sounds" / "Mine.wav"
+            write_note(mine_sound, 440.0)
+            need({"cmd": "sample_folders", "add": str(mine_sound.parent), "includeBanks": True}, "a folder of the person's")
+            need({"cmd": "scan_samples"}, "scan")
+            bank_sound = banks / "test-bank" / "Samples" / "C4.wav"
+            check(wait_for(lambda: known(bank_sound) and known(mine_sound)), "the bank's sounds and the folder's are in the library")
+            for sound, stars in ((bank_sound, 4), (mine_sound, 5)):
+                need({"cmd": "set_sample", "path": str(sound), "favourite": True, "rating": stars}, "a favourite")
+
             # Everything CyDAW downloads and installs in one folder: each in its own
             # there, moved one after the other; what the person makes stays.
             together = scratch / "Together"
@@ -255,9 +276,49 @@ def main() -> int:
             check(Path(folders["soundModels"]) == models_a, "what the person makes stayed where it was")
             saved = json.loads(locations.read_text(encoding="utf-8"))["folders"]
             check(all(Path(saved.get(key, "")) == together / name for key, name in inside.items()), "the choices are saved")
+            moved_sound = together / "Banks" / "test-bank" / "Samples" / "C4.wav"
+            check(wait_for(lambda: known(moved_sound)) and known(moved_sound) == (True, 4),
+                  f"the bank moved, its favourite is one still ({known(moved_sound)})")
+
+            # Written to while it moves: a file of the cache goes between the list
+            # and its copy (what a save of the index does), the move still ends.
+            busy = together / "Cache" / "samples"
+            for index in range(3000):
+                (busy / f"a{index:04}.part").write_bytes(bytes(20_000))
+            passing = busy / "zz-index.tmp"
+            passing.write_bytes(bytes(1000))
+            other = scratch / "Other cache"
+            with open(busy / "a0000.part", "rb"):  # held open: copied file by file, not renamed
+                need({"cmd": "locations", "set": "cache", "folder": str(other), "take": True}, "the cache elsewhere")
+                check(wait_for(lambda: need({"cmd": "locations"}, "locations")["move"].get("done", 0) > 0, 30.0), "the cache's files are being copied")
+                passing.unlink()
+                check(wait_for(settled, 60.0), "that move ends")
+            check(Path(need({"cmd": "locations"}, "locations")["sampleCache"]) == other / "samples"
+                  and (other / "samples" / "a2999.part").exists(), "the cache moved, a file of it gone meanwhile")
         finally:
             close(process)
             server.shutdown()
+
+        # The person's folder away (a drive not plugged in): a pass over the
+        # library forgets nothing of it.
+        away = scratch / "Away"
+        mine_sound.parent.rename(away)
+        process = launch(args.exe, environment)
+        try:
+            need({"cmd": "scan_samples"}, "scan")
+            check(wait_for(settled_library), "a pass over the library, its folder away")
+            folders = need({"cmd": "samples_status"}, "status")["folders"]
+            check(any(Path(folder) == mine_sound.parent for folder in folders), f"the folder is still one of the library's ({folders})")
+        finally:
+            close(process)
+        away.rename(mine_sound.parent)
+        process = launch(args.exe, environment)
+        try:
+            need({"cmd": "scan_samples"}, "scan")
+            check(wait_for(lambda: settled_library() and known(mine_sound)) and known(mine_sound) == (True, 5),
+                  f"back, its favourite is one still ({known(mine_sound)})")
+        finally:
+            close(process)
 
         # Settings from before the controllers had a folder: beside the others
         # when they were all put in one place, not on the system's disk.

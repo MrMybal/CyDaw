@@ -348,7 +348,7 @@ public:
         : cydaw::base::Thread("CyDaw shared models"), owner_(owner), mode_(mode), model_(std::move(model)),
           wanted_(std::move(wanted)), from_(std::move(from)), accepted_(licenceAccepted),
           models_(owner.models_), service_(owner.serviceExecutable()) {}
-    ~Job() override { stop_ = true; stopThread(30'000); }
+    ~Job() override { stop_ = true; stopThread(-1); }
     void cancel() { stop_ = true; }
     void run() override {
         cydaw::base::Text error, code;

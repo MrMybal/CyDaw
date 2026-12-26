@@ -11,6 +11,11 @@ What is heard is measured in an offline export of the arrangement, half second b
 * A MIDI clip's loop, anywhere in it; its notes outside of its edges kept, not heard.
 * A MIDI clip's own curves: they follow its beats and its loop, move with it, are undone in
   one step, come back with the project; a launcher clip has its own.
+* An audio clip's own curves and stretch points stay under the music when an edge moves
+  or when it is cut.
+* A track taken away comes back in one step; Ctrl+Z again does not empty its clips, nor after a
+  project is opened.
+* A track holds more than 64 sounds, saved and opened again.
 * Inserting a device takes nothing away from the track.
 
 Exit code 0 when all hold.
@@ -141,7 +146,9 @@ def main() -> int:
         if not need({"cmd": "status"}).get("speakersSilenced"):
             raise RuntimeError("the session is not silent")
         audio_checks(scratch)
+        curve_checks(scratch)
         midi_checks(scratch)
+        track_checks(scratch)
         errors = need({"cmd": "status"}).get("imguiErrorCount", 0)
         check(errors == 0, "no interface error")
     finally:
@@ -244,6 +251,76 @@ def audio_checks(scratch: Path) -> None:
     edit("double")
     song = Heard(scratch, 4).song(8)
     check(near(clip()["duration"], 4) and song == "12341234", f"doubled: its content twice ({song})")
+
+
+def curve_checks(scratch: Path) -> None:
+    need({"cmd": "new_project"})
+    need({"cmd": "set_tempo", "bpm": 120})
+    track = need({"cmd": "add_audio_track", "file": str(scratch / "steps.wav")})["name"]
+
+    def clips() -> list[dict]:
+        return sorted(need({"cmd": "list_audio_clips", "track": track})["clips"], key=lambda clip: clip["start"])
+
+    flat = Heard(scratch, 2)
+    first = clips()[0]["id"]
+    # Its third half second 40 dB down.
+    need({"cmd": "clip_lanes", "track": track, "clipId": first,
+          "lanes": {"volume": [[0, 0], [0.99, 0], [1.0, -40], [1.49, -40], [1.5, 0]]}})
+
+    def falls() -> list[int]:
+        heard = Heard(scratch, 2)
+        return [round(heard.level(half) - flat.level(half)) if heard.level(half) > -90 else None for half in range(4)]
+
+    before = falls()
+    check(before == [0, 0, -40, 0], f"a sound's clip has its own curve ({before})")
+    edit("select", clips=[{"track": track, "clip": first}])
+    edit("trim", edge="left", at=0.5)
+    now = falls()
+    check(now == [None, 0, -40, 0], f"its left edge in: the curve stays under the music ({now})")
+    edit("trim", edge="left", at=0.0)
+    now = falls()
+    check(now == before, f"and out again ({now})")
+    need({"cmd": "split_audio_clip", "track": track, "clipId": first, "at": 0.5})
+    now = falls()
+    check(len(clips()) == 2 and now == before, f"cut in two: each half has its part of the curve ({now})")
+
+    # More than 64 on a track.
+    need({"cmd": "new_project"})
+    track = need({"cmd": "add_audio_track", "file": str(scratch / "steps.wav")})["name"]
+    first = clips()[0]["id"]
+    for index in range(1, 80):
+        need({"cmd": "duplicate_audio_clip", "track": track, "clipId": first, "start": index * 2.0})
+    check(len(clips()) == 80, f"a track holds 80 sounds ({len(clips())})")
+    project = scratch / "many.cydaw"
+    need({"cmd": "save_project", "path": str(project)})
+    need({"cmd": "open_project", "path": str(project)})
+    check(len(clips()) == 80, f"saved and opened again, all of them ({len(clips())})")
+
+
+def track_checks(scratch: Path) -> None:
+    need({"cmd": "new_project"})
+    track = need({"cmd": "add_midi_track", "name": "Keys"})["name"]
+    for index in range(3):
+        need({"cmd": "add_midi_clip", "track": track, "name": f"Riff {index}", "startBeats": index * 8, "lengthBeats": 8})
+        need({"cmd": "add_notes", "track": track, "clip": f"Riff {index}", "notes": [
+            {"note": 60 + step, "start": step, "length": 0.5, "velocity": 0.5} for step in range(6)]})
+
+    def notes() -> list:
+        answer = request({"cmd": "list_notes", "track": track})
+        return [len(clip["notes"]) for clip in answer["result"]["clips"]] if answer.get("ok") else []
+
+    need({"cmd": "remove_track", "track": track})
+    check(notes() == [] and undo() and notes() == [6, 6, 6], "a track taken away comes back with its notes")
+    # Putting it back is no step of the person's: going on undoing does not
+    # take the notes out of its clips.
+    undo()
+    undo()
+    check(notes() == [6, 6, 6], f"and Ctrl+Z again leaves them in ({notes()})")
+    project = scratch / "keys.cydaw"
+    need({"cmd": "save_project", "path": str(project)})
+    need({"cmd": "open_project", "path": str(project)})
+    undone = undo()
+    check(not undone and notes() == [6, 6, 6], f"nor right after a project is opened ({undone}, {notes()})")
 
 
 def midi_checks(scratch: Path) -> None:

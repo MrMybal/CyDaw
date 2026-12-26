@@ -25,8 +25,11 @@
 #include <cydaw/graph/PrimitiveRegistry.h>
 #include <cydaw/graph/SoundSources.h>
 #include <cydaw/integration/AudioFiles.h>
+#include <functional>
 #include <iterator>
 #include <limits>
+#include <map>
+#include <set>
 #include <string_view>
 #include <tuple>
 #include <unordered_set>
@@ -5080,8 +5083,13 @@ void GraphDocument::restore(const cydaw::base::Value &state) {
         for (auto &port : ports)
           if (const auto restored =
                   std::ranges::find(child.ports, port.id, &NodePort::id);
-              restored != child.ports.end())
+              restored != child.ports.end()) {
             port.defaultValue = restored->defaultValue;
+            // Shown or not on its card, and where: the person's.
+            port.exposure = restored->exposure;
+            if (restored->category.isNotEmpty())
+              port.category = restored->category;
+          }
         if (findModule(child.typeKey) == nullptr)
           applyLegacyPortDefaults(child.typeKey, child.parameters, ports);
         // Reconciling a child against the current primitive is
@@ -9736,12 +9744,26 @@ void GraphDocument::applyModuleGraphState(const cydaw::base::Text &moduleKey,
             pendingNodes.push_back(
                 &incoming[type]->getProperty(jsonKeys::nodes));
     }
-    for (const auto &moduleValue : *moduleValues) {
-      const auto *object = moduleValue.getDynamicObject();
-      const auto key = object != nullptr
-                           ? object->getProperty(jsonKeys::key).toString()
-                           : cydaw::base::Text{};
-      if (object == nullptr || key.isEmpty() || key == moduleKey)
+    // Those inside others first: a card has the sockets of its type, which has
+    // to be known.
+    std::vector<const cydaw::base::Object *> sorted;
+    std::set<cydaw::base::Text> placed;
+    const std::function<void(const cydaw::base::Text &)> place =
+        [&](const cydaw::base::Text &name) {
+          const auto found = incoming.find(name);
+          if (found == incoming.end() || !placed.insert(name).second)
+            return;
+          if (const auto *list =
+                  found->second->getProperty(jsonKeys::nodes).getArray())
+            for (const auto &child : *list)
+              place(child.getProperty(jsonKeys::type, {}).toString());
+          sorted.push_back(found->second);
+        };
+    for (const auto &moduleValue : *moduleValues)
+      place(moduleValue.getProperty(jsonKeys::key, {}).toString());
+    for (const auto *object : sorted) {
+      const auto key = object->getProperty(jsonKeys::key).toString();
+      if (key == moduleKey)
         continue;
       if (findModule(key) != nullptr && !used.contains(key))
         continue;

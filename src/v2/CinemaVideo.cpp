@@ -91,7 +91,7 @@ public:
 class CinemaVideo::Worker final:public cydaw::base::Thread {
 public:
     explicit Worker(int width):Thread("CyDAW cinema video"),maximumWidth(width){startThread();}
-    ~Worker()override{signalThreadShouldExit();notify();stopThread(10000);}
+    ~Worker()override{signalThreadShouldExit();notify();stopThread(-1);}
     const int maximumWidth;mutable std::mutex mutex;Snapshot state;cydaw::base::File requested;
     double requestedTime{};std::uint64_t sequence{};
     void request(const cydaw::base::File& f,double t){

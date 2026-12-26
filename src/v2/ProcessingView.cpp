@@ -722,7 +722,12 @@ void ProcessingView::remove()
 {
     if (edited_.factory || edited_.file == cydaw::base::File {})
         return;
-    (void) edited_.file.moveToTrash();
+    if (!edited_.file.moveToTrash()) {
+        state_.status = ui::Ls("Impossible de mettre à la corbeille : ", "Could not move to the recycle bin: ") + edited_.file.getFullPathName();
+        state_.statusIsError = true;
+        state_.statusTime = ImGui::GetTime();
+        return;
+    }
     reload();
     selected_ = -1;
     dirty_ = false;

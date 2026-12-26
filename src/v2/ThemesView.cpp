@@ -126,7 +126,7 @@ bool ThemesView::remove(const cydaw::base::Text& key)
     if (found == nullptr || found->builtIn)
         return false;
     const auto file = found->file;
-    if (!file.moveToTrash() && !file.deleteFile())
+    if (!file.moveToTrash())
         return false;
     reload();
     if (current_ == key)

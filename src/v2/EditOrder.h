@@ -24,7 +24,7 @@ namespace cydaw::v2 {
 
 class EditOrder final {
 public:
-    enum class Kind { removedTrack, arrangement, midiClips, notes, automation, launcherAudio, masterClip, graph };
+    enum class Kind { removedTrack, arrangement, midiClips, notes, automation, launcherSlots, launcherAudio, masterClip, graph };
     struct Source {
         Kind kind {};
         // A graph's: its track (Studio::routingKey), its pad's own number

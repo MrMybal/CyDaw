@@ -159,6 +159,7 @@ void GraphEditor::draw()
         movingNodes_ = boxSelecting_ = finding_ = false;
         hoveredSocket_.reset();
         hoveredName_.reset();
+        hoveredCable_.reset();
         namingCable_.reset();
         renamingBoundary_.reset();
         addedRects_.clear();
@@ -172,6 +173,7 @@ void GraphEditor::draw()
             views_[slot] = {};
     }
     view_ = &views_[slot];
+    hoveredWire_ = nullptr;
     drawToolbar(*slot, track);
     functionBanner();
     if (!inWorkshop() && showDetails_) {
@@ -727,6 +729,7 @@ void GraphEditor::drawCanvas(GraphSlot& slot, const std::optional<TrackRef>& tra
     hoveredWire_ = canvasHovered && !wire_ && !movingNodes_ && !boxSelecting_ && !panning_ && !heldComment_ && !menuOpen
                        ? scene_.wireAt(mouse, dp(7.0f))
                        : nullptr;
+    hoveredCable_ = hoveredWire_ != nullptr ? std::optional(*hoveredWire_->cable) : std::nullopt;
     if (movingNodes_ && moved_ && selection_.size() == 1 && pickedComments_.empty()) {
         findSpliceTarget();
     } else if (dragged) {

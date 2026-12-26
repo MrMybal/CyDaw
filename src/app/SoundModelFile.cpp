@@ -194,7 +194,10 @@ bool readHead(const cydaw::base::Value& head, cydaw::engine::SoundModelZone& zon
 
 } // namespace
 
-cydaw::engine::SoundModelRef soundModelFromVar(const cydaw::base::Value& value, cydaw::base::Text& error)
+namespace {
+[[nodiscard]] cydaw::engine::SoundModelRef factoryModelOf(const cydaw::base::Value& json);
+
+cydaw::engine::SoundModelRef decodedModel(const cydaw::base::Value& value, cydaw::base::Text& error)
 {
     if (value.getProperty("format", {}).toString() != "cydaw-sound-model") {
         error = "not a cydaw-sound-model";
@@ -313,14 +316,14 @@ cydaw::engine::SoundModelRef soundModelFromVar(const cydaw::base::Value& value, 
     return model;
 }
 
-namespace {
-
 // The factory models read, by their stored name ("factory:…"), while
-// something holds them (a card, a document being read).
+// something holds them (a card, a document being read), each decoded once
+// for all the cards that play it.
 struct FactoryModel {
     cydaw::base::Value json;
     cydaw::base::Time modified;
     cydaw::base::int64 size {};
+    cydaw::engine::SoundModelRef model;
 };
 std::mutex& factoryModelsLock()
 {
@@ -331,6 +334,25 @@ std::map<cydaw::base::Text, FactoryModel>& factoryModels()
 {
     static std::map<cydaw::base::Text, FactoryModel> models;
     return models;
+}
+// (Under the lock.)
+void dropUnusedFactoryModels()
+{
+    std::erase_if(factoryModels(), [](const auto& item) {
+        const auto* object = item.second.json.getDynamicObject();
+        return object != nullptr && object->getReferenceCount() <= 1;
+    });
+}
+cydaw::engine::SoundModelRef factoryModelOf(const cydaw::base::Value& json)
+{
+    const auto* object = json.getDynamicObject();
+    if (object == nullptr)
+        return {};
+    const std::scoped_lock lock(factoryModelsLock());
+    for (const auto& [stored, known] : factoryModels())
+        if (known.json.getDynamicObject() == object)
+            return known.model;
+    return {};
 }
 const cydaw::base::Identifier soundModelKey("soundModel");
 const cydaw::base::Identifier soundModelFileKey("soundModelFile");
@@ -435,6 +457,19 @@ void expanded(const cydaw::base::Value& value, cydaw::base::TextList& missing)
 
 } // namespace
 
+cydaw::engine::SoundModelRef soundModelFromVar(const cydaw::base::Value& value, cydaw::base::Text& error)
+{
+    if (auto known = factoryModelOf(value))
+        return known;
+    return decodedModel(value, error);
+}
+
+void releaseUnusedFactoryModels()
+{
+    const std::scoped_lock lock(factoryModelsLock());
+    dropUnusedFactoryModels();
+}
+
 cydaw::engine::SoundModelRef loadSoundModelFile(const cydaw::base::File& file, cydaw::base::Value& json, cydaw::base::Text& error)
 {
     if (!file.existsAsFile()) {
@@ -451,35 +486,23 @@ cydaw::engine::SoundModelRef loadSoundModelFile(const cydaw::base::File& file, c
     const auto modified = file.getLastModificationTime();
     const auto size = file.getSize();
     if (factory) {
-        // The shared JSON taken under the lock, parsed after it: an open in
-        // the background does not hold the interface's save meanwhile.
-        auto cached = false;
-        {
-            const std::scoped_lock lock(factoryModelsLock());
-            if (const auto found = factoryModels().find(stored);
-                found != factoryModels().end() && found->second.modified == modified && found->second.size == size) {
-                json = found->second.json;
-                cached = true;
-            }
+        const std::scoped_lock lock(factoryModelsLock());
+        if (const auto found = factoryModels().find(stored);
+            found != factoryModels().end() && found->second.modified == modified && found->second.size == size) {
+            json = found->second.json;
+            return found->second.model;
         }
-        if (cached)
-            return soundModelFromVar(json, error);
     }
     json = cydaw::base::JSON::parse(file.loadFileAsString());
     if (!json.isObject()) {
         error = "not JSON: " + file.getFileName();
         return {};
     }
-    auto model = soundModelFromVar(json, error);
+    auto model = decodedModel(json, error);
     if (model != nullptr && factory) {
         const std::scoped_lock lock(factoryModelsLock());
-        auto& models = factoryModels();
-        // The ones nothing holds any more let go.
-        for (auto it = models.begin(); it != models.end();)
-            it = it->second.json.getDynamicObject() != nullptr && it->second.json.getDynamicObject()->getReferenceCount() <= 1
-                     ? models.erase(it)
-                     : std::next(it);
-        models[stored] = { json, modified, size };
+        dropUnusedFactoryModels();
+        factoryModels()[stored] = { json, modified, size, model };
     }
     return model;
 }

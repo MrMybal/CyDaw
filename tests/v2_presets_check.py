@@ -122,6 +122,17 @@ def main() -> int:
         removed = need({"cmd": "presets", "track": track, "nodeId": card, "action": "delete", "name": "Brillant"}, "delete")
         check(removed["presets"] == [], "removed")
 
+        # One that cannot be read is not written again under another name.
+        need({"cmd": "presets", "track": track, "nodeId": card, "action": "save", "name": "Torn"}, "save")
+        torn = file.with_name("Torn.cypreset")
+        half = torn.read_bytes()[:200]
+        torn.write_bytes(half)
+        need({"cmd": "presets", "track": track, "nodeId": card}, "list")
+        answer = request({"cmd": "presets", "track": track, "nodeId": card, "action": "rename", "name": "Torn", "newName": "Whole"})
+        check(not answer.get("ok") and torn.exists() and torn.read_bytes() == half and not file.with_name("Whole.cypreset").exists(),
+              f"a preset that cannot be read stays as it is when renamed ({answer.get('error', 'renamed')})")
+        torn.unlink()
+
         # The whole chain's preset.
         need({"cmd": "presets", "track": track, "action": "save", "name": "Chaine"}, "chain save")
         filter_card = next(item["id"] for item in nodes(track) if item["type"] == "voice-filter")

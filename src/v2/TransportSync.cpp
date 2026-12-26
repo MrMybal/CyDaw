@@ -91,8 +91,8 @@ namespace {
         c.play = static_cast<bool>(v.getProperty("play", c.play));
         c.position = static_cast<bool>(v.getProperty("position", c.position));
         c.stopOnLoss = static_cast<bool>(v.getProperty("stopOnLoss", c.stopOnLoss));
-        c.input = v.getProperty("input", c.input).toString();
-        c.output = v.getProperty("output", c.output).toString();
+        c.input = cydaw::midi::portIdentifier(v.getProperty("input", c.input).toString());
+        c.output = cydaw::midi::portIdentifier(v.getProperty("output", c.output).toString());
         c.jackLibrary = v.getProperty("jackLibrary", c.jackLibrary).toString();
         c.server = v.getProperty("server", c.server).toString();
         c.rate = static_cast<int>(v.getProperty("frameRate", c.rate));

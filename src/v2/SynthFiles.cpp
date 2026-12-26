@@ -331,6 +331,14 @@ std::string SynthFiles::save(const SynthFile& synth, Text& error)
     return "my/" + stem.toStdString();
 }
 
+std::string SynthFiles::import(SynthFile& synth, Text& error)
+{
+    const auto name = freeName(userFolder(), synth.name, synth.toValue());
+    if (name != synth.name.trim())
+        synth.name = name;
+    return save(synth, error);
+}
+
 bool SynthFiles::remove(const std::string& id)
 {
     const auto* synth = find(id);

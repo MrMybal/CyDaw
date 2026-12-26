@@ -199,6 +199,15 @@ def main():
             chosen = json.load(source).get("folders", {})
     except (OSError, ValueError):
         pass
+    # And its own settings: the window's layout, the sound card's choice, the
+    # plug-ins' list are the person's. What is installed is where it was.
+    if os.name == "nt":
+        installed = os.path.join(os.environ.get("LOCALAPPDATA", ""), "CyDAW")
+        for key, name in (("banks", "Banks"), ("companion", "companion"), ("aiModels", "Models")):
+            chosen.setdefault(key, os.path.join(installed, name))
+        for name in ("APPDATA", "LOCALAPPDATA"):
+            os.environ[name] = os.path.join(OUT, "settings", name.lower())
+            os.makedirs(os.environ[name], exist_ok=True)
     chosen["cache"] = cache
     locations_file = os.path.join(OUT, "Locations.json")
     with open(locations_file, "w", encoding="utf-8") as out:

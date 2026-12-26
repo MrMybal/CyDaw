@@ -194,6 +194,18 @@ def main() -> int:
         s.need("transport", action="stop")
         order = [data for data in said() if data[:2] in ("fa", "fb", "f2")]
         check(any(data.startswith("f2") for data in order) and "fb" in order, f"from the middle, it is told where, then to go on ({order})")
+        # Off, then on again earlier in the song than where it was: its clock runs
+        # at once (it waited for the song to be past the last pulse it had said).
+        synth("set", clock=False)
+        time.sleep(0.3)
+        s.need("transport", position=0)
+        s.port_does(SYNTH, forget=True)
+        s.need("transport", action="play")
+        synth("set", clock=True)
+        time.sleep(0.8)
+        s.need("transport", action="stop")
+        pulses = said().count("f8")
+        check(pulses >= 15, f"switched on again earlier in the song, its clock runs at once ({pulses} pulses)")
         synth("set", clock=False)
 
         # ---- Automation ----

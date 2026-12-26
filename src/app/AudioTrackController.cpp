@@ -709,10 +709,9 @@ GainPanAudioSource::controlValues() const
                : std::vector<std::pair<std::uint64_t, float>> {};
 }
 
-bool GainPanAudioSource::tryPopAnalysisFrame(
-    cydaw::engine::AudioAnalysisFrame& frame) noexcept
+bool GainPanAudioSource::tryPopLevels(cydaw::engine::LevelFrame& frame) noexcept
 {
-    return analysisFrames_.tryPop(frame);
+    return levelFrames_.tryPop(frame);
 }
 
 bool GainPanAudioSource::processNativeDspGraph(const cydaw::audio::AudioSourceChannelInfo& bufferToFill,
@@ -984,42 +983,33 @@ void GainPanAudioSource::releaseResources()
     input_.releaseResources();
 }
 
-void GainPanAudioSource::publishAnalysisFrame(
-    const cydaw::audio::AudioSourceChannelInfo& bufferToFill) noexcept
+namespace {
+// A block's levels added to those gathered; sent on once there is enough for
+// the screen.
+void gatherLevels(const cydaw::audio::AudioSourceChannelInfo& block, const double sampleRate, cydaw::engine::LevelGatherer& gathered,
+                  cydaw::realtime::SpscRing<cydaw::engine::LevelFrame, 8>& frames) noexcept
 {
-    if (bufferToFill.buffer == nullptr || bufferToFill.numSamples <= 0)
+    if (block.buffer == nullptr || block.numSamples <= 0)
         return;
-    const auto& buffer = *bufferToFill.buffer;
-    const auto channels = std::min(static_cast<int>(cydaw::engine::LevelGatherer::maximumChannels), buffer.getNumChannels());
-    std::array<const float*, cydaw::engine::LevelGatherer::maximumChannels> lanes {};
-    for (int channel = 0; channel < channels; ++channel) {
-        const auto at = static_cast<std::size_t>(channel);
-        lanes[at] = buffer.getReadPointer(channel, bufferToFill.startSample);
-        gathered_.add(lanes[at], bufferToFill.numSamples, at);
-    }
-    // Consecutive samples of the mono mix, kept so the frame can hold more
-    // than one block. Decimating the block into a fixed number of points, as
-    // this used to, made a display but not a spectrum.
-    const auto share = channels > 0 ? 1.0f / static_cast<float>(channels) : 0.0f;
-    for (int sample = 0; sample < bufferToFill.numSamples; ++sample) {
-        float value {};
-        for (std::size_t channel = 0; channel < static_cast<std::size_t>(channels); ++channel)
-            value += lanes[channel][sample];
-        analysisRing_.push(value * share);
-    }
-    if (!gathered_.enough(bufferToFill.numSamples, sampleRate_))
+    const auto channels = std::min(static_cast<int>(cydaw::engine::LevelGatherer::maximumChannels), block.buffer->getNumChannels());
+    for (int channel = 0; channel < channels; ++channel)
+        gathered.add(block.buffer->getReadPointer(channel, block.startSample), block.numSamples, static_cast<std::size_t>(channel));
+    if (!gathered.enough(block.numSamples, sampleRate))
         return;
-    cydaw::engine::AudioAnalysisFrame frame;
-    frame.sequence = ++analysisSequence_;
-    frame.sampleRate = static_cast<float>(sampleRate_);
+    cydaw::engine::LevelFrame frame;
     frame.channelCount = static_cast<std::uint32_t>(channels);
-    gathered_.take(frame.peak, frame.rms, static_cast<std::size_t>(channels));
+    gathered.take(frame.peak, frame.rms, static_cast<std::size_t>(channels));
     if (channels == 1) {
         frame.peak[1] = frame.peak[0];
         frame.rms[1] = frame.rms[0];
     }
-    analysisRing_.fill(frame);
-    (void) analysisFrames_.tryPush(frame);
+    (void) frames.tryPush(frame);
+}
+} // namespace
+
+void GainPanAudioSource::publishLevels(const cydaw::audio::AudioSourceChannelInfo& bufferToFill) noexcept
+{
+    gatherLevels(bufferToFill, sampleRate_, gathered_, levelFrames_);
 }
 
 void GainPanAudioSource::getNextAudioBlock(const cydaw::audio::AudioSourceChannelInfo& bufferToFill)
@@ -1118,7 +1108,7 @@ void GainPanAudioSource::getNextAudioBlock(const cydaw::audio::AudioSourceChanne
     } else {
         applyLevels(bufferToFill, nullptr);
     }
-    publishAnalysisFrame(bufferToFill);
+    publishLevels(bufferToFill);
     if (bounce != nullptr && !bouncePreFader_)
         bounce->captureBlock(bufferToFill);
 }
@@ -1824,9 +1814,7 @@ void TrackMixer::getNextAudioBlock(const cydaw::audio::AudioSourceChannelInfo& o
 }
 
 MasterOutputAudioSource::MasterOutputAudioSource(cydaw::audio::AudioSource& input, cydaw::audio::TransportGate& gate)
-    : input_(input), gate_(gate),
-      analysisFrames_(std::make_unique<cydaw::realtime::SpscRing<
-          cydaw::engine::AudioAnalysisFrame, 8>>())
+    : input_(input), gate_(gate)
 {
     control_.setGate(&gate_);
 }
@@ -1918,10 +1906,9 @@ int MasterOutputAudioSource::droppedBlockCount() const noexcept
     return droppedBlocks_.load(std::memory_order_relaxed);
 }
 
-bool MasterOutputAudioSource::tryPopAnalysisFrame(
-    cydaw::engine::AudioAnalysisFrame& frame) noexcept
+bool MasterOutputAudioSource::tryPopLevels(cydaw::engine::LevelFrame& frame) noexcept
 {
-    return analysisFrames_->tryPop(frame);
+    return levelFrames_.tryPop(frame);
 }
 
 void MasterOutputAudioSource::setGain(const float linearGain) noexcept
@@ -1930,42 +1917,9 @@ void MasterOutputAudioSource::setGain(const float linearGain) noexcept
                 std::memory_order_release);
 }
 
-void MasterOutputAudioSource::publishAnalysisFrame(
-    const cydaw::audio::AudioSourceChannelInfo& bufferToFill) noexcept
+void MasterOutputAudioSource::publishLevels(const cydaw::audio::AudioSourceChannelInfo& bufferToFill) noexcept
 {
-    cydaw::engine::AudioAnalysisFrame frame;
-    frame.sequence = ++analysisSequence_;
-    frame.sampleRate = static_cast<float>(
-        sampleRate_.load(std::memory_order_relaxed));
-    if (bufferToFill.buffer == nullptr || bufferToFill.numSamples <= 0) {
-        (void) analysisFrames_->tryPush(frame);
-        return;
-    }
-
-    const auto channels = std::min(
-        static_cast<int>(frame.maximumChannels),
-        bufferToFill.buffer->getNumChannels());
-    frame.channelCount = static_cast<std::uint32_t>(channels);
-    for (int channel = 0; channel < channels; ++channel) {
-        const auto* samples = bufferToFill.buffer->getReadPointer(
-            channel, bufferToFill.startSample);
-        double sumSquares {};
-        float peak {};
-        for (int sample = 0; sample < bufferToFill.numSamples; ++sample) {
-            const auto value = samples[sample];
-            peak = std::max(peak, std::abs(value));
-            sumSquares += static_cast<double>(value) * value;
-        }
-        frame.peak[static_cast<std::size_t>(channel)] = peak;
-        frame.rms[static_cast<std::size_t>(channel)] = static_cast<float>(
-            std::sqrt(sumSquares
-                      / static_cast<double>(bufferToFill.numSamples)));
-    }
-    if (channels == 1) {
-        frame.peak[1] = frame.peak[0];
-        frame.rms[1] = frame.rms[0];
-    }
-    (void) analysisFrames_->tryPush(frame);
+    gatherLevels(bufferToFill, sampleRate_.load(std::memory_order_relaxed), gathered_, levelFrames_);
 }
 
 void MasterOutputAudioSource::prepareToPlay(const int samplesPerBlockExpected,
@@ -2150,7 +2104,7 @@ void MasterOutputAudioSource::getNextAudioBlock(
     }
     blockDone(frames, rate);
     cydaw::engine::SessionClock::restore(before);
-    publishAnalysisFrame(bufferToFill);
+    publishLevels(bufferToFill);
     if (!externalCapture_)
         captureBlock(bufferToFill);
 }
@@ -2320,27 +2274,47 @@ void applySoundLanes(cydaw::audio::SampleBuffer<float>& buffer, const int channe
     const auto* panPoints = pan != clip.soundLanes.end() && !pan->second.empty() && channels >= 2 ? &pan->second : nullptr;
     if (volumePoints == nullptr && panPoints == nullptr)
         return;
+    struct Sides {
+        float left { 1.0f };
+        float right { 1.0f };
+        [[nodiscard]] float of(const int channel) const noexcept
+        {
+            return channel == 1 ? right : channel == 0 ? left : 0.5f * (left + right);
+        }
+    };
     std::size_t volumeHint {};
     std::size_t panHint {};
-    for (int sample = 0; sample < samples; ++sample) {
+    const auto sidesAt = [&](const int sample) {
         const auto seconds = static_cast<double>(relative + sample) / rate;
-        auto left = 1.0f;
-        auto right = 1.0f;
+        Sides sides;
         if (volumePoints != nullptr) {
             const auto gain = cydaw::audio::Decibels::decibelsToGain(
                 cydaw::base::limit(-60.0f, 12.0f, static_cast<float>(laneValueAt(*volumePoints, seconds, &volumeHint))), -60.0f);
-            left *= gain;
-            right *= gain;
+            sides = { gain, gain };
         }
         if (panPoints != nullptr) {
             const auto balance = cydaw::base::limit(-1.0f, 1.0f, static_cast<float>(laneValueAt(*panPoints, seconds, &panHint)));
             if (balance > 0.0f)
-                left *= 1.0f - balance;
+                sides.left *= 1.0f - balance;
             else
-                right *= 1.0f + balance;
+                sides.right *= 1.0f + balance;
         }
-        for (int channel = 0; channel < channels; ++channel)
-            buffer.getWritePointer(channel)[offset + sample] *= channel == 1 ? right : channel == 0 ? left : 0.5f * (left + right);
+        return sides;
+    };
+    // Read every sixteenth frame, straight in between, as fillGains does.
+    constexpr int stride = 16;
+    auto from = sidesAt(0);
+    for (int at = 0; at < samples; at += stride) {
+        const auto run = std::min(stride, samples - at);
+        const auto to = sidesAt(at + run);
+        for (int channel = 0; channel < channels; ++channel) {
+            const auto first = from.of(channel);
+            const auto step = (to.of(channel) - first) / static_cast<float>(run);
+            auto* const out = buffer.getWritePointer(channel, offset + at);
+            for (int frame = 0; frame < run; ++frame)
+                out[frame] *= first + step * static_cast<float>(frame);
+        }
+        from = to;
     }
 }
 
@@ -2523,14 +2497,20 @@ public:
             auto& run = runFrom(from);
             run.stretcher->render(fileSource_, from, count, rendered_.getArrayOfWritePointers());
             run.next = from + count;
-            for (int sample = 0; sample < count; ++sample) {
-                std::array<float, cydaw::engine::maximumTrackChannels> frame {};
-                for (int channel = 0; channel < fileChannels_; ++channel)
-                    frame[static_cast<std::size_t>(channel)] = rendered_.getSample(channel, sample);
-                writeFrame(output, output.startSample + written + sample, frame, destinationChannels, matrix, direct);
-                if (sample + 1 == count)
-                    lastFrame_ = frame;
+            // (The region was cleared above: what is not written is silent.)
+            for (int channel = 0; channel < destinationChannels; ++channel) {
+                const auto at = output.startSample + written;
+                if (direct) {
+                    output.buffer->copyFrom(channel, at, rendered_, channel, 0, count);
+                    continue;
+                }
+                for (int source = 0; source < matrix.from; ++source)
+                    if (const auto gain = matrix.gain(channel, source); gain != 0.0f)
+                        output.buffer->addFrom(channel, at, rendered_, source, 0, count, gain);
             }
+            lastFrame_ = {};
+            for (int channel = 0; channel < fileChannels_; ++channel)
+                lastFrame_[static_cast<std::size_t>(channel)] = rendered_.getSample(channel, count - 1);
             written += count;
             position += count;
             lastFrameAt_ = position - 1;
@@ -3024,10 +3004,13 @@ private:
 
             [[nodiscard]] bool same(const Reading& other) const
             {
-                return source == other.source && offsetSeconds == other.offsetSeconds
+                // (The file last: comparing paths is slow, and each sound of a
+                // clip cut in hundreds is looked for among all of them.)
+                return offsetSeconds == other.offsetSeconds
                        && sourceDurationSeconds == other.sourceDurationSeconds && durationSeconds == other.durationSeconds
                        && mode == other.mode && pitch == other.pitch && turnSeconds == other.turnSeconds
-                       && (curve == other.curve || (curve != nullptr && other.curve != nullptr && *curve == *other.curve));
+                       && (curve == other.curve || (curve != nullptr && other.curve != nullptr && *curve == *other.curve))
+                       && source == other.source;
             }
         };
 
@@ -3680,8 +3663,12 @@ struct GlideKinds {
     std::array<bool, cydaw::engine::kick::parameterCount> kick {};
     std::array<std::array<bool, cydaw::engine::synth::valueCapacity>, cydaw::engine::synth::modelCount> synth {};
     std::array<bool, cydaw::engine::drum::valueCount> drum {};
-    std::array<bool, 16> sampler {};
+    std::array<bool, std::tuple_size_v<cydaw::engine::SamplerValues>> sampler {};
 };
+
+// One answer for each value: a setting added to an instrument has its own.
+template <typename Values, typename Jumps>
+inline constexpr bool oneForEach = std::tuple_size_v<std::remove_cvref_t<Values>> == std::tuple_size_v<std::remove_cvref_t<Jumps>>;
 
 const GlideKinds& glideKinds()
 {
@@ -3790,6 +3777,7 @@ public:
         }
         const auto& kinds = glideKinds();
         const auto differs = [](const auto& heard, const auto& wanted, const auto& jumps) {
+            static_assert(oneForEach<decltype(wanted), decltype(jumps)>);
             for (std::size_t index = 0; index < heard.size() && index < wanted.size(); ++index)
                 if (!jumps[index] && heard[index] != wanted[index])
                     return true;
@@ -3819,6 +3807,7 @@ public:
                 heard = wanted;
         };
         const auto moveAll = [&move](auto& heard, const auto& wanted, const auto& jumps) {
+            static_assert(oneForEach<decltype(wanted), decltype(jumps)>);
             for (std::size_t index = 0; index < heard.size() && index < wanted.size(); ++index) {
                 if (jumps[index])
                     heard[index] = wanted[index];
@@ -5463,8 +5452,12 @@ struct AudioTrackController::MidiSynthEngine final : public cydaw::audio::AudioS
             auto* pad = playing[index];
             if (frames > pad->buffer.getNumSamples())
                 continue;
-            const auto plan = pad->plan.read();
-            pad->synthesiser.advance(static_cast<double>(frames) / rate, NativeDspRuntime::sessionTempo(), plan.get(), songSeconds);
+            {
+                // (Its voices read the plan themselves, below: one reader of
+                // it at a time.)
+                const auto plan = pad->plan.read();
+                pad->synthesiser.advance(static_cast<double>(frames) / rate, NativeDspRuntime::sessionTempo(), plan.get(), songSeconds);
+            }
             pad->buffer.clear(0, frames);
             pad->synthesiser.renderNextBlock(pad->buffer, pad->notes, 0, frames);
             (void) pad->effects.process(pad->buffer, 0, frames, timelineSeconds);
@@ -5618,6 +5611,8 @@ struct AudioTrackController::MidiPlaybackTrack final {
     }
     // The end of its arrangement's last note.
     double contentSeconds {};
+    // Its notes changed during a batch (endMidiBatch publishes them).
+    bool sequencePending {};
     std::vector<MidiClip> clips;
     MidiSynthEngine synth;
     GainPanAudioSource gainPanSource;
@@ -7296,6 +7291,22 @@ cydaw::base::Result AudioTrackController::rebuildArrangementPlan(PlaybackTrack& 
         else
             windows = { { 0.0, loop.end }, { loop.start, loop.end, loop.end, loop.turn } };
         const auto containerEnd = container.startSeconds + container.durationSeconds;
+        // What each of its sounds is rendered from: the clip without its
+        // sounds, its takes and its versions (copied for each sound, they
+        // made an edit slower with the square of their number).
+        AudioClip bare;
+        {
+            auto events = std::exchange(container.events, {});
+            auto takes = std::exchange(container.takes, {});
+            auto versions = std::exchange(container.versions, {});
+            auto comp = std::exchange(container.comp, {});
+            bare = container;
+            bare.activeTakeIndex = 0;
+            container.events = std::move(events);
+            container.takes = std::move(takes);
+            container.versions = std::move(versions);
+            container.comp = std::move(comp);
+        }
         for (const auto& window : windows) {
             for (const auto& event : container.events) {
                 const auto from = std::max(window.from, event.startSeconds) - event.startSeconds;
@@ -7307,8 +7318,7 @@ cydaw::base::Result AudioTrackController::rebuildArrangementPlan(PlaybackTrack& 
                 const auto start = container.startSeconds + event.startSeconds + (window.at - window.from);
                 if (start + from >= containerEnd - 1.0e-6)
                     continue;
-                auto render = container;
-                render.events.clear();
+                auto render = bare;
                 render.id = event.id;
                 render.name = event.name;
                 render.startSeconds = std::max(0.0, start);
@@ -7330,8 +7340,6 @@ cydaw::base::Result AudioTrackController::rebuildArrangementPlan(PlaybackTrack& 
                 // Rendering this event uses event-local time, so translate the
                 // immutable render copy without touching the editor model.
                 shiftAutomation(render.automation, -event.startSeconds);
-                render.takes.clear();
-                render.activeTakeIndex = 0;
                 eventClips.push_back(std::move(render));
                 heardEvents.push_back({ nullptr, start, from, to, window.turn, containerEnd, container.startSeconds, containerEnd,
                                         std::max(0.0, container.fadeInSeconds), std::max(0.0, container.fadeOutSeconds) });
@@ -9066,6 +9074,7 @@ bool AudioTrackController::updateAudioClipEvent(
     if (event == clip->events.end())
         return false;
     const auto endBefore = event->startSeconds + event->durationSeconds;
+    const auto before = *event;
     // (Before the clip's left edge: partly hidden behind it.)
     event->startSeconds = cydaw::base::limit(-86'400.0, 86'400.0, localStartSeconds);
     event->sourceOffsetSeconds = std::max(0.0, sourceOffsetSeconds);
@@ -9073,6 +9082,7 @@ bool AudioTrackController::updateAudioClipEvent(
                                          durationSeconds);
     event->sourceDurationSeconds = cydaw::base::limit(
         0.001, 86'400.0, sourceDurationSeconds);
+    clip_window::keepUnderEdges(*event, before);
     if (fadeInSeconds >= 0.0)
         event->fadeInSeconds = cydaw::base::limit(
             0.0, event->durationSeconds, fadeInSeconds);
@@ -9439,6 +9449,10 @@ std::uint64_t AudioTrackController::splitAudioClipEvent(
     right.fadeInSeconds = 0.0;
     right.stretchMarkers = stretchMarkersForSlice(
         mapping, splitLocal, right.durationSeconds);
+    for (auto& [name, points] : right.lanes)
+        points = clip_window::pointsBetween(std::move(points), splitLocal, event->durationSeconds);
+    for (auto& [name, points] : event->lanes)
+        points = clip_window::pointsBetween(std::move(points), 0.0, splitLocal);
     event->durationSeconds = splitLocal;
     event->sourceDurationSeconds = splitSource
                                    - event->sourceOffsetSeconds;
@@ -10607,28 +10621,23 @@ bool AudioTrackController::readTrackNodeTap(
     return false;
 }
 
-bool AudioTrackController::popTrackAnalysisFrame(
-    const std::size_t trackIndex,
-    cydaw::engine::AudioAnalysisFrame& frame) noexcept
+bool AudioTrackController::popTrackLevels(const std::size_t trackIndex, cydaw::engine::LevelFrame& frame) noexcept
 {
     if (auto* track = findTrack(trackIndex))
-        return track->gainPanSource.tryPopAnalysisFrame(frame);
+        return track->gainPanSource.tryPopLevels(frame);
     return false;
 }
 
-bool AudioTrackController::popMidiTrackAnalysisFrame(
-    const std::uint64_t trackId,
-    cydaw::engine::AudioAnalysisFrame& frame) noexcept
+bool AudioTrackController::popMidiTrackLevels(const std::uint64_t trackId, cydaw::engine::LevelFrame& frame) noexcept
 {
     if (auto* track = findMidiTrack(trackId))
-        return track->gainPanSource.tryPopAnalysisFrame(frame);
+        return track->gainPanSource.tryPopLevels(frame);
     return false;
 }
 
-bool AudioTrackController::popMasterAnalysisFrame(
-    cydaw::engine::AudioAnalysisFrame& frame) noexcept
+bool AudioTrackController::popMasterLevels(cydaw::engine::LevelFrame& frame) noexcept
 {
-    return masterOutput_.tryPopAnalysisFrame(frame);
+    return masterOutput_.tryPopLevels(frame);
 }
 
 cydaw::base::Result AudioTrackController::normaliseTrackRange(
@@ -12160,6 +12169,35 @@ std::vector<std::uint64_t> AudioTrackController::appendMidiClips(const std::uint
     }
     publishMidiSequence(*track);
     return ids;
+}
+
+std::uint64_t AudioTrackController::placeLauncherMidiClip(const std::uint64_t trackId, MidiClip clip, const int launcherScene)
+{
+    auto* track = findMidiTrack(trackId);
+    if (track == nullptr || launcherScene < 0 || launcherScene >= maximumLauncherScenes)
+        return 0;
+    if (clip.id == 0 || std::ranges::any_of(midiTracks_, [&](const auto& other) { return findMidiClip(*other, clip.id) != nullptr; })) {
+        clip.id = nextMidiClipId_++;
+        for (auto& note : clip.notes)
+            note.id = 0;
+    }
+    nextMidiClipId_ = std::max(nextMidiClipId_, clip.id + 1);
+    clip.launcherScene = launcherScene;
+    clip.startBeats = 0.0;
+    giveNumbers(clip);
+    const auto id = clip.id;
+    track->clips.push_back(std::move(clip));
+    publishMidiSequence(*track);
+    return id;
+}
+
+void AudioTrackController::endMidiBatch()
+{
+    if (midiBatchDepth_ == 0 || --midiBatchDepth_ > 0)
+        return;
+    for (auto& track : midiTracks_)
+        if (std::exchange(track->sequencePending, false))
+            publishMidiSequence(*track);
 }
 
 std::uint64_t AudioTrackController::addMidiClip(
@@ -14520,12 +14558,14 @@ bool AudioTrackController::updateLauncherClipEvent(
     }
     if (event == clip->events.end())
         return false;
+    const auto before = *event;
     event->startSeconds = std::max(0.0, localStartSeconds);
     event->sourceOffsetSeconds = std::max(0.0, sourceOffsetSeconds);
     event->durationSeconds = cydaw::base::limit(0.001, 86'400.0,
                                          durationSeconds);
     event->sourceDurationSeconds = cydaw::base::limit(
         0.001, 86'400.0, sourceDurationSeconds);
+    clip_window::keepUnderEdges(*event, before);
     if (fadeInSeconds >= 0.0)
         event->fadeInSeconds = cydaw::base::limit(
             0.0, event->durationSeconds, fadeInSeconds);
@@ -14785,6 +14825,10 @@ std::uint64_t AudioTrackController::splitLauncherClipEvent(
     right.fadeInSeconds = 0.0;
     right.stretchMarkers = stretchMarkersForSlice(
         mapping, split, right.durationSeconds);
+    for (auto& [name, points] : right.lanes)
+        points = clip_window::pointsBetween(std::move(points), split, event->durationSeconds);
+    for (auto& [name, points] : event->lanes)
+        points = clip_window::pointsBetween(std::move(points), 0.0, split);
     event->durationSeconds = split;
     event->sourceDurationSeconds = splitSource
                                    - event->sourceOffsetSeconds;
@@ -16536,6 +16580,10 @@ void assignExpressionChannels(Notes& notes)
 
 void AudioTrackController::publishMidiSequence(MidiPlaybackTrack& track)
 {
+    if (midiBatchDepth_ > 0) {
+        track.sequencePending = true;
+        return;
+    }
     if (const auto* clip = playedMidiClip(track)) {
         publishMidiClipPart(track, *clip);
         // How long the arrangement is all the same.

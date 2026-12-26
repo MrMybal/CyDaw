@@ -256,8 +256,10 @@ void MasterClipEditor::draw(const int scene)
         } else {
             auto& stored = clip.lanes[choice.binding];
             stored.clear();
+            // (Those past its end stay there: made shorter, then longer
+            // again, it has them back.)
             for (const auto& point : points)
-                stored.push_back({ std::clamp(point.time, 0.0, lengthBeats), static_cast<float>(point.value), engine::clampedCurveShape(point.shape),
+                stored.push_back({ std::max(0.0, point.time), static_cast<float>(point.value), engine::clampedCurveShape(point.shape),
                                    point.bend, point.handles, point.id });
         }
         if (!gesture_)

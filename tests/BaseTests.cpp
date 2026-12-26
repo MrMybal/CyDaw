@@ -56,6 +56,35 @@ int main() {
     require(JSON::parse("{broken", unchanged).failed() &&
                 unchanged.getDynamicObject() == original.getDynamicObject(),
             "invalid JSON retains destination");
+    // Each number as its own kind; the last of two values of one name, where
+    // the first was; as deep as documents go, and no deeper.
+    const Value read = JSON::parse("{\"b\":[],\"n\":[2147483647,2147483648,-2147483649,18446744073709551615,-0,1.0,1e3],"
+                                   "\"b\":[1,[2,{\"c\":3}]],\"e\":{},\"s\":\"\\u00e9\\n\"}");
+    const auto& numbers = read["n"];
+    require(numbers.size() == 7 && numbers[0].isInt() && numbers[1].isInt64() && numbers[2].isInt64() && numbers[3].isInt64() &&
+                uint64(numbers[3]) == UINT64_MAX && numbers[4].isInt() && numbers[5].isDouble() && numbers[6].isDouble(),
+            "numbers keep their kind");
+    require(JSON::toString(read, true) ==
+                Text::fromUTF8("{\"b\":[1,[2,{\"c\":3}]],\"n\":[2147483647,2147483648,-2147483649,18446744073709551615,0,1.0,1000.0],"
+                               "\"e\":{},\"s\":\"\xc3\xa9\\n\"}"),
+            "a document written as it was read, in its order");
+    const auto nested = [](const int depth) {
+        return Text::repeatedString("[", depth) + "1" + Text::repeatedString("]", depth);
+    };
+    Value deep;
+    require(JSON::parse(nested(256), deep).wasOk() && JSON::toString(deep, true) == nested(256), "as deep as documents go");
+    require(JSON::parse(nested(257), deep).failed() && deep.isArray(), "no deeper, the destination left as it was");
+    require(JSON::parse("[1e999]", deep).failed() && JSON::parse("[1] 2", deep).failed() && JSON::parse("", deep).failed(),
+            "what is no document is refused");
+    // Base64, on one line or on several.
+    MemoryBlock packed;
+    require(packed.fromBase64Encoding("AAEC/v8=") && packed.getSize() == 5 && packed.toBase64Encoding() == "AAEC/v8=" &&
+                packed.fromBase64Encoding(" AA\r\nEC\t/v8= ") && packed.getSize() == 5 && packed.fromBase64Encoding("") && packed.isEmpty(),
+            "base64 read back");
+    require(packed.fromBase64Encoding("AAEC") && !packed.fromBase64Encoding("AAE") && !packed.fromBase64Encoding("AA=C") &&
+                !packed.fromBase64Encoding("AA==AAEC") && !packed.fromBase64Encoding("A*EC") && !packed.fromBase64Encoding("\xc3\xa9""AA") &&
+                packed.getSize() == 3,
+            "what is no base64 is refused, the block left as it was");
     cydaw::engine::NativeDspGraph graph;
     graph.outputNodeId = 3;
     graph.nodes.push_back({1, cydaw::engine::NativeDspNodeKind::input, {}});
@@ -205,6 +234,27 @@ int main() {
               "a dot in a name is not its extension");
       require(folder.deleteRecursively(), "remove atomic writes fixture");
     }
+#if defined(_WIN32)
+    {
+      // Recycled, or left where it is: never deleted for good.
+      const auto folder = File::createTempFile("-bin");
+      require(folder.createDirectory().wasOk(), "recycle bin fixture");
+      const auto kept = folder.getChildFile("kept.txt");
+      require(kept.replaceWithText("work"), "a file to put in the bin");
+      require(!folder.getChildFile("missing.txt").moveToTrash(),
+              "nothing there, nothing recycled");
+      // The same one through a share: Windows has no bin there. (Where the
+      // disk's own share is open to this account.)
+      const auto path = kept.getFullPathName();
+      const File shared("\\\\127.0.0.1\\" + path.substring(0, 1) + "$" +
+                        path.substring(2));
+      if (shared.existsAsFile())
+        require(!shared.moveToTrash() && kept.loadFileAsString() == "work",
+                "a file a share would delete for good stays");
+      require(kept.moveToTrash() && !kept.exists(), "a file goes to the bin");
+      require(folder.deleteRecursively(), "remove the bin fixture");
+    }
+#endif
     auto xml =
         XmlDocument::parse("<track><clip name='a'/><clip name='b'/></track>");
     require(xml && xml->getChildWithTagNameIterator("clip").size() == 2 &&

@@ -14,6 +14,8 @@
   MIDI clip (a companion track the lists never show holds them, routed into
   the track); one clip plays at a time on a track; saved and opened; gone
   with its track.
+* A slot's clip copied, moved or taken away: whole (its notes, its curves), and
+  undone in one step each, what the other slot held included.
 
 Exit code 0 when all hold.
 """
@@ -277,6 +279,73 @@ def hybrid_scenario(scratch: Path) -> None:
     check(not left and "H" not in names and "tone" in names, f"a hybrid track removed takes its companion with it ({names})")
 
 
+def slots_scenario(scratch: Path) -> None:
+    need({"cmd": "new_project"}, "new project")
+    silent()
+    need({"cmd": "add_midi_track", "name": "S"}, "S")
+    need({"cmd": "add_midi_track", "name": "T"}, "T")
+    for track, name in (("S", "Riff"), ("T", "Other")):
+        need({"cmd": "add_midi_clip", "track": track, "name": name, "scene": 0, "lengthBeats": 4}, name)
+        need({"cmd": "add_notes", "track": track, "clip": name, "notes": [
+            {"note": 60 + index, "start": index, "length": 0.5, "velocity": 0.5} for index in range(3)]}, "notes")
+    need({"cmd": "clip_lanes", "track": "S", "scene": 0, "lanes": {"pan": [[0, -1], [4, 1]]}}, "a curve")
+
+    def shown() -> dict:
+        found = {}
+        for track in ("S", "T"):
+            for clip in need({"cmd": "list_notes", "track": track}, "clips")["clips"]:
+                scene = clip.get("scene", -1)
+                if scene >= 0:
+                    lanes = need({"cmd": "clip_lanes", "track": track, "scene": scene}, "curves")["lanes"]
+                    found[track, scene] = (clip["name"], len(clip["notes"]), sorted(lanes))
+        return found
+
+    def undo(command: str = "undo") -> bool:
+        return bool(need({"cmd": command}, command)["done"])
+
+    riff, other = ("Riff", 3, ["pan"]), ("Other", 3, [])
+    start = shown()
+    check(start == {("S", 0): riff, ("T", 0): other}, f"two slots, one with a curve ({start})")
+    need({"cmd": "slot_stop", "track": "S", "scene": 0, "action": "copy", "toTrack": "T", "toScene": 0}, "copy")
+    now = shown()
+    check(now == {("S", 0): riff, ("T", 0): riff}, f"a clip copied over another: whole, its curve too ({now})")
+    done, now = undo(), shown()
+    check(done and now == start, f"undone in one step: the clip it covered is back ({now})")
+    done, now = undo("redo"), shown()
+    check(done and now == {("S", 0): riff, ("T", 0): riff}, f"and done again ({now})")
+    undo()
+    need({"cmd": "slot_stop", "track": "S", "scene": 0, "action": "move", "toScene": 3}, "move")
+    now = shown()
+    check(now == {("S", 3): riff, ("T", 0): other}, f"moved to another scene ({now})")
+    done, now = undo(), shown()
+    check(done and now == start, f"and back ({now})")
+    need({"cmd": "slot_stop", "track": "S", "scene": 0, "action": "clear"}, "clear")
+    now = shown()
+    check(now == {("T", 0): other}, f"a slot emptied ({now})")
+    done, now = undo(), shown()
+    check(done and now == start, f"its clip comes back, with its notes and its curve ({now})")
+    check(not request({"cmd": "slot_stop", "track": "S", "scene": 5, "action": "clear"}).get("ok"), "an empty slot has nothing to take away")
+
+    # A sound's slot, and a MIDI clip put over it.
+    sound = scratch / "slot.wav"
+    tone(sound, 1.0)
+    track = need({"cmd": "add_audio_track", "file": str(sound)}, "an audio track")["name"]
+    need({"cmd": "add_audio_clip", "track": track, "file": str(sound), "scene": 0}, "a sound's slot")
+
+    def audio() -> list:
+        return [bool(need({"cmd": "slot_stop", "track": track, "scene": scene}, "slot")["hasClip"]) for scene in range(2)]
+
+    need({"cmd": "slot_stop", "track": track, "scene": 0, "action": "move", "toScene": 1}, "move the sound")
+    moved = audio()
+    undo()
+    back = audio()
+    need({"cmd": "slot_stop", "track": track, "scene": 0, "action": "clear"}, "clear the sound")
+    gone = audio()
+    undo()
+    check((moved, back, gone, audio()) == ([False, True], [True, False], [False, False], [True, False]),
+          f"a sound's slot moved, emptied, and undone ({moved}, {back}, {gone}, {audio()})")
+
+
 def main() -> int:
     global port
     parser = argparse.ArgumentParser()
@@ -298,6 +367,7 @@ def main() -> int:
                 time.sleep(0.2)
         scenario(scratch)
         hybrid_scenario(scratch)
+        slots_scenario(scratch)
     except Exception as error:  # noqa: BLE001 - reported as a failure
         failures.append(str(error))
         print("FAIL", error, flush=True)

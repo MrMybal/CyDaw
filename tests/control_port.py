@@ -8,10 +8,37 @@ their own folder on its path, which is where this file is.
 """
 from __future__ import annotations
 
+import atexit
 import importlib
 import json
+import os
+import shutil
 import socket
 import sys
+import tempfile
+
+def _settings_of_their_own() -> None:
+    """Run by hand, a test's sessions do not write in the settings of whoever
+    runs it: they have their own, as ctest gives them. Only where the banks are
+    is told (a few tests play them)."""
+    theirs = os.environ.get("APPDATA", "")
+    if os.name != "nt" or "test-sandbox" in theirs:
+        return
+    own = tempfile.mkdtemp(prefix="cydaw-test-settings-")
+    atexit.register(shutil.rmtree, own, ignore_errors=True)
+    for name, folder in (("APPDATA", "Roaming"), ("LOCALAPPDATA", "Local")):
+        os.environ[name] = os.path.join(own, folder)
+        os.makedirs(os.path.join(os.environ[name], "CyDAW"))
+    try:
+        with open(os.path.join(theirs, "CyDAW", "Locations.json"), encoding="utf-8") as file:
+            banks = json.load(file)["folders"]["banks"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    with open(os.path.join(os.environ["APPDATA"], "CyDAW", "Locations.json"), "w", encoding="utf-8") as file:
+        json.dump({"format": "CyDAW Locations", "version": 1, "folders": {"banks": banks}}, file)
+
+
+_settings_of_their_own()
 
 # What CTest reads as "skipped" (SKIP_RETURN_CODE): something this computer
 # does not have, not a failure of CyDAW.

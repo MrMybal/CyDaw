@@ -394,12 +394,17 @@ TOOLS = [
     },
     {
         "name": "slot_stop",
-        "description": ("Le stop d'une case vide du lanceur (track, scene 0..7) : "
+        "description": ("Une case du lanceur (track, scene a partir de 0). Le stop d'une case vide : "
                         "avec lui, lancer la scene arrete la piste ; sans lui "
-                        "(stops false), la piste continue. Sans stops : le lit."),
+                        "(stops false), la piste continue. Sans stops : le lit. "
+                        "action move ou copy {toTrack (sans : la meme piste), toScene} : le clip de la case "
+                        "va dans une autre, entier (notes, automation) ; clear : la case est videe. "
+                        "undo annule chacune."),
         "inputSchema": {"type": "object",
                         "properties": {"track": TRACK, "scene": {"type": "integer"},
-                                       "stops": {"type": "boolean"}},
+                                       "stops": {"type": "boolean"},
+                                       "action": {"type": "string", "enum": ["move", "copy", "clear"]},
+                                       "toTrack": TRACK, "toScene": {"type": "integer"}},
                         "required": ["track", "scene"]},
     },
     {
@@ -967,8 +972,8 @@ TOOLS = [
                         "devices, pluginExports, presets, mixes, foundry. set + "
                         "folder : change un dossier (folder vide : par defaut) ; "
                         "take false : sans deplacer ce que CyDAW y avait mis. "
-                        "all + folder : tout ce que CyDAW telecharge et installe "
-                        "dans ce dossier (Banks, Downloads, Cache, companion, "
+                        "all : le dossier (chemin complet) ou mettre tout ce que "
+                        "CyDAW telecharge et installe (Banks, Downloads, Cache, companion, "
                         "Models), deplace l'un apres l'autre ; creations true : "
                         "aussi ce que la personne fabrique. move.pending : ce "
                         "qui reste a deplacer. cancel : arrete."),
@@ -1158,6 +1163,7 @@ TOOLS = [
                         "son fader ; un limiteur y est de base)."),
         "inputSchema": {"type": "object",
                         "properties": {"track": TRACK, "key": {"type": "string"},
+                                       "kind": {"type": "string", "description": "The entry's kind in list_devices, when two share a key."},
                                        "replace": {"type": "boolean", "description": "Default false: nothing is removed."}},
                         "required": ["track", "key"]},
     },

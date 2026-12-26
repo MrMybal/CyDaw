@@ -487,6 +487,7 @@ Controllers::Impl::Imported Controllers::Impl::importDevice(const Value& file, c
             controls.add(made);
         }
     set(device, "controls", controls);
+    set(state, "ports", 2);
     cydaw::base::Array<Value> devices;
     devices.add(device);
     set(state, "virtual", devices);
@@ -660,7 +661,7 @@ std::optional<Value> Controllers::Impl::commandMore(const Text& action, const Va
         if (action == "import_virtual")
             return told(importDevice(content, text(request, "input").toStdString(), text(request, "output").toStdString()));
         Text error;
-        const auto id = profiles.save(text(content, "name", file.getFileNameWithoutExtension()), content, error);
+        const auto id = profiles.import(text(content, "name", file.getFileNameWithoutExtension()), content, error);
         if (id.empty())
             return fail(error);
         auto result = object();

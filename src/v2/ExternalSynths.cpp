@@ -498,7 +498,7 @@ void ExternalSynths::restore(const std::uint64_t midiTrack, const Value& saved)
         for (const auto& knob : *list)
             if (const auto index = static_cast<int>(knob); index >= 0 && index < external::knobCount)
                 settings.touched.set(static_cast<std::size_t>(index));
-    settings.port = saved.getProperty("port", {}).toString();
+    settings.port = cydaw::midi::portIdentifier(saved.getProperty("port", {}).toString());
 }
 
 Value ExternalSynths::presetState(const TrackRef& track) const
@@ -635,7 +635,7 @@ Value ExternalSynths::command(const TrackRef& track, const Value& request, Text&
         auto synth = *SynthFile::from(content);
         if (synth.name.trim().isEmpty())
             synth.name = file.getFileNameWithoutExtension();
-        const auto id = files().save(synth, error);
+        const auto id = files().import(synth, error);
         if (id.empty())
             return {};
         const auto answer = object();

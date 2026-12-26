@@ -296,7 +296,7 @@ Studio::~Studio()
             synthSearch_->thread.join();
     }
     alive_.reset();
-    background_.removeAllJobs(true, 10'000);
+    background_.removeAllJobs(true, -1);
     semantic_.reset();
     while (autosaveWriting_.load())
         cydaw::base::Thread::sleep(5);
@@ -2410,6 +2410,7 @@ cydaw::base::Result Studio::placeSlotAudio(const TrackRef& track, const int scen
     const auto part = makePartFor(track, false);
     if (!part)
         return cydaw::base::Result::fail(ui::Ls("Cette piste ne prend pas de clip audio", "That track takes no audio clip"));
+    auto before = slotsNow({ { track, scene } });
     // One clip a slot: a MIDI clip there goes.
     if (const auto there = slotPart(track, scene); there && there->midi)
         if (const auto* clip = midiClipInScene(engine_, there->midiId, scene))
@@ -2417,6 +2418,7 @@ cydaw::base::Result Studio::placeSlotAudio(const TrackRef& track, const int scen
     if (!engine_.setLauncherClip(part->audioIndex, scene, file.getFileNameWithoutExtension(), 0,
                                  static_cast<double>(reader->lengthInSamples) / reader->sampleRate, true, trackColour(track), file))
         return cydaw::base::Result::fail(ui::Ls("Le clip n'a pas pu être posé", "The clip could not be placed"));
+    keepSlotsStep(std::move(before));
     dirty_ = true;
     return cydaw::base::Result::ok();
 }
@@ -2571,6 +2573,7 @@ cydaw::base::Result Studio::moveLauncherClip(const TrackRef& from, const int fro
     if (!target)
         return cydaw::base::Result::fail(source->midi ? ui::Ls("Cette piste ne prend pas de clip MIDI", "That track takes no MIDI clip")
                                                : ui::Ls("Cette piste ne prend pas de clip audio", "That track takes no audio clip"));
+    auto before = slotsNow({ { from, fromScene }, { to, toScene } });
     // What the slot had goes, whatever its kind.
     if (const auto there = slotPart(to, toScene)) {
         if (there->midi) {
@@ -2588,25 +2591,103 @@ cydaw::base::Result Studio::moveLauncherClip(const TrackRef& from, const int fro
         if (!copy && *source == *target) {
             (void) engine_.setMidiClipLauncherScene(source->midiId, moved.id, toScene);
         } else {
-            const auto id = engine_.addMidiClip(target->midiId, moved.name, 0.0, moved.lengthBeats, moved.looping, moved.colour, toScene);
-            if (id == 0)
+            // Whole: its notes, its envelope and its automation go with it.
+            if (engine_.placeLauncherMidiClip(target->midiId, moved, toScene) == 0)
                 return cydaw::base::Result::fail(ui::Ls("Le clip n'a pas pu être créé", "The clip could not be made"));
-            (void) engine_.setMidiClipTimelineBounds(target->midiId, id, moved.lengthBeats, moved.playStartBeats, moved.playEndBeats,
-                                                     moved.loopStartBeats, moved.loopEndBeats, moved.looping);
-            for (const auto& note : moved.notes)
-                (void) engine_.copyMidiNote(target->midiId, id, note, note.startBeats);
-            // Its own gain envelope goes with it.
-            for (const auto& point : moved.automation)
-                if (const auto pointId = engine_.addMidiClipAutomationPoint(target->midiId, id, point.timeSeconds, point.valueDb))
-                    (void) engine_.setMidiClipAutomationPointCurve(target->midiId, id, pointId, point.curve, point.curveAmount);
             if (!copy)
                 (void) engine_.removeMidiClip(source->midiId, moved.id);
         }
     } else if (!engine_.transferLauncherClip(source->audioIndex, fromScene, target->audioIndex, toScene, copy)) {
         return cydaw::base::Result::fail(ui::Ls("Le clip n'a pas pu être déplacé", "The clip could not be moved"));
     }
+    keepSlotsStep(std::move(before));
     dirty_ = true;
     return cydaw::base::Result::ok();
+}
+
+Studio::SlotsStep Studio::slotsNow(const std::vector<std::pair<TrackRef, int>>& slots) const
+{
+    SlotsStep step;
+    for (const auto& [track, scene] : slots) {
+        SlotContent content { routingKey(shownTrackOf(track)), scene, {}, {} };
+        const auto owner = trackForKey(content.track);
+        if (!owner || std::ranges::any_of(step, [&](const auto& other) { return other.track == content.track && other.scene == scene; }))
+            continue;
+        if (const auto part = partFor(*owner, true))
+            if (const auto* clip = midiClipInScene(engine_, part->midiId, scene))
+                content.midi = *clip;
+        if (const auto part = partFor(*owner, false))
+            content.audio = engine_.launcherClip(part->audioIndex, scene);
+        step.push_back(std::move(content));
+    }
+    return step;
+}
+
+void Studio::keepSlotsStep(SlotsStep before)
+{
+    slotsUndo_.push_back(std::move(before));
+    if (slotsUndo_.size() > 64)
+        slotsUndo_.erase(slotsUndo_.begin());
+    slotsRedo_.clear();
+    ++slotSteps_;
+}
+
+void Studio::emptySlot(const TrackRef& owner, const int scene)
+{
+    if (const auto part = partFor(owner, true))
+        if (const auto* clip = midiClipInScene(engine_, part->midiId, scene)) {
+            if (engine_.activeMidiLauncherScene(part->midiId) == scene)
+                (void) engine_.stopMidiClipPreview(part->midiId);
+            (void) engine_.removeMidiClip(part->midiId, clip->id);
+        }
+    if (const auto part = partFor(owner, false))
+        (void) engine_.clearLauncherClip(part->audioIndex, scene);
+}
+
+bool Studio::clearSlot(const TrackRef& track, const int scene)
+{
+    if (!slotPart(track, scene))
+        return false;
+    auto before = slotsNow({ { track, scene } });
+    emptySlot(shownTrackOf(track), scene);
+    keepSlotsStep(std::move(before));
+    dirty_ = true;
+    return true;
+}
+
+bool Studio::undoSlots(const bool redo)
+{
+    auto& from = redo ? slotsRedo_ : slotsUndo_;
+    auto& to = redo ? slotsUndo_ : slotsRedo_;
+    if (from.empty() || isRecording())
+        return false;
+    const auto step = std::move(from.back());
+    from.pop_back();
+    std::vector<std::pair<TrackRef, int>> slots;
+    for (const auto& content : step)
+        if (const auto owner = trackForKey(content.track))
+            slots.push_back({ *owner, content.scene });
+    if (slots.empty())
+        return false;
+    auto now = slotsNow(slots);
+    // All of them emptied first: a clip moved from one to another keeps its
+    // number.
+    for (const auto& [owner, scene] : slots)
+        emptySlot(owner, scene);
+    for (const auto& content : step) {
+        const auto owner = trackForKey(content.track);
+        if (!owner)
+            continue;
+        if (content.midi)
+            if (const auto part = makePartFor(*owner, true))
+                (void) engine_.placeLauncherMidiClip(part->midiId, *content.midi, content.scene);
+        if (content.audio)
+            if (const auto part = makePartFor(*owner, false))
+                (void) engine_.restoreLauncherClip(part->audioIndex, *content.audio);
+    }
+    to.push_back(std::move(now));
+    dirty_ = true;
+    return true;
 }
 
 void Studio::restoreGroup(const std::uint64_t group, const std::vector<std::uint64_t>& members, const bool folded)
@@ -4088,6 +4169,7 @@ cydaw::base::Result Studio::saveWorkshop(cydaw::base::File& written, const bool 
     workshop_->file = target;
     workshop_->unsaved = false;
     written = target;
+    locations::written();
     return cydaw::base::Result::ok();
 }
 
@@ -4118,6 +4200,7 @@ cydaw::base::Result Studio::exportWorkshop(const cydaw::base::File& file, cydaw:
         return made;
     if (!file.replaceWithText(json))
         return cydaw::base::Result::fail(ui::Ls("Impossible d'écrire ", "Could not write ") + file.getFullPathName());
+    locations::written();
     return cydaw::base::Result::ok();
 }
 
@@ -4566,6 +4649,7 @@ void Studio::applySoundMatching(const Companion::Status& finished)
         return;
     }
     soundMatching_.zones = finished.result.getProperty("zones", {});
+    locations::written();
     cydaw::base::Text error;
     if (const auto track = loadSoundModel(pendingModel_, std::nullopt, error)) {
         soundMatching_.track = track;
@@ -6494,6 +6578,7 @@ cydaw::base::Result Studio::removeLibraryDevice(const cydaw::base::File& file)
         workshop_->file = cydaw::base::File();
         workshop_->unsaved = true;
     }
+    locations::written();
     return cydaw::base::Result::ok();
 }
 
@@ -7010,6 +7095,8 @@ void Studio::clearSession()
         cydaw::base::path_trust::allowHost(host);
     midiBounces_.clear();
     removedTracks_.clear();
+    slotsUndo_.clear();
+    slotsRedo_.clear();
     ++trackRefsSerial_;
     // The next project opens heard (its own mute, if any, comes with it).
     engine_.setMasterMuted(false);
@@ -7045,6 +7132,7 @@ void Studio::clearSession()
     audioMeters_.clear();
     midiMeters_.clear();
     interfaceState = cydaw::base::Value();
+    app::releaseUnusedFactoryModels();
 }
 
 void Studio::newProject()
@@ -7526,6 +7614,7 @@ bool Studio::importStep(ImportBuild& build)
                         (void) engine_.removeMidiClip(id, clip.id);
                 }
                 engine_.setMidiTrackMixer(id, source.gainDb, source.pan, source.muted, source.solo);
+                engine_.beginMidiBatch();
                 for (const auto& clip : source.midiClips) {
                     // A launcher clip in its slot (its scene), an arrangement
                     // clip where it sits.
@@ -7535,9 +7624,13 @@ bool Studio::importStep(ImportBuild& build)
                                                             std::max(0.25, clip.lengthBeats), clip.looping,
                                                             clip.colour != 0 ? clip.colour : 0xff4fd3aeu,
                                                             std::max(-1, clip.launcherScene));
+                    const auto held = engine_.beginMidiEdit(id, clipId);
                     for (const auto& note : clip.notes)
                         (void) engine_.addMidiNote(id, clipId, note.note, note.startBeats, note.lengthBeats, note.velocity);
+                    if (held)
+                        engine_.dropMidiEdit();
                 }
+                engine_.endMidiBatch();
                 auto& state = adoptMidiTrack(id, {});
                 if (source.colour != 0)
                     state.colour = source.colour;
@@ -7567,6 +7660,9 @@ bool Studio::importStep(ImportBuild& build)
                                                              std::max(0.01, clip.durationSeconds), clip.name,
                                                              clip.colour != 0 ? clip.colour : 0xffff9b2fu, clip.file,
                                                              clip.fadeInSeconds, clip.fadeOutSeconds);
+                    if (clipId == 0)
+                        project.warnings.add(state.name + ui::Ls(" : un clip audio n'a pas pu être placé : ", ": an audio clip could not be placed: ")
+                                             + clip.file.getFileName());
                     if (clipId != 0 && clip.sourceDurationSeconds > 0.0)
                         (void) engine_.updateAudioClip(index, clipId, clip.startSeconds, clip.sourceOffsetSeconds,
                                                        std::max(0.01, clip.durationSeconds), -1.0, -1.0,
@@ -7970,22 +8066,31 @@ void Studio::tick()
     autosaveIfDue();
     applyTrackModulations();
 
-    engine::AudioAnalysisFrame frame;
-    const auto drain = [&frame](MeterState& meter, auto&& pop) {
-        auto fresh = false;
-        while (pop(frame))
-            fresh = true;
-        applyBallistics(meter, frame.peak.data(), frame.rms.data(), fresh ? static_cast<int>(frame.channelCount) : 0);
+    // Everything heard since the frame before: a short peak in the first of
+    // the levels waiting shows as one in the last does.
+    const auto drain = [](MeterState& meter, auto&& pop) {
+        engine::LevelFrame frame;
+        engine::LevelFrame heard;
+        auto count = 0;
+        while (pop(frame)) {
+            ++count;
+            heard.channelCount = frame.channelCount;
+            for (std::size_t channel = 0; channel < heard.peak.size(); ++channel) {
+                heard.peak[channel] = std::max(heard.peak[channel], frame.peak[channel]);
+                heard.rms[channel] += frame.rms[channel] * frame.rms[channel];
+            }
+        }
+        for (auto& level : heard.rms)
+            level = std::sqrt(level / static_cast<float>(std::max(1, count)));
+        applyBallistics(meter, heard.peak.data(), heard.rms.data(), static_cast<int>(heard.channelCount));
     };
-    drain(masterMeter_, [this](engine::AudioAnalysisFrame& f) { return engine_.popMasterAnalysisFrame(f); });
+    drain(masterMeter_, [this](engine::LevelFrame& f) { return engine_.popMasterLevels(f); });
     audioMeters_.resize(engine_.trackCount());
     for (std::size_t index = 0; index < engine_.trackCount(); ++index)
         drain(audioMeters_[index],
-              [this, index](engine::AudioAnalysisFrame& f) { return engine_.popTrackAnalysisFrame(index, f); });
+              [this, index](engine::LevelFrame& f) { return engine_.popTrackLevels(index, f); });
     for (auto& [id, state] : midiTracks_)
-        drain(midiMeters_[id], [this, id = id](engine::AudioAnalysisFrame& f) {
-            return engine_.popMidiTrackAnalysisFrame(id, f);
-        });
+        drain(midiMeters_[id], [this, id = id](engine::LevelFrame& f) { return engine_.popMidiTrackLevels(id, f); });
 
     if (simulatorActive_) {
         publishSimulation(false);

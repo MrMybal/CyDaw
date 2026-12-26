@@ -188,16 +188,23 @@ public:
         std::size_t control {};
         double previous {};
         double value {};
+        bool known {}; // where it was before is known: a message had said so
     };
     // A raw message: the virtual controls it moves (their values updated).
     std::vector<Moved> receive(std::string_view rawDevice, const RawMessage& message);
 
+    // A control, by its device's id and its own.
+    struct Mover {
+        std::string device;
+        std::string control;
+    };
     struct Order {
         std::string target;
         double value {};        // where the target goes, 0..1
         bool pressed {};        // the control went over half
         bool released {};       // and back under
         bool momentary {};      // a button or a pad (a toggle target flips on its press)
+        Mover by;               // the control that asks
     };
     // What moved controls ask of their targets. `current` says where a
     // target is now (for takeover); none when unknown.
@@ -210,8 +217,10 @@ public:
     };
     // A target now at `value`: what the controls assigned to it say back,
     // and where they now are (an encoder goes on from there; a takeover is
-    // lost when the target went elsewhere).
-    std::vector<Feedback> targetMoved(std::string_view target, double value, bool byThisRouter);
+    // lost when the target went elsewhere). `by`: the control that moved it,
+    // if one did. A fader or a knob is where the hand put it: it alone is
+    // told nothing.
+    std::vector<Feedback> targetMoved(std::string_view target, double value, const Mover* by = nullptr);
 
     [[nodiscard]] VirtualDevice* findDevice(std::string_view id) noexcept;
     [[nodiscard]] VirtualControl* findControl(std::string_view device, std::string_view control) noexcept;

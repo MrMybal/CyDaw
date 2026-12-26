@@ -7,34 +7,73 @@
 #include <condition_variable>
 #include <map>
 #include <mutex>
+#include <set>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 namespace cydaw::midi {
 namespace {
-base::Text identifier(const cyaudio::MidiDevicePorts &ports,
-                      const cyaudio::MidiPortInfo &port, bool input) {
-  cyaudio::MidiPortSelector s{ports.backend,
-                              port.persistentIdentity ? port.persistentId
-                                                      : std::string{},
-                              port.name, input, !port.persistentIdentity};
+// Core's form, and ours: the same fields, but the name is without the number
+// the system's list gives the port.
+constexpr std::string_view coreForm = "CyDSP.MidiPort/1/";
+constexpr std::string_view ownForm = "CyDaw.MidiPort/2/";
+
+base::Text written(const cyaudio::MidiPortSelector &selector) {
   std::string encoded;
-  return cyaudio::serializeMidiPortSelector(s, encoded) == cyaudio::Status::ok
-             ? base::Text(encoded)
-             : base::Text{};
+  if (cyaudio::serializeMidiPortSelector(selector, encoded) !=
+          cyaudio::Status::ok ||
+      !encoded.starts_with(coreForm))
+    return {};
+  return base::Text(std::string(ownForm) + encoded.substr(coreForm.size()));
 }
-bool resolve(const base::Text &id, bool input, cyaudio::MidiDevicePorts &ports,
-             std::uint32_t &index, DeviceInfo &info) {
+bool readSelector(const base::Text &id, cyaudio::MidiPortSelector &selector) {
+  auto text = id.toStdString();
+  if (text.starts_with(ownForm))
+    text = std::string(coreForm) + text.substr(ownForm.size());
+  return cyaudio::parseMidiPortSelector(text, selector) == cyaudio::Status::ok;
+}
+
+struct Named {
+  std::uint32_t index{};
+  DeviceInfo info;
+};
+// The ports there are, each with a name and an identifier of its own (two of
+// the same name: "Keys", "Keys #2").
+std::vector<Named> named(const cyaudio::MidiDevicePorts &ports, bool input) {
+  std::vector<Named> out;
+  std::map<std::string, int> names;
+  std::set<base::Text> taken;
+  for (const auto &port : input ? ports.inputs : ports.outputs) {
+    const auto name = steadyPortName(ports.backend, port.name);
+    auto shown = name;
+    if (const auto count = ++names[name]; count > 1)
+      shown += " #" + std::to_string(count);
+    cyaudio::MidiPortSelector selector{
+        ports.backend, port.persistentIdentity ? port.persistentId : "",
+        port.persistentIdentity ? name : shown, input,
+        !port.persistentIdentity};
+    auto id = written(selector);
+    if (id.isNotEmpty() && taken.contains(id)) {
+      selector.name = shown;
+      id = written(selector);
+    }
+    if (id.isEmpty() || !taken.insert(id).second)
+      continue;
+    out.push_back({port.index, {base::Text(shown), std::move(id)}});
+  }
+  return out;
+}
+bool resolve(const base::Text &id, bool input, std::uint32_t &index,
+             DeviceInfo &info) {
+  cyaudio::MidiDevicePorts ports;
   if (cyaudio::enumerateMidiPorts(ports) != cyaudio::Status::ok)
     return false;
-  cyaudio::MidiPortSelector selector;
-  if (cyaudio::parseMidiPortSelector(id.toStdString(), selector) !=
-          cyaudio::Status::ok ||
-      selector.input != input)
-    return false;
-  if (cyaudio::resolveMidiPort(ports, selector, index) != cyaudio::Status::ok)
-    return false;
-  for (const auto &port : input ? ports.inputs : ports.outputs)
-    if (port.index == index) {
-      info = {base::Text(port.name), identifier(ports, port, input)};
+  const auto wanted = portIdentifier(id);
+  for (auto &port : named(ports, input))
+    if (port.info.identifier == wanted) {
+      index = port.index;
+      info = std::move(port.info);
       return true;
     }
   return false;
@@ -48,6 +87,52 @@ std::string simulatedName(const base::Text &id) {
              : std::string{};
 }
 } // namespace
+std::string steadyPortName(const std::string_view backend,
+                           const std::string_view name) {
+  const auto digit = [](const char c) { return c >= '0' && c <= '9'; };
+  auto end = name.size();
+  const auto number = [&] {
+    const auto from = end;
+    while (end > 0 && digit(name[end - 1]))
+      --end;
+    return end < from;
+  };
+  // Windows: "name 3". ALSA: "client:port 20:0".
+  const auto found =
+      backend == "winmm" ? number()
+      : backend == "alsa"
+          ? number() && end > 0 && name[--end] == ':' && number()
+          : false;
+  if (!found || end < 2 || name[end - 1] != ' ')
+    return std::string(name);
+  return std::string(name.substr(0, end - 1));
+}
+base::Text steadyPortName(const base::Text &name) {
+#if defined(_WIN32)
+  constexpr std::string_view backend = "winmm";
+#elif defined(__linux__)
+  constexpr std::string_view backend = "alsa";
+#else
+  constexpr std::string_view backend{};
+#endif
+  return base::Text::fromUTF8(
+      steadyPortName(backend, name.toStdString()).c_str());
+}
+base::Text portIdentifier(const base::Text &saved) {
+  cyaudio::MidiPortSelector selector;
+  if (!saved.startsWith(std::string(coreForm).c_str()) ||
+      !readSelector(saved, selector))
+    return saved;
+  selector.name = steadyPortName(selector.backend, selector.name);
+  const auto now = written(selector);
+  return now.isNotEmpty() ? now : saved;
+}
+base::Text portNameIn(const base::Text &identifier) {
+  cyaudio::MidiPortSelector selector;
+  if (!readSelector(portIdentifier(identifier), selector))
+    return {};
+  return base::Text::fromUTF8(selector.name.c_str());
+}
 base::Array<DeviceInfo> enumerateDevices(bool input) {
   base::Array<DeviceInfo> out;
   if (simulated::active()) {
@@ -59,11 +144,8 @@ base::Array<DeviceInfo> enumerateDevices(bool input) {
   cyaudio::MidiDevicePorts ports;
   if (cyaudio::enumerateMidiPorts(ports) != cyaudio::Status::ok)
     return out;
-  for (const auto &port : input ? ports.inputs : ports.outputs) {
-    auto id = identifier(ports, port, input);
-    if (id.isNotEmpty())
-      out.add({base::Text(port.name), std::move(id)});
-  }
+  for (auto &port : named(ports, input))
+    out.add(std::move(port.info));
   return out;
 }
 std::unique_ptr<Input> Input::openDevice(const base::Text &id,
@@ -79,10 +161,9 @@ std::unique_ptr<Input> Input::openDevice(const base::Text &id,
     result->simulated_ = true;
     return result;
   }
-  cyaudio::MidiDevicePorts ports;
   std::uint32_t index{};
   DeviceInfo info;
-  if (!resolve(id, true, ports, index, info))
+  if (!resolve(id, true, index, info))
     return {};
   auto result = std::unique_ptr<Input>(new Input(std::move(info), cb));
   cyaudio::MidiInputOptions options;
@@ -146,9 +227,8 @@ struct Output::Port {
           simulated::busy(simulated))
         return false;
     } else {
-      cyaudio::MidiDevicePorts ports;
       std::uint32_t index{};
-      if (!resolve(info.identifier, false, ports, index, found))
+      if (!resolve(info.identifier, false, index, found))
         return false;
       cyaudio::MidiOutput fresh;
       if (fresh.open(index) != cyaudio::Status::ok)

@@ -56,6 +56,7 @@ struct SampleRecord {
     cydaw::base::Text instrument;
 
     [[nodiscard]] cydaw::base::File file() const { return cydaw::base::File(path); }
+    friend bool operator==(const SampleRecord&, const SampleRecord&) = default;
 };
 
 // The categories a sample is put in, by family (drums, instruments, synths,
@@ -283,6 +284,10 @@ private:
     // Records of folders no longer scanned forgotten; a scan running on the
     // old folders started again on the new ones.
     void pruneToRoots();
+    // The set aside sounds whose folder is scanned again, back in the list.
+    void takeBack();
+    // What the index file holds: the list, and what is set aside.
+    [[nodiscard]] std::vector<SampleRecord> everything() const;
     void restartScan();
     void reindex();
     [[nodiscard]] cydaw::base::File indexFile() const;
@@ -322,6 +327,9 @@ private:
 
     std::vector<SampleRecord> samples_;
     std::map<cydaw::base::Text, std::size_t> index_;
+    // The banks' sounds while the banks are left out, and those the person
+    // marked of a bank that is not there: found as they were when it is back.
+    std::vector<SampleRecord> aside_;
     std::unique_ptr<Scanner> scanner_;
     std::unique_ptr<Classifier> classifier_;
     cydaw::base::ListenerList<Listener> listeners_;

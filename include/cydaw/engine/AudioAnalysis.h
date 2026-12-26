@@ -52,6 +52,14 @@ private:
     std::int64_t frames_ {};
 };
 
+// What a level meter shows: the loudest sample and the mean level of each
+// channel since the frame before.
+struct LevelFrame final {
+    std::array<float, LevelGatherer::maximumChannels> peak {};
+    std::array<float, LevelGatherer::maximumChannels> rms {};
+    std::uint32_t channelCount {};
+};
+
 struct AudioAnalysisFrame final {
     // Consecutive samples, the most recent last — not a decimated block. A
     // spectrum drawn in hertz behind an EQ curve has to be calibrated, and
@@ -67,43 +75,6 @@ struct AudioAnalysisFrame final {
     std::uint32_t channelCount {};
     float sampleRate { 48'000.0f };
     std::uint64_t sequence {};
-};
-
-// The last samples of a mono mix, for an analysis frame. Fixed size and
-// written on the audio thread, so nothing is allocated there. Three
-// producers used to decimate a block into a fixed number of points, each in
-// its own words; a block decimated is a display, not a spectrum.
-class AnalysisWaveformRing final {
-public:
-    static constexpr std::size_t capacity = AudioAnalysisFrame::waveformCapacity;
-
-    void push(const float sample) noexcept
-    {
-        samples_[write_] = sample;
-        write_ = (write_ + 1) % capacity;
-        if (filled_ < capacity)
-            ++filled_;
-    }
-
-    // Oldest first, so the frame reads as time running left to right.
-    void fill(AudioAnalysisFrame& frame) const noexcept
-    {
-        frame.waveformCount = static_cast<std::uint32_t>(filled_);
-        const auto start = (write_ + capacity - filled_) % capacity;
-        for (std::size_t point = 0; point < filled_; ++point)
-            frame.waveform[point] = samples_[(start + point) % capacity];
-    }
-
-    void clear() noexcept
-    {
-        write_ = 0;
-        filled_ = 0;
-    }
-
-private:
-    std::array<float, capacity> samples_ {};
-    std::size_t write_ {};
-    std::size_t filled_ {};
 };
 
 // The level at each of `count` frequencies spaced logarithmically from

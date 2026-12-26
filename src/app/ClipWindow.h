@@ -67,6 +67,11 @@ void stretch(AudioClip& clip, double duration);
 
 // The part of a sound between two of its own times, where it was.
 [[nodiscard]] AudioEvent partOf(const AudioEvent& event, double from, double to);
+// A sound whose edges were just moved over it, at its own speed (`before`: as
+// it was): its stretch points and its lanes stay where they were in the song,
+// and so does what is heard between stretch points. Moved or stretched whole:
+// nothing.
+void keepUnderEdges(AudioEvent& event, const AudioEvent& before);
 
 // Points (by their time) between two times, moved so that `from` is 0: cut
 // inside a segment, its value there.

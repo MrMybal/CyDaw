@@ -125,7 +125,8 @@ std::string displayValue(const int index, const float value, const bool french)
     else if (setting.unit == "st")
         std::snprintf(text, sizeof(text), "%+.1f st", value);
     else if (setting.key.ends_with(".pan"))
-        std::snprintf(text, sizeof(text), std::abs(value) < 0.005f ? (french ? "centre" : "centre") : value < 0.0f ? "%.0f G" : "%.0f D",
+        std::snprintf(text, sizeof(text), std::abs(value) < 0.005f ? "centre" : value < 0.0f ? (french ? "%.0f G" : "%.0f L")
+                                                                                             : (french ? "%.0f D" : "%.0f R"),
                       std::abs(value) * 100.0f);
     else if (setting.key.ends_with(".decay"))
         std::snprintf(text, sizeof(text), value >= 0.999f ? (french ? "naturelle" : "natural") : "%.0f %%", value * 100.0f);

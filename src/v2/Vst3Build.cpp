@@ -138,7 +138,7 @@ Vst3Build::Vst3Build() : cydaw::base::Thread("CyDAW VST3 build") {}
 Vst3Build::~Vst3Build()
 {
     signalThreadShouldExit();
-    stopThread(15'000);
+    stopThread(-1);
 }
 
 bool Vst3Build::start(const cydaw::base::File& project, const cydaw::base::File& destination, const cydaw::base::Text& productName,

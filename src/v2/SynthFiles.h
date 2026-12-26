@@ -81,6 +81,9 @@ public:
     [[nodiscard]] static cydaw::base::File userFolder();
     // Kept with the person's own; its id.
     [[nodiscard]] std::string save(const SynthFile& synth, cydaw::base::Text& error);
+    // One from elsewhere: under a name of its own (which it takes) when the
+    // person has another of that name.
+    [[nodiscard]] std::string import(SynthFile& synth, cydaw::base::Text& error);
     bool remove(const std::string& id);
 
 private:

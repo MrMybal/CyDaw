@@ -1440,6 +1440,7 @@ EditOrder::Counts AppUi::editCounts() const
     counts[{ Kind::notes }] = engine.midiEditSteps();
     counts[{ Kind::midiClips }] = arrangement_->midiClipSteps();
     counts[{ Kind::automation }] = arrangement_->automationSteps();
+    counts[{ Kind::launcherSlots }] = studio_.slotSteps();
     counts[{ Kind::launcherAudio }] = clipEditor_->launcherAudioSteps();
     counts[{ Kind::masterClip }] = clipEditor_->masterClipSteps();
     counts[{ Kind::removedTrack }] = studio_.removeTrackSteps();
@@ -1473,6 +1474,7 @@ bool AppUi::takeBack(const EditOrder::Source& step, const bool redo)
     case Kind::notes: return redo ? engine.redoMidiEdit() : engine.undoMidiEdit();
     case Kind::midiClips: return redo ? arrangement_->redoMidiClips() : arrangement_->undoMidiClips();
     case Kind::automation: return redo ? arrangement_->redoAutomation() : arrangement_->undoAutomation();
+    case Kind::launcherSlots: return studio_.undoSlots(redo);
     case Kind::launcherAudio: return clipEditor_->undoLauncherAudio(redo);
     case Kind::masterClip: return clipEditor_->undoMasterClip(redo);
     case Kind::removedTrack: return !redo && studio_.undoRemoveTrack();
@@ -1500,6 +1502,7 @@ cydaw::base::Text AppUi::editName(const EditOrder::Source& step) const
     case Kind::notes: return ui::Ls("notes", "notes");
     case Kind::midiClips: return ui::Ls("clips MIDI", "MIDI clips");
     case Kind::automation: return ui::Ls("automation", "automation");
+    case Kind::launcherSlots:
     case Kind::launcherAudio: return ui::Ls("clip du lanceur", "launcher clip");
     case Kind::masterClip: return ui::Ls("clip du master", "master clip");
     case Kind::removedTrack: return ui::Ls("piste supprimée", "deleted track");

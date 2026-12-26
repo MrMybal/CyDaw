@@ -63,6 +63,17 @@ int deckIndex(const std::string& letter)
     return index >= 0 && index < app::DjEngine::deckCount ? index : -1;
 }
 
+// A card's setting where it is now, or the graph's own.
+std::optional<app::GraphDocument::EditorPlace> placeOf(const GraphSlot& slot, const cydaw::base::Text& binding)
+{
+    if (const auto place = slot.graph().editorParameterPlace(binding))
+        return place;
+    for (const auto& parameter : slot.graph().editorGraphParameters())
+        if (parameter.binding == binding)
+            return app::GraphDocument::EditorPlace { parameter.value, parameter.minimum, parameter.maximum };
+    return std::nullopt;
+}
+
 struct FoundParameter {
     app::GraphDocument::EditorParameter parameter;
     cydaw::base::Text card;
@@ -322,16 +333,16 @@ std::optional<double> ControlTargets::value(const std::string& key) const
     if (p[0] == "param" && p.size() == 3) {
         const auto track = trackOf(p[1]);
         const auto* slot = track ? studio_.graphFor(*track) : nullptr;
-        const auto found = slot != nullptr ? findParameter(*slot, p[2]) : std::nullopt;
-        if (!found)
+        const auto binding = cydaw::base::Text::fromUTF8(p[2].c_str());
+        const auto place = slot != nullptr ? placeOf(*slot, binding) : std::nullopt;
+        if (!place)
             return std::nullopt;
-        const auto& parameter = found->parameter;
-        const auto low = parameter.minimum, high = parameter.maximum;
+        const auto low = place->minimum, high = place->maximum;
         if (high == low)
             return 0.0;
-        if (low > 0.0 && high > low && studio_.parameterIsLogarithmic(*track, parameter.binding))
-            return clamp01(std::log(std::max(low, parameter.value) / low) / std::log(high / low));
-        return toUnit(parameter.value, low, high);
+        if (low > 0.0 && high > low && studio_.parameterIsLogarithmic(*track, binding))
+            return clamp01(std::log(std::max(low, place->value) / low) / std::log(high / low));
+        return toUnit(place->value, low, high);
     }
     if (p[0] == "dj") {
         auto& dj = engine.dj();
@@ -438,15 +449,15 @@ bool ControlTargets::apply(const std::string& key, const double unit, const bool
     if (p[0] == "param" && p.size() == 3) {
         const auto track = trackOf(p[1]);
         auto* slot = track ? studio_.graphFor(*track) : nullptr;
-        const auto found = slot != nullptr ? findParameter(*slot, p[2]) : std::nullopt;
-        if (!found)
+        const auto binding = cydaw::base::Text::fromUTF8(p[2].c_str());
+        const auto place = slot != nullptr ? placeOf(*slot, binding) : std::nullopt;
+        if (!place)
             return false;
-        const auto& parameter = found->parameter;
-        const auto low = parameter.minimum, high = parameter.maximum;
+        const auto low = place->minimum, high = place->maximum;
         auto next = fromUnit(value, low, high);
-        if (low > 0.0 && high > low && studio_.parameterIsLogarithmic(*track, parameter.binding))
+        if (low > 0.0 && high > low && studio_.parameterIsLogarithmic(*track, binding))
             next = low * std::pow(high / low, value);
-        return slot->graph().editorSetParameter(parameter.binding, next);
+        return slot->graph().editorSetParameter(binding, next);
     }
     if (p[0] == "dj") {
         auto& dj = engine.dj();

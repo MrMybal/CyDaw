@@ -222,8 +222,7 @@ public:
     [[nodiscard]] cydaw::base::Result updateNativeDspParameters(
         const cydaw::engine::NativeDspGraph& graph);
     [[nodiscard]] std::size_t nativeDspNodeCount() const noexcept;
-    [[nodiscard]] bool tryPopAnalysisFrame(
-        cydaw::engine::AudioAnalysisFrame& frame) noexcept;
+    [[nodiscard]] bool tryPopLevels(cydaw::engine::LevelFrame& frame) noexcept;
     // The chain's control nodes and what each put out last block — an LFO's
     // position, a range node's mapped value. Read on the message thread.
     [[nodiscard]] std::vector<std::pair<std::uint64_t, float>>
@@ -361,8 +360,7 @@ private:
     // Its gain, its balance and their lanes (`timeline`: where the block lies
     // there, null when it has none).
     void applyLevels(const cydaw::audio::AudioSourceChannelInfo& bufferToFill, const cydaw::audio::BlockTimeline* timeline) noexcept;
-    void publishAnalysisFrame(
-        const cydaw::audio::AudioSourceChannelInfo& bufferToFill) noexcept;
+    void publishLevels(const cydaw::audio::AudioSourceChannelInfo& bufferToFill) noexcept;
 
     std::atomic<cydaw::audio::AudioSource*> externalInput_ {};
     cydaw::audio::AudioSource& input_;
@@ -411,10 +409,8 @@ private:
     std::atomic<std::size_t> pluginCount_ {};
     std::atomic<bool> pluginsAvailable_ { true };
     std::atomic<int> pluginCallbacksInFlight_ {};
-    cydaw::realtime::SpscRing<cydaw::engine::AudioAnalysisFrame, 8> analysisFrames_;
-    cydaw::engine::AnalysisWaveformRing analysisRing_;
+    cydaw::realtime::SpscRing<cydaw::engine::LevelFrame, 8> levelFrames_;
     cydaw::engine::LevelGatherer gathered_;
-    std::uint64_t analysisSequence_ {};
     double sampleRate_ { 48'000.0 };
 };
 
@@ -680,8 +676,7 @@ public:
     void setExternalCapture(bool external) noexcept { externalCapture_ = external; }
     // Told each block, before anything renders (set once, before it plays).
     void setMidiClock(SongMidiClock* clock) noexcept { midiClock_ = clock; }
-    [[nodiscard]] bool tryPopAnalysisFrame(
-        cydaw::engine::AudioAnalysisFrame& frame) noexcept;
+    [[nodiscard]] bool tryPopLevels(cydaw::engine::LevelFrame& frame) noexcept;
     void setGain(float linearGain) noexcept;
     void setGainAutomation(std::vector<NativeDspRuntime::AutomationPoint> points) {
         gainAutomation_.store(std::make_shared<const std::vector<NativeDspRuntime::AutomationPoint>>(std::move(points)));
@@ -732,8 +727,7 @@ public:
     void getNextAudioBlock(const cydaw::audio::AudioSourceChannelInfo& bufferToFill) override;
 
 private:
-    void publishAnalysisFrame(
-        const cydaw::audio::AudioSourceChannelInfo& bufferToFill) noexcept;
+    void publishLevels(const cydaw::audio::AudioSourceChannelInfo& bufferToFill) noexcept;
     // Where the block lies on the song: orders taken, the loop followed.
     [[nodiscard]] cydaw::audio::BlockTimeline nextBlock(int frames, double rate) noexcept;
     void blockDone(int frames, double rate) noexcept;
@@ -773,9 +767,8 @@ private:
     std::atomic<int> droppedBlocks_ {};
     bool externalCapture_ {}; // changed under the device callback lock
     SongMidiClock* midiClock_ {};
-    std::unique_ptr<cydaw::realtime::SpscRing<
-        cydaw::engine::AudioAnalysisFrame, 8>> analysisFrames_;
-    std::uint64_t analysisSequence_ {};
+    cydaw::realtime::SpscRing<cydaw::engine::LevelFrame, 8> levelFrames_;
+    cydaw::engine::LevelGatherer gathered_;
     std::atomic<float> gain_ { 1.0f };
     cydaw::realtime::RtPublisher<std::vector<NativeDspRuntime::AutomationPoint>> gainAutomation_;
     NativeDspRuntime chain_;
@@ -788,7 +781,7 @@ public:
     // The launcher's rows: as many as a large project brings (Bitwig's
     // can have hundreds).
     static constexpr int maximumLauncherScenes = 256;
-    static constexpr std::size_t maximumAudioClipsPerTrack = 64;
+    static constexpr std::size_t maximumAudioClipsPerTrack = 1'024;
     static constexpr std::size_t maximumAudioTakesPerClip = 32;
 
     enum class LaunchQuantization : int {
@@ -1687,14 +1680,9 @@ public:
     void setTrackNativeAutomation(std::size_t trackIndex, std::vector<NativeDspRuntime::AutomationLane> lanes);
     [[nodiscard]] bool readTrackNodeTap(std::size_t trackIndex, std::uint64_t nodeId, bool input,
                                         cydaw::engine::AudioAnalysisFrame& frame) const;
-    [[nodiscard]] bool popTrackAnalysisFrame(
-        std::size_t trackIndex,
-        cydaw::engine::AudioAnalysisFrame& frame) noexcept;
-    [[nodiscard]] bool popMidiTrackAnalysisFrame(
-        std::uint64_t trackId,
-        cydaw::engine::AudioAnalysisFrame& frame) noexcept;
-    [[nodiscard]] bool popMasterAnalysisFrame(
-        cydaw::engine::AudioAnalysisFrame& frame) noexcept;
+    [[nodiscard]] bool popTrackLevels(std::size_t trackIndex, cydaw::engine::LevelFrame& frame) noexcept;
+    [[nodiscard]] bool popMidiTrackLevels(std::uint64_t trackId, cydaw::engine::LevelFrame& frame) noexcept;
+    [[nodiscard]] bool popMasterLevels(cydaw::engine::LevelFrame& frame) noexcept;
     [[nodiscard]] cydaw::base::Result normaliseTrackRange(std::size_t index,
                                                    double sourceStartSeconds,
                                                    double durationSeconds,
@@ -1846,6 +1834,9 @@ public:
     [[nodiscard]] std::vector<MidiTrackInfo> midiTracks() const;
     // Append a validated score in one publication. IDs follow input order.
     [[nodiscard]] std::vector<std::uint64_t> appendMidiClips(std::uint64_t trackId, std::vector<MidiClip> clips);
+    // A whole clip in a launcher slot, with its notes, their expression, its
+    // envelope and its lanes. It keeps its number, unless another clip has it.
+    [[nodiscard]] std::uint64_t placeLauncherMidiClip(std::uint64_t trackId, MidiClip clip, int launcherScene);
     // `launcherScene`: the launcher's slot it goes in, -1 for the
     // arrangement (then at `startBeats`).
     [[nodiscard]] std::uint64_t addMidiClip(std::uint64_t trackId,
@@ -1951,6 +1942,8 @@ public:
     [[nodiscard]] bool setArrangementMidiClips(std::uint64_t trackId, std::vector<MidiClip> clips,
                                                std::vector<std::uint64_t>* ids = nullptr);
     void cancelMidiEdit();
+    // The edit stays, with no step to undo it by (a project read back).
+    void dropMidiEdit() noexcept { midiEditBatch_.reset(); }
     [[nodiscard]] bool undoMidiEdit();
     [[nodiscard]] bool redoMidiEdit();
     [[nodiscard]] bool canUndoMidiEdit() const noexcept;
@@ -2390,6 +2383,9 @@ public:
     // returns the first failure among them. The launcher's plans likewise.
     void beginArrangementBatch() noexcept;
     [[nodiscard]] cydaw::base::Result endArrangementBatch();
+    // The same for MIDI tracks: each publishes its notes once, at the end.
+    void beginMidiBatch() noexcept { ++midiBatchDepth_; }
+    void endMidiBatch();
     void setPosition(double seconds);
     void setArrangementPlaybackEnabled(bool enabled) noexcept;
     [[nodiscard]] bool arrangementPlaybackEnabled() const noexcept;
@@ -2676,6 +2672,7 @@ private:
     };
     [[nodiscard]] MidiClipRange midiClipRange(const MidiClip& clip, double bpm) const noexcept;
     int arrangementBatchDepth_ {};
+    int midiBatchDepth_ {};
     [[nodiscard]] PlaybackTrack* findTrack(std::size_t index) noexcept;
     [[nodiscard]] const PlaybackTrack* findTrack(std::size_t index) const noexcept;
     [[nodiscard]] MidiPlaybackTrack* findMidiTrack(std::uint64_t id) noexcept;

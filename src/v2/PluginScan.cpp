@@ -12,12 +12,16 @@ namespace cydaw::v2 {
 
 void PluginScan::start(cydaw::base::TextList folders)
 {
-    if (isThreadRunning())
-        return;
+    const auto running = isThreadRunning();
     {
         const std::scoped_lock lock(mutex_);
+        if (running && extra_ != folders)
+            again_ = true;
         extra_ = std::move(folders);
     }
+    if (running)
+        return;
+    again_ = false;
     done_ = false;
     startThread(cydaw::base::Thread::Priority::low);
 }

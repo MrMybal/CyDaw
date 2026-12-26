@@ -311,6 +311,39 @@ void socketsOfAFunction()
     graph.editorApplyModuleGraphState(key, inside.serialise(), true);
     expect(graph.editorConnections().size() == cables - 1, "a cable onto a socket that is gone goes too");
     expect(loudest(heard(graph)) > 0.01, "the rest is still heard");
+
+    // A knob of a card inside, shown as a socket and a socket hidden: as the
+    // person left them once saved and opened again, inside a function too.
+    const auto shown = [](const GraphDocument& document, const Id card) {
+        std::vector<int> found;
+        for (const auto& node : document.editorNodes())
+            if (node.id == card)
+                for (const auto& port : node.ports)
+                    found.push_back(port.exposure);
+        return found;
+    };
+    const auto outer = graph.editorCreateFunction({ chain.drive, made }, "Outer", error);
+    GraphDocument around;
+    around.setLayoutChangedHandler([] {});
+    around.restore(graph.editorModuleGraphState(graph.editorNodeTypeKey(outer)));
+    const auto card = [&]() -> Id {
+        for (const auto& node : around.editorNodes())
+            if (node.typeKey == key)
+                return node.id;
+        return 0;
+    }();
+    auto turned = 0;
+    for (const auto& node : around.editorNodes())
+        if (node.id == card)
+            for (const auto& port : node.ports)
+                if (port.input)
+                    (void) around.editorSetPortExposure(card, port.id, ++turned % 2 == 0);
+    const auto left = shown(around, card);
+    GraphDocument again;
+    again.setLayoutChangedHandler([] {});
+    again.restore(base::JSON::parse(base::JSON::toString(around.serialise(), true)));
+    expect(card != 0 && std::ranges::count(left, 0) > 0 && std::ranges::count(left, 1) > 0 && shown(again, card) == left,
+           "the sockets shown and hidden on a function's card stay so once opened again");
 }
 
 void insideOneAnother()
@@ -351,6 +384,123 @@ void insideOneAnother()
     const auto cutoff = graph.editorSignalAt({ outer, inner }, chain.filter, socketKey(innerGraph, chain.filter, "cutoff"), true);
     expect(cutoff.kind == 2 && cutoff.sources.size() == 1 && cutoff.sources.front().type == "lfo-core" && there(cutoff),
            "and a value from the LFO outside both");
+}
+
+// What a function brings with it, and what the graph has already.
+void broughtAlong()
+{
+    // An older version of an inner function, inside a document, does not put
+    // the graph's own back.
+    Chain chain;
+    auto& graph = chain.graph;
+    base::Text error;
+    const auto inner = graph.editorCreateFunction({ chain.drive }, "Inner", error);
+    const auto innerKey = graph.editorNodeTypeKey(inner);
+    const auto outer = graph.editorCreateFunction({ inner, chain.filter }, "Outer", error);
+    const auto older = graph.editorFunctionDocument(graph.editorNodeTypeKey(outer));
+
+    Chain now;
+    const auto kept = now.graph.editorInsertFunction(graph.editorFunctionDocument(innerKey), { 0.5f, 0.5f }, error);
+    GraphDocument inside;
+    inside.setLayoutChangedHandler([] {});
+    inside.restore(now.graph.editorModuleGraphState(innerKey));
+    turn(inside, end(inside, "drive"), "drive.db", 20.0);
+    now.graph.editorApplyModuleGraphState(innerKey, inside.serialise(), true);
+    const auto stamp = now.graph.editorFunctionStamp(innerKey);
+    expect(kept != 0 && stamp != graph.editorFunctionStamp(innerKey), "an inner function changed here");
+    expect(now.graph.editorInsertFunction(older, { 0.6f, 0.6f }, error) != 0 && now.graph.editorFunctionStamp(innerKey) == stamp,
+           "a function brought in leaves those the graph has as they are");
+
+    // The devices it is made of, in whatever order they are written.
+    auto shuffled = base::JSON::parse(base::JSON::toString(older, true));
+    auto* holder = shuffled.getProperty("graph", {}).getDynamicObject();
+    base::Array<base::Value> turned;
+    if (const auto* modules = holder->getProperty("modules").getArray())
+        for (int index = static_cast<int>(modules->size()); --index >= 0;)
+            turned.add((*modules)[index]);
+    holder->setProperty("modules", turned);
+    expect(GraphDocument::functionStamp(shuffled) == GraphDocument::functionStamp(older), "a function is the same in any order");
+
+    // Pasted where it is known: another use of the same one.
+    Chain other;
+    (void) other.graph.editorInsertFunction(graph.editorFunctionDocument(innerKey), { 0.5f, 0.5f }, error);
+    const auto pasted = other.graph.editorPaste(now.graph.editorCopy({ kept }), { 0.4f, 0.4f });
+    expect(pasted.size() == 1 && other.graph.editorNodeTypeKey(pasted.front()) == innerKey, "a function's card pasted stays the function's");
+}
+
+// A device inside a device written before the one it holds.
+void outerFirst()
+{
+    Chain chain;
+    auto& graph = chain.graph;
+    base::Text error;
+    const auto before = heard(graph);
+    const auto inner = graph.editorCreateFunction({ chain.drive }, "Inner", error);
+    const auto middle = graph.editorCreateFunction({ inner }, "Middle", error);
+    const auto outer = graph.editorCreateFunction({ middle, chain.filter }, "Outer", error);
+    expect(outer != 0 && apart(before, heard(graph)) < 1.0e-6, "three functions inside one another sound the same");
+    const auto key = graph.editorNodeTypeKey(outer);
+    for (const auto forward : { true, false }) {
+        auto document = base::JSON::parse(base::JSON::toString(graph.editorFunctionDocument(key), true));
+        auto* holder = document.getProperty("graph", {}).getDynamicObject();
+        base::Array<base::Value> modules;
+        if (const auto* values = holder->getProperty("modules").getArray())
+            for (int index = 0; index < static_cast<int>(values->size()); ++index)
+                modules.add((*values)[forward ? index : static_cast<int>(values->size()) - 1 - index]);
+        holder->setProperty("modules", modules);
+        // Its cables kept: its inside is wired as it was.
+        GraphDocument taken;
+        taken.setLayoutChangedHandler([] {});
+        const auto use = taken.editorInsertFunction(document, { 0.5f, 0.5f }, error);
+        expect(use != 0 && GraphDocument::functionStamp(taken.editorFunctionDocument(key)) == GraphDocument::functionStamp(document),
+               forward ? "a function brought with those inside it is whole" : "whatever the order they are written in");
+    }
+}
+
+// Cables that move a knob, and a container with two ends.
+void gestures()
+{
+    Chain chain;
+    auto& graph = chain.graph;
+    const auto cables = graph.editorConnections();
+    const auto wobble = std::ranges::find_if(cables, [&](const auto& cable) { return cable.destination == chain.filter && cable.mode == 1; });
+    expect(wobble != cables.end(), "a cable moves the cutoff");
+    if (wobble == cables.end())
+        return;
+    base::Text error;
+    const auto between = graph.editorInsertOnCable("value-multiply", { 0.4f, 0.8f }, *wobble, error);
+    const auto depth = [&](const Id from) {
+        for (const auto& cable : graph.editorConnections())
+            if (cable.source == from && cable.destination == chain.filter)
+                return cable.mode == 1 ? cable.amount : -1.0f;
+        return -2.0f;
+    };
+    if (between != 0) {
+        expect(std::abs(depth(between) - 0.35f) < 1.0e-5f, "a card put on it: it still moves it, by as much");
+        expect(graph.editorRemoveKeepingCables({ between }) && std::abs(depth(wobble->source) - 0.35f) < 1.0e-5f,
+               "taken out again: it does as well");
+    } else {
+        std::cerr << "  no card goes on it: " << error << '\n';
+        expect(false, "a card goes on a cable that moves a knob");
+    }
+
+    // XY FX has two ends: its corners' mix, then its post chain's.
+    GraphDocument rack;
+    rack.setLayoutChangedHandler([] {});
+    const auto head = rack.editorInsertContainer("xy-fx", 0);
+    const auto whole = rack.editorContainer(head);
+    expect(head != 0 && whole && whole->blend != 0, "XY FX has two ends");
+    if (!whole)
+        return;
+    std::vector<Id> all { head, whole->end, whole->blend };
+    for (const auto& branch : whole->branches)
+        all.insert(all.end(), branch.begin(), branch.end());
+    GraphDocument there;
+    there.setLayoutChangedHandler([] {});
+    const auto added = there.editorPaste(rack.editorCopy(all), { 0.5f, 0.5f });
+    const auto copy = std::ranges::find_if(added, [&](const Id id) { return there.editorIsContainer(id); });
+    const auto again = copy != added.end() ? there.editorContainer(*copy) : std::nullopt;
+    expect(again && again->end != 0 && again->blend != 0 && again->branches.size() == whole->branches.size(), "copied and pasted, it has both still");
 }
 
 void instruments()
@@ -435,6 +585,9 @@ int main()
     everyUseFollows();
     socketsOfAFunction();
     insideOneAnother();
+    broughtAlong();
+    outerFirst();
+    gestures();
     instruments();
     valuesWithNothingPlugged();
     looks();

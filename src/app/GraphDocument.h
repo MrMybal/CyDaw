@@ -363,6 +363,10 @@ public:
                            std::vector<EditorComment> &comments) const;
   // How many cards are of a type whose key begins so.
   [[nodiscard]] int editorCountOfType(std::string_view prefix) const;
+  // The two sockets a cable joins.
+  struct CableEnds {
+    std::uint64_t source{}, sourcePort{}, destination{}, destinationPort{};
+  };
   // The cards neither folded nor the graph's own ends, from left to right.
   [[nodiscard]] std::vector<std::uint64_t> editorOpenCards() const;
   [[nodiscard]] cydaw::base::Text editorNodeTypeKey(std::uint64_t id) const;
@@ -387,6 +391,13 @@ public:
   [[nodiscard]] std::vector<EditorComment> editorComments() const;
   [[nodiscard]] std::vector<EditorNodeType> editorNodeTypes() const;
   [[nodiscard]] std::vector<EditorParameter> editorGraphParameters() const;
+  // Where one setting of a card is, without every card being described: for
+  // what is asked all the time (a controller's lights).
+  struct EditorPlace {
+    double value{}, minimum{}, maximum{};
+  };
+  [[nodiscard]] std::optional<EditorPlace>
+  editorParameterPlace(const cydaw::base::Text &binding) const;
   [[nodiscard]] std::optional<float>
   editorControlValue(std::uint64_t nodeId) const;
   [[nodiscard]] cydaw::base::Text
@@ -1324,6 +1335,8 @@ private:
   int editorGroupDepth_{};
   bool editorGroupChanged_{};
   [[nodiscard]] Connection *findCable(const EditorConnection &cable);
+  // How the cable between these sockets drives its knob, when it drives one.
+  void driveAs(const CableEnds &ends, std::uint8_t mode, float amount);
   mutable std::uint64_t exportCacheSignature_{};
   mutable std::uint64_t exportCacheSound_{};
   mutable int exportRebuilds_{};

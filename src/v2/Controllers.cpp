@@ -1,5 +1,6 @@
 #include <cydaw/midi/Devices.h>
 #include <cydaw/midi/LiveInput.h>
+#include <cydaw/midi/SimulatedPorts.h>
 #include <cydaw/audio/Devices.h>
 #include <cydaw/base/Process.h>
 #include <cydaw/base/EventLoop.h>
@@ -127,9 +128,25 @@ std::optional<control::Assignment> assignmentFrom(const cydaw::base::Value& valu
     assignment.minimum = std::clamp(number(value, "minimum", 0.0), 0.0, 1.0);
     assignment.maximum = std::clamp(number(value, "maximum", 1.0), 0.0, 1.0);
     assignment.takeover = static_cast<bool>(value.getProperty("takeover", false));
+    // Read back, nobody knows where the control is: it has to reach its
+    // target first.
+    assignment.caught = !assignment.takeover;
     assignment.project = project;
     assignment.transfer.graph = text(value, "graph").toStdString();
     return assignment;
+}
+
+// How MIDI ports are named in the settings: from 2 on, without the number the
+// system's list gives them (it changes with what else is plugged in).
+constexpr int steadyPorts = 2;
+
+// A raw device's id, of settings that still had it.
+std::string steadyPort(const std::string& id, const bool numbered)
+{
+    for (const std::string_view kind : { "midi-in:", "midi-out:" })
+        if (numbered && id.starts_with(kind))
+            return std::string(kind) + cydaw::midi::steadyPortName(cydaw::base::Text::fromUTF8(id.substr(kind.size()).c_str())).toStdString();
+    return id;
 }
 
 const char* rawKindName(const RawKind kind)
@@ -422,7 +439,9 @@ const Controllers::Impl::RawDevice* Controllers::Impl::rawDevice(const std::stri
 void Controllers::Impl::scanMidi()
 {
     auto& manager = studio.engine().deviceManager();
-    auto known = cydaw::base::TextList::fromLines(studio.settings().getValue("knownMidiInputs"));
+    cydaw::base::TextList known;
+    for (const auto& line : cydaw::base::TextList::fromLines(studio.settings().getValue("knownMidiInputs")))
+        known.addIfNotAlreadyThere(cydaw::midi::portIdentifier(line));
     bool discovered = false;
     for (auto& device : raw)
         if (device->kind == RawKind::midiIn || device->kind == RawKind::midiOut)
@@ -805,7 +824,7 @@ void Controllers::Impl::loadPlugins()
 void Controllers::Impl::unloadPlugins()
 {
     if (pluginThread != nullptr)
-        pluginThread->stopThread(2'000);
+        pluginThread->stopThread(-1);
     pluginThread.reset();
     for (auto& plugin : plugins)
         if (plugin->started && plugin->api->stop != nullptr)
@@ -886,7 +905,7 @@ void Controllers::Impl::process(const Incoming& incoming)
         previous[key] = message.value;
         device->touched.insert(key);
         if (targets.apply(key, message.value, before < 0.5 && message.value >= 0.5, before >= 0.5 && message.value < 0.5, false))
-            ordered[key] = { std::clamp(message.value, 0.0, 1.0), secondsNow() };
+            ordered[key] = { std::clamp(message.value, 0.0, 1.0), secondsNow(), {}, device->id };
         return;
     }
     if (incoming.port && hearLearnt(*device, message))
@@ -913,7 +932,7 @@ void Controllers::Impl::applyOrders(const std::vector<control::Router::Order>& o
     for (const auto& order : orders)
         if (!control::DirectMidiBridge::isTarget(order.target) && targets.apply(order.target, order.value, order.pressed, order.released, order.momentary))
             if (const auto now = targets.value(order.target))
-                ordered[order.target] = { *now, secondsNow() };
+                ordered[order.target] = { *now, secondsNow(), order.by, {} };
 }
 
 void Controllers::Impl::see(const bool out, const std::string& device, const control::RawMessage& message)
@@ -968,18 +987,18 @@ void Controllers::Impl::feedback(const bool force)
             continue;
         told[key] = *value;
         const auto mine = ordered.find(key);
-        const auto byThis = mine != ordered.end() && std::abs(mine->second.first - *value) < 0.01 && now - mine->second.second < 1.0;
+        const auto byThis = mine != ordered.end() && std::abs(mine->second.value - *value) < 0.01 && now - mine->second.at < 1.0;
         // Seen elsewhere: what this router ordered is no echo to wait for any
         // more (back at that value later, it was moved by something else).
         if (mine != ordered.end() && !byThis)
             ordered.erase(mine);
-        const auto answers = router.targetMoved(key, *value, byThis);
-        if (byThis && !force)
-            continue;
-        for (const auto& answer : answers)
+        const auto echo = byThis && !force;
+        // (The others on the same target are told: only the one that moved
+        // it knows.)
+        for (const auto& answer : router.targetMoved(key, *value, echo ? &mine->second.by : nullptr))
             send(answer.device, answer.message);
         for (const auto& device : raw)
-            if (device->kind == RawKind::osc && device->touched.contains(key))
+            if (device->kind == RawKind::osc && device->touched.contains(key) && !(echo && device->id == mine->second.address))
                 send(device->id, { cydawPrefix + key, *value });
     }
 }
@@ -1310,6 +1329,7 @@ cydaw::base::Value Controllers::Impl::globalState() const
 {
     auto state = object();
     set(state, "version", 1);
+    set(state, "ports", steadyPorts);
     cydaw::base::Array<cydaw::base::Value> devices;
     for (const auto& device : raw) {
         auto item = object();
@@ -1366,9 +1386,10 @@ void Controllers::Impl::restoreGlobal(const cydaw::base::Value& state)
         }
     if (!state.isObject())
         return;
+    const auto numbered = static_cast<int>(number(state, "ports", 1)) < steadyPorts && !cydaw::midi::simulated::active();
     if (const auto* list = state.getProperty("raw", {}).getArray())
         for (const auto& item : *list) {
-            const auto id = text(item, "id").toStdString();
+            const auto id = steadyPort(text(item, "id").toStdString(), numbered);
             const auto kind = text(item, "kind");
             if (id.empty() || rawDevice(id) != nullptr)
                 continue;
@@ -1377,6 +1398,8 @@ void Controllers::Impl::restoreGlobal(const cydaw::base::Value& state)
             device.id = id;
             device.name = text(item, "name", cydaw::base::Text(id));
             device.kind = rawKindNamed(kind);
+            if (numbered && (device.kind == RawKind::midiIn || device.kind == RawKind::midiOut))
+                device.name = cydaw::midi::steadyPortName(device.name);
             device.enabled = static_cast<bool>(item.getProperty("enabled", true));
             device.notes = static_cast<bool>(item.getProperty("notes", true));
             if (device.kind == RawKind::osc) {
@@ -1391,11 +1414,11 @@ void Controllers::Impl::restoreGlobal(const cydaw::base::Value& state)
         }
     if (const auto* list = state.getProperty("virtual", {}).getArray())
         for (const auto& item : *list)
-            if (auto device = deviceFrom(item); device && router.findDevice(device->id) == nullptr)
+            if (auto device = deviceFrom(item, numbered); device && router.findDevice(device->id) == nullptr)
                 router.devices.push_back(std::move(*device));
     if (const auto* list = state.getProperty("dismissedProfiles", {}).getArray())
         for (const auto& item : *list)
-            dismissedProposals.insert(item.toString().toStdString());
+            dismissedProposals.insert(steadyPort(item.toString().toStdString(), numbered));
     if (const auto* list = state.getProperty("assignments", {}).getArray())
         for (const auto& item : *list)
             if (const auto assignment = assignmentFrom(item, false))
@@ -1440,15 +1463,15 @@ cydaw::base::Value Controllers::Impl::deviceVar(const control::VirtualDevice& de
     return item;
 }
 
-std::optional<control::VirtualDevice> Controllers::Impl::deviceFrom(const cydaw::base::Value& item)
+std::optional<control::VirtualDevice> Controllers::Impl::deviceFrom(const cydaw::base::Value& item, const bool numbered)
 {
     control::VirtualDevice device;
     device.id = text(item, "id").toStdString();
     if (device.id.empty())
         return std::nullopt;
     device.name = text(item, "name").toStdString();
-    device.input = text(item, "input").toStdString();
-    device.output = text(item, "output").toStdString();
+    device.input = steadyPort(text(item, "input").toStdString(), numbered);
+    device.output = steadyPort(text(item, "output").toStdString(), numbered);
     device.protocol = text(item, "protocol").toStdString();
     if (const auto* controls = item.getProperty("controls", {}).getArray())
         for (const auto& entry : *controls) {
@@ -1458,9 +1481,9 @@ std::optional<control::VirtualDevice> Controllers::Impl::deviceFrom(const cydaw:
                 continue;
             control.name = text(entry, "name", cydaw::base::Text(control.id)).toStdString();
             control.kind = control::controlKindNamed(text(entry, "kind").toStdString()).value_or(control::ControlKind::knob);
-            control.sourceDevice = text(entry, "sourceDevice").toStdString();
+            control.sourceDevice = steadyPort(text(entry, "sourceDevice").toStdString(), numbered);
             control.sourceAddress = text(entry, "sourceAddress").toStdString();
-            control.feedbackDevice = text(entry, "feedbackDevice").toStdString();
+            control.feedbackDevice = steadyPort(text(entry, "feedbackDevice").toStdString(), numbered);
             control.feedbackAddress = text(entry, "feedbackAddress").toStdString();
             control.chain = chainFrom(entry.getProperty("chain", {}));
             control.transfer.graph = text(entry, "graph").toStdString();

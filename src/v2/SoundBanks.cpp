@@ -103,7 +103,7 @@ SoundBanks::~SoundBanks()
         worker->signalThreadShouldExit();
     for (auto& worker : workers_) {
         wake_.signal();
-        worker->stopThread(10'000);
+        worker->stopThread(-1);
     }
 }
 
