@@ -12,8 +12,8 @@
     </td>
     <td width="300" align="right" valign="top">
       <p><sub>Application license</sub><br><a href="LICENSE"><strong>AGPL-3.0</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.79.4 · Alpha</strong></a><br><strong>ALPHA</strong></p>
-      <p><a href="https://github.com/MrMybal/CyDaw/releases/download/v0.79.4/CyDaw-0.79.4-win-x64-setup.exe"><strong>Download</strong></a><br><sub>Windows x64 · offline setup</sub></p>
+      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.79.5 · Alpha</strong></a><br><strong>ALPHA</strong></p>
+      <p><a href="https://github.com/MrMybal/CyDaw/releases/download/v0.79.5/CyDaw-0.79.5-win-x64-setup.exe"><strong>Download</strong></a><br><sub>Windows x64 · offline setup</sub></p>
     </td>
   </tr>
 </table>
@@ -22,9 +22,11 @@
 
 **CyDaw** is an open-source digital audio workstation for musicians, sound designers and audio creators. Compose and arrange music, perform a DJ set, edit recordings, work to picture or build your own instruments and effects.
 
-> **ALPHA · 0.79.4 · Alpha**
+> **ALPHA · 0.79.5**
 >
 > Experimental Windows/Linux x64 release for testing and feedback. Read the [version notes and known limitations](VERSION.md).
+
+Record a sustain pedal or draw a pitch bend in a MIDI clip. The curves follow the notes when you copy or loop the clip, and travel with them in MIDI files. [Try the controller lanes](.CyDocBuild/manual/en/midi.md).
 
 [![CyDaw Studio with MIDI arrangement, native instruments and effects](docs/images/cydaw-studio.png)](docs/images/cydaw-studio.png)
 
@@ -83,16 +85,18 @@ Start with [your first sound](https://mrmybal.github.io/CyDaw/manual/Documentati
 
 ## Installation
 
-**Alpha 0.79.4** supports Windows 10/11 x64 and Ubuntu 24.04 x64. [All downloads and SHA-256 checksums](https://github.com/MrMybal/CyDaw/releases/tag/v0.79.4).
+**Already using CyInstaller?** Save your project and choose **Help → Check for updates**. For a managed portable copy, you can also run **CyInstallerUpdate** in its folder. [Download the offline manual](https://github.com/MrMybal/CyDaw/releases/download/v0.79.5/CyDaw-0.79.5-documentation.zip) to read it separately.
+
+**Alpha 0.79.5** supports Windows 10/11 x64 and Ubuntu 24.04 x64. [All downloads and SHA-256 checksums](https://github.com/MrMybal/CyDaw/releases/tag/v0.79.5).
 
 | System | Offline installer | Autonomous portable |
 | --- | --- | --- |
-| Windows x64 | [Setup .exe](https://github.com/MrMybal/CyDaw/releases/download/v0.79.4/CyDaw-0.79.4-win-x64-setup.exe) | [Portable ZIP](https://github.com/MrMybal/CyDaw/releases/download/v0.79.4/CyDaw-0.79.4-win-x64-portable.zip) |
-| Ubuntu 24.04 x64 | [.run](https://github.com/MrMybal/CyDaw/releases/download/v0.79.4/CyDaw-0.79.4-linux-x64-setup.run) · [.deb](https://github.com/MrMybal/CyDaw/releases/download/v0.79.4/CyDaw-0.79.4-linux-x64.deb) | [Portable ZIP](https://github.com/MrMybal/CyDaw/releases/download/v0.79.4/CyDaw-0.79.4-linux-x64-portable.zip) |
+| Windows x64 | [Setup .exe](https://github.com/MrMybal/CyDaw/releases/download/v0.79.5/CyDaw-0.79.5-win-x64-setup.exe) | [Portable ZIP](https://github.com/MrMybal/CyDaw/releases/download/v0.79.5/CyDaw-0.79.5-win-x64-portable.zip) |
+| Ubuntu 24.04 x64 | [.run](https://github.com/MrMybal/CyDaw/releases/download/v0.79.5/CyDaw-0.79.5-linux-x64-setup.run) · [.deb](https://github.com/MrMybal/CyDaw/releases/download/v0.79.5/CyDaw-0.79.5-linux-x64.deb) | [Portable ZIP](https://github.com/MrMybal/CyDaw/releases/download/v0.79.5/CyDaw-0.79.5-linux-x64-portable.zip) |
 
-Run the setup or extract the whole portable ZIP into a writable folder. For a local .deb use `sudo apt install ./CyDaw-0.79.4-linux-x64.deb`; no publisher APT repository is added. Launch CyDaw, select the audio device/output pair, then download wanted sound banks in Options. Portable user state lives inside UserData; move the complete folder.
+Run the setup or extract the whole portable ZIP into a writable folder. For a local .deb use `sudo apt install ./CyDaw-0.79.5-linux-x64.deb`; no publisher APT repository is added. Launch CyDaw, select the audio device/output pair, then download wanted sound banks in Options. Portable user state lives inside UserData; move the complete folder.
 
-Windows setup and Linux .run now propose **CyDaw** as the final folder name and let you choose another writable destination, with the permissions required by the chosen scope. Existing installations keep their actual location, including an older `CyDaw-CyInstaller` folder. To change it, follow the [data-preserving reinstall procedure](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/setup/updates). Native .deb packages remain managed by APT under `/opt/mrmybal.cydaw`. Version 0.79.4 adds reusable graph functions, MIDI clip automation, hardware synth support and offline render tracking through MCP.
+Windows setup and Linux .run now propose **CyDaw** as the final folder name and let you choose another writable destination, with the permissions required by the chosen scope. Existing installations keep their actual location, including an older `CyDaw-CyInstaller` folder. To change it, follow the [data-preserving reinstall procedure](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/setup/updates). Native .deb packages remain managed by APT under `/opt/mrmybal.cydaw`.
 
 **Help > Check for updates** uses this installation or portable copy’s own CyInstaller engine. Updates use GitHub over HTTPS and SHA-256, with no cryptographic publisher signature. Earlier signed local test installations require a fresh-install migration; [read the update guide](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/setup/updates). Keep projects and source media backed up.
 
@@ -167,7 +171,7 @@ This table indexes the main components; it does not replace their transitive not
 ## References and links
 
 - [Product website](https://mrmybal.github.io/CyDaw/) · [English manual](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/en/welcome) · [Manuel en français](https://mrmybal.github.io/CyDaw/manual/Documentation.html#/fr/welcome).
-- [Version notes](VERSION.md) · [Alpha 0.79.4](https://github.com/MrMybal/CyDaw/releases/tag/v0.79.4) · [All releases](https://github.com/MrMybal/CyDaw/releases).
+- [Version notes](VERSION.md) · [Alpha 0.79.5](https://github.com/MrMybal/CyDaw/releases/tag/v0.79.5) · [All releases](https://github.com/MrMybal/CyDaw/releases).
 - [Source repository](https://github.com/MrMybal/CyDaw) · [Issue tracker](https://github.com/MrMybal/CyDaw/issues).
 
 <details>

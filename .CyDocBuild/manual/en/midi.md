@@ -8,7 +8,7 @@ order: 5
 kind: guide
 previous: studio
 next: audio
-revision: 9e5d75dba6273f95
+revision: 8e7a555b0807dae0
 ---
 
 ## Overview {#overview}
@@ -33,9 +33,11 @@ Set sensible polyphony. Poly permits overlaps; Mono and Legato change held-note 
 **Automation** above the piano roll opens lanes under the velocities: volume, pan or any setting of the track's devices, one lane each. Their curves belong to the clip: they follow its beats and its loop, go with it when it is moved or copied, and work in the Launcher too. Outside the clip, the setting takes its own value or the track's automation again. See [curves](doc:automation#clip-lanes).
 
 ## Controllers of a clip {#clip-controllers}
-The same lanes hold what a clip sends its instrument beside its notes: modulation (CC 1), expression (CC 11), sustain pedal (CC 64), any other CC, pitch bend and aftertouch. Click a lane's name, then pick one under **MIDI controllers, sent to the instrument**. Double-click adds a point; the pencil beside **Automation** draws freehand, with Shift in steps on the grid. A pedal is only down or up.
+Choose **Automation** above the piano roll. Click a lane name and open **MIDI controllers, sent to the instrument**. Select a controller (CC 0–119), pitch bend or channel pressure. The instrument decides how to respond. In CyDAW instruments, expression (CC 11) controls loudness unless the sound already uses it.
 
-Recording keeps the wheel, the pedals and the bend you play, as curves of a few points; MIDI files are read and written with them. A plug-in or a hardware synth does with a controller what it has planned for it. In CyDAW's instruments CC 11 is the loudness, unless the sound itself uses it; the others act through the sound or a modulator that reads them.
+**Try a sustain pedal.** Choose CC 64. Double-click to add a high point just before a note ends and a low point one beat later. Play the clip with a piano sound. The note should ring until the second point. Pedal lanes hold each value until the next point. To draw a continuous curve, choose modulation (CC 1) and use the pencil beside **Automation**. Hold Shift to draw steps on the grid.
+
+Recording captures the movements along with the notes. When you overdub, moving a controller replaces only that part of its curve. Undo restores the take’s notes and curves together. Starting playback midway through the clip picks up the values at that position. MIDI file import and export include these curves.
 
 ## Transform and reuse {#transform}
 In the arrangement, a clip with **Loop** on that is longer than its loop plays it again until the clip ends, as it is drawn: drag the lower part of its right edge to add turns. Notes outside its edges stay there, dimmed in the piano roll, and are not played. See [edges and loop of a clip](doc:studio#window).

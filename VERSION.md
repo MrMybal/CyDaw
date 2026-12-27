@@ -2,6 +2,16 @@
 
 [Back to README](README.md) · [Français](VERSION.fr.md)
 
+## 0.79.5 · Alpha · Windows and Linux
+
+- Record and draw MIDI controllers (CC 0–119), pitch bend and channel pressure in a clip. Overdub just the part you change. The curves follow the clip when you loop it, copy it or move it to the Launcher.
+- Exchange controller curves through MIDI files and import them from REAPER and Ardour. VST3 and LV2 instruments receive the controllers they support.
+- Open and save large projects faster. Undo a Launcher move in one step, including the notes and automation.
+- Reconnect MIDI inputs after a port number changes. CyDaw remembers an unavailable input and opens it when it returns.
+- Keep favourites and ratings when a sound bank is offline. If the system cannot move a file to the recycle bin, CyDaw leaves it in place.
+
+[Release and downloads](https://github.com/MrMybal/CyDaw/releases/tag/v0.79.5).
+
 ## 0.79.4 · Alpha · Windows and Linux
 
 - Open clips in separate windows, automate MIDI clips and route a hardware synth’s audio back to its instrument track.

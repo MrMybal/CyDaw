@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.79.5] - 2026-12-27
+<!-- cyinstaller: severity=recommended -->
+
+- Record, edit and exchange MIDI controllers, pitch bend and channel pressure with each clip.
+- Send supported controllers to VST3 and LV2 instruments and reconnect MIDI inputs when they return.
+- Open and save large projects faster. Keep notes and automation together when undoing Launcher edits.
+- Preserve offline library favourites and leave files in place when the recycle bin is unavailable.
+
 ## [0.79.4] - 2026-12-25
 <!-- cyinstaller: severity=recommended -->
 

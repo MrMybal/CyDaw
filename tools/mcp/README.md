@@ -219,6 +219,7 @@ La passerelle Python propose 173 commandes. Le tableau présente les usages cour
 | `add_midi_track`, `add_audio_track` | Nouvelles pistes |
 | `set_track` | Gain, pan, mute, solo, nom |
 | `add_notes`, `list_notes`, `clear_notes` | Notes en temps (noire = 1) |
+| `clip_lanes` | Lisez les courbes d’un clip MIDI ou écrivez des points en temps (noire = 1). Utilisez `cc.0` à `cc.119` ou `pressure` (0 à 127), et `pitchbend` (−1 à 1). Par exemple, `"lanes": {"cc.64": [[0,127],[2,0]]}` maintient la pédale pendant deux temps. |
 | `list_devices`, `insert_device` | Préréglages d'usine, modules, nœuds |
 | `list_parameters`, `set_parameter` | Les knobs publiés d'une piste, par clé |
 | `set_view` | 1 arrangement, 2 clip, 4 lanceur, 7 graphe, 8 bus, 9 mixeur |

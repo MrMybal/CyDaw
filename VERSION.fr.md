@@ -2,6 +2,16 @@
 
 [Retour au README](README.fr.md) · [English](VERSION.md)
 
+## 0.79.5 · Alpha · Windows et Linux
+
+- Enregistrez et dessinez les contrôleurs MIDI (CC 0 à 119), le pitch bend et la pression de canal dans un clip. En réenregistrement, seule la portion que vous rejouez change. Les courbes suivent le clip dans ses boucles, ses copies et le Lanceur.
+- Échangez ces courbes par fichier MIDI et importez-les depuis REAPER et Ardour. Les instruments VST3 et LV2 reçoivent les contrôleurs qu’ils prennent en charge.
+- Ouvrez et enregistrez plus vite les gros projets. Annulez en une seule fois le déplacement d’un clip dans le Lanceur, notes et automation comprises.
+- Retrouvez vos entrées MIDI même si le système renumérote les ports. CyDaw mémorise une entrée absente et l’ouvre dès son retour.
+- Conservez les favoris et les notes des banques hors ligne. Si le système ne peut pas mettre un fichier à la corbeille, CyDaw le laisse en place.
+
+[Version et téléchargements](https://github.com/MrMybal/CyDaw/releases/tag/v0.79.5).
+
 ## 0.79.4 · Alpha · Windows et Linux
 
 - Ouvrez les clips dans des fenêtres séparées, automatisez les clips MIDI et ramenez le son d’un synthétiseur matériel sur sa piste instrument.
